@@ -7,7 +7,7 @@ jest.mock('electron', () => ({
   },
 }));
 
-const { BLE_UUIDS } = require('../../electron/ble/protocol');
+const { BLE_UUIDS, UNDERSILICON_BLE_NAME_PREFIXES } = require('../../electron/ble/protocol');
 
 describe('Electron BLE preload API', () => {
   const originalWindow = global.window;
@@ -23,7 +23,8 @@ describe('Electron BLE preload API', () => {
     else delete global.navigator;
   });
 
-  it('uses the BLUFI name filter required by Electron discovery on Windows', async () => {
+  it('scans BLUFI, UnderSilicon names and the firmware service on Windows', async () => {
+    const { ipcRenderer } = require('electron');
     const cancelled = Object.assign(new Error('Selection cancelled'), { name: 'NotFoundError' });
     const requestDevice = jest.fn().mockRejectedValue(cancelled);
     global.window = { fetch: jest.fn() };
@@ -35,10 +36,71 @@ describe('Electron BLE preload API', () => {
     require('../../electron/preload');
 
     await expect(global.window.bleApi.connect()).rejects.toBe(cancelled);
+    expect(ipcRenderer.invoke).toHaveBeenNthCalledWith(1, 'ble:begin-scan', 'device');
+    expect(ipcRenderer.invoke).toHaveBeenNthCalledWith(2, 'ble:end-scan', undefined);
+    expect(ipcRenderer.invoke.mock.invocationCallOrder[0]).toBeLessThan(requestDevice.mock.invocationCallOrder[0]);
     expect(requestDevice).toHaveBeenCalledWith({
-      filters: [{ namePrefix: 'BLUFI' }],
+      filters: [
+        { namePrefix: 'BLUFI' }, { services: [BLE_UUIDS.service] },
+        ...UNDERSILICON_BLE_NAME_PREFIXES.map((namePrefix) => ({ namePrefix })),
+      ],
       optionalServices: [BLE_UUIDS.service],
     });
+  });
+
+  it('routes OTA start, progress, failure, success and abort through the connected client', async () => {
+    const { ipcRenderer } = require('electron');
+    const { BleDeviceClient } = require('../../electron/ble/deviceClient');
+    const id = 'ble:mock-ota';
+    const run = jest.spyOn(BleDeviceClient.prototype, 'runBleOta').mockImplementation(async (_, options) => {
+      options.onProgress({ stage: 'start' });
+      return { ok: true };
+    });
+    const abort = jest.spyOn(BleDeviceClient.prototype, 'abortBleOta').mockResolvedValue({ ok: true, aborted: true });
+    jest.spyOn(BleDeviceClient.prototype, 'connect').mockResolvedValue({ id, otaSupported: true });
+    global.window = { fetch: jest.fn() };
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: { bluetooth: { requestDevice: async () => ({ id, gatt: {} }) } },
+    });
+    require('../../electron/preload');
+    await global.window.bleApi.connect();
+    const invoke = (channel, request) => ipcRenderer.on.mock.calls.find(([key]) => key === channel)[1]({}, request);
+    const request = { id, requestId: 'r1', payload: { wireData: Uint8Array.of(1) } };
+    await invoke('ble:ota-start', request);
+    expect(run).toHaveBeenCalledWith(request.payload, { requestId: 'r1', onProgress: expect.any(Function) });
+    expect(ipcRenderer.send).toHaveBeenNthCalledWith(1, 'ble:ota-progress', {
+      id, requestId: 'r1', progress: { stage: 'starting', progress: 0, msg: '正在准备设备蓝牙升级...' },
+    });
+    expect(ipcRenderer.send.mock.invocationCallOrder[0]).toBeLessThan(run.mock.invocationCallOrder[0]);
+    expect(ipcRenderer.send).toHaveBeenCalledWith('ble:ota-progress', { id, requestId: 'r1', progress: { stage: 'start' } });
+    expect(ipcRenderer.send).toHaveBeenCalledWith('ble:ota-result', { id, requestId: 'r1', ok: true, result: { ok: true } });
+    await invoke('ble:ota-abort', { id, requestId: 'r1', abortRequestId: 'a1' });
+    expect(abort).toHaveBeenCalledWith('r1');
+    expect(ipcRenderer.send).toHaveBeenLastCalledWith('ble:ota-abort-result', {
+      id, requestId: 'r1', abortRequestId: 'a1', ok: true, aborted: true,
+    });
+    run.mockRejectedValueOnce(Object.assign(new Error('cancelled'), { code: 'BLE_OTA_ABORTED' }));
+    await invoke('ble:ota-start', request);
+    expect(ipcRenderer.send).toHaveBeenLastCalledWith('ble:ota-result', { id, requestId: 'r1', ok: false, code: 'BLE_OTA_ABORTED', error: 'cancelled' });
+    await invoke('ble:ota-start', { ...request, id: 'missing' });
+    expect(ipcRenderer.send).toHaveBeenLastCalledWith('ble:ota-result', expect.objectContaining({
+      id: 'missing', requestId: 'r1', ok: false, code: 'BLE_DEVICE_NOT_CONNECTED',
+    }));
+    jest.restoreAllMocks();
+  });
+
+  it('wraps only the BLUFI provisioning scan and clears its scan ID on cancellation', async () => {
+    const { ipcRenderer } = require('electron');
+    ipcRenderer.invoke.mockResolvedValueOnce({ ok: true, scanId: 13 });
+    const requestDevice = jest.fn().mockRejectedValue(new Error('cancelled'));
+    global.window = { fetch: jest.fn() };
+    Object.defineProperty(global, 'navigator', { configurable: true, value: { bluetooth: { requestDevice } } });
+    require('../../electron/preload');
+    await expect(global.window.provisionApi.provision({ ssid: 'test', password: 'test' })).rejects.toThrow();
+    expect(ipcRenderer.invoke).toHaveBeenNthCalledWith(1, 'ble:begin-scan', 'blufi');
+    expect(ipcRenderer.invoke).toHaveBeenNthCalledWith(2, 'ble:end-scan', 13);
+    expect(ipcRenderer.invoke.mock.invocationCallOrder[0]).toBeLessThan(requestDevice.mock.invocationCallOrder[0]);
   });
 
   it('exposes provisioning device selection and scan result IPC', async () => {

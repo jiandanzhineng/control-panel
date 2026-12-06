@@ -33,7 +33,7 @@ const FLASH_STATUSES = [
 
 // 已知型号兜底清单,来源: hardware 仓库 GitHub Action 固件构建矩阵。
 // 优先使用 backend devices registry 里的型号列表,registry 为空时退回该常量。
-const KNOWN_DEVICE_TYPES = ['TD01', 'DIANJI', 'QTZ', 'ZIDONGSUO', 'PJ01', 'QIYA', 'DZC01', 'CUNZHI01'];
+const KNOWN_DEVICE_TYPES = ['TD01', 'DIANJI', 'QTZ', 'ZIDONGSUO', 'PJ01', 'QIYA', 'DZC01', 'CUNZHI01', 'RT01', 'DAN01', 'HX01'];
 
 const silentTerminal = {
   clean() {},

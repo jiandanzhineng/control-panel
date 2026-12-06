@@ -3,6 +3,7 @@ const router = express.Router();
 const deviceService = require('../services/deviceService');
 const nicknameService = require('../services/nicknameService');
 const firmwareOtaService = require('../services/firmwareOtaService');
+const { loopbackOnly } = require('../middleware/loopbackOnly');
 const { sendError } = require('../utils/http');
 const logger = require('../utils/logger');
 
@@ -69,7 +70,7 @@ router.get('/firmware/batch', async (req, res) => {
 });
 
 // 批量下发更新到最新版本的 OTA 指令
-router.post('/firmware/batch/update-latest', async (req, res) => {
+router.post('/firmware/batch/update-latest', loopbackOnly, async (req, res) => {
   try {
     const deviceIds = Array.isArray(req.body?.deviceIds) ? req.body.deviceIds : [];
     const uniqueIds = [...new Set(deviceIds.map((id) => String(id || '').trim()).filter(Boolean))];
@@ -210,7 +211,7 @@ router.put('/:id/control-connection', (req, res) => {
   } catch (error) {
     const status = error.code === 'DEVICE_NOT_FOUND'
       ? 404
-      : error.code === 'CONNECTION_NOT_AVAILABLE' ? 409 : 500;
+      : ['CONNECTION_NOT_AVAILABLE', 'OTA_ALREADY_IN_PROGRESS'].includes(error.code) ? 409 : 500;
     sendError(res, error.code || 'CONTROL_CONNECTION_FAILED', error.message || String(error), status);
   }
 });
@@ -282,7 +283,7 @@ router.get('/:id/firmware/status', (req, res) => {
 });
 
 // 下发更新到最新版本的 OTA 指令
-router.post('/:id/firmware/update-latest', async (req, res) => {
+router.post('/:id/firmware/update-latest', loopbackOnly, async (req, res) => {
   try {
     const id = req.params.id;
     const device = deviceService.getDeviceById(id);
@@ -294,6 +295,16 @@ router.post('/:id/firmware/update-latest', async (req, res) => {
     res.json(result);
   } catch (e) {
     sendError(res, e.code || 'FIRMWARE_UPDATE_FAILED', e.message || String(e), e.status || 500);
+  }
+});
+
+router.post('/:id/firmware/abort', loopbackOnly, async (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!deviceService.getDeviceById(id)) return sendError(res, 'DEVICE_NOT_FOUND', '设备不存在', 404);
+    res.json(await firmwareOtaService.abortDeviceOta(id));
+  } catch (e) {
+    sendError(res, e.code || 'FIRMWARE_ABORT_FAILED', e.message || String(e), e.status || 500);
   }
 });
 

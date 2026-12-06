@@ -12,6 +12,8 @@ jest.mock('../services/logService', () => ({
 const mqttClient = require('../services/mqttClientService');
 const deviceConnections = require('../services/deviceConnectionService');
 const firmwareOtaService = require('../services/firmwareOtaService');
+const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 function connectMqtt(deviceId) {
   deviceConnections.registerConnection(deviceId, 'mqtt', {
@@ -131,7 +133,7 @@ describe('firmwareOtaService', () => {
     })).rejects.toMatchObject({ code: 'DEVICE_OFFLINE', status: 409 });
   });
 
-  it('rejects OTA while the device is connected through BLE', async () => {
+  it('rejects legacy BLE without falling back to MQTT', async () => {
     deviceConnections.registerConnection('ble:dev01', 'ble', { send: jest.fn() });
     deviceConnections.registerConnection('ble:dev01', 'mqtt', { send: jest.fn() });
     await expect(firmwareOtaService.updateDeviceToLatest({
@@ -141,7 +143,7 @@ describe('firmwareOtaService', () => {
       connectionType: 'ble',
       data: { ver: 'v1.1.28' },
     })).rejects.toMatchObject({
-      code: 'FIRMWARE_TRANSPORT_UNSUPPORTED',
+      code: 'BLE_OTA_NOT_SUPPORTED',
       status: 409,
     });
     expect(mqttClient.publish).not.toHaveBeenCalled();
@@ -166,6 +168,7 @@ describe('firmwareOtaService', () => {
   });
 
   it('rejects devices already on latest version by default', async () => {
+    connectMqtt('dev01');
     await expect(firmwareOtaService.updateDeviceToLatest({
       id: 'dev01',
       type: 'CUNZHI01',
@@ -179,6 +182,8 @@ describe('firmwareOtaService', () => {
       if (topic === '/drecv/dev05') throw new Error('mqtt unavailable');
     });
     connectMqtt('dev01');
+    connectMqtt('dev02');
+    connectMqtt('dev03');
     connectMqtt('dev05');
 
     const result = await firmwareOtaService.updateDevicesToLatest([
@@ -268,5 +273,363 @@ describe('firmwareOtaService', () => {
     expect(firmwareOtaService.getOtaStatus('dev01')).toBe(status);
 
     unsubscribe();
+  });
+
+  it.each(['brand', 'brandBle', 'remote'])('excludes %s devices even when their type matches an app', async (type) => {
+    const send = jest.fn();
+    const device = { id: 'third-party', type: 'CUNZHI01', connected: true, data: { ver: '1.0.0' } };
+    deviceConnections.registerConnection(device.id, type, { send });
+    await expect(firmwareOtaService.getLatestFirmwareForDevice(device)).resolves.toMatchObject({
+      supported: false, currentVersion: '1.0.0', latestVersion: manifest.latest_version, firmware: null, updateAvailable: false,
+    });
+    await expect(firmwareOtaService.updateDeviceToLatest(device)).rejects.toMatchObject({
+      code: 'FIRMWARE_TRANSPORT_UNSUPPORTED', status: 409,
+    });
+    const batch = await firmwareOtaService.updateDevicesToLatest([device]);
+    expect(batch.results[0]).toMatchObject({ error: { code: 'FIRMWARE_TRANSPORT_UNSUPPORTED' } });
+    expect(send).not.toHaveBeenCalled();
+    deviceConnections.clear();
+    await expect(firmwareOtaService.getLatestFirmwareForDevice({
+      ...device, connected: false, connections: [{ type, connected: false }],
+    })).resolves.toMatchObject({ supported: false });
+  });
+
+  it('locks MQTT updates per device, refreshes the lock with matching progress and expires a silent job', async () => {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const one = { id: 'one', type: 'CUNZHI01', connected: true, data: { ver: '1.0.0' } };
+      const two = { ...one, id: 'two' };
+      connectMqtt(one.id);
+      connectMqtt(two.id);
+      const { status } = await firmwareOtaService.updateDeviceToLatest(one);
+      expect(status).toMatchObject({ status: 'requested', stage: 'requested', transport: 'mqtt', active: true });
+      await expect(firmwareOtaService.updateDeviceToLatest(two)).resolves.toMatchObject({ ok: true });
+      expect(firmwareOtaService.recordOtaStatus(one.id, { status: 'success' }, { sourceTransport: 'serial' })).toBe(status);
+      clock.mockReturnValue(110_000);
+      firmwareOtaService.recordOtaStatus(one.id, { status: 'downloading', progress: 20 }, { sourceTransport: 'mqtt' });
+      clock.mockReturnValue(122_000);
+      expect(firmwareOtaService.getActiveOtaTransport(one.id)).toBe('mqtt');
+      expect(firmwareOtaService.hasActiveOta(two.id)).toBe(false);
+      await expect(firmwareOtaService.updateDeviceToLatest(one, { force: true })).rejects.toMatchObject({
+        code: 'OTA_ALREADY_IN_PROGRESS', status: 409,
+      });
+      const done = firmwareOtaService.recordOtaStatus(one.id, { status: 'success' }, { sourceTransport: 'mqtt' });
+      expect(done).toMatchObject({ stage: 'success', active: false });
+      expect(firmwareOtaService.hasActiveOta(one.id)).toBe(false);
+      await expect(firmwareOtaService.updateDeviceToLatest(two)).resolves.toMatchObject({ ok: true });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
+describe('firmwareOtaService BLE queue', () => {
+  const raw = Buffer.from('a realistic test image '.repeat(1000));
+  const sha256 = crypto.createHash('sha256').update(raw).digest('hex');
+  const entry = { ...manifest.firmwares[0], size_bytes: raw.length, sha256 };
+  const binaryFetcher = jest.fn();
+  const version = { ver: 'v1.1.28' };
+
+  function connectBle(id, overrides = {}, deviceFields = {}, metadata = { otaSupported: true }) {
+    const adapter = { send: jest.fn(), startBleOta: jest.fn(async () => ({ ok: true })), ...overrides };
+    deviceConnections.registerConnection(id, 'ble', adapter, { metadata });
+    return [{ id, type: 'CUNZHI01', connected: true, controlConnection: 'ble', data: version, ...deviceFields }, adapter];
+  }
+
+  function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  beforeEach(() => {
+    firmwareOtaService.resetForTests();
+    deviceConnections.clear();
+    mqttClient.publish.mockReset();
+    firmwareOtaService.setManifestFetcher(async () => ({ ...manifest, firmwares: [entry] }));
+    firmwareOtaService.setBinaryFetcher(binaryFetcher.mockReset().mockResolvedValue(raw));
+  });
+
+  afterEach(async () => {
+    await firmwareOtaService.waitForBleOtaIdle();
+    firmwareOtaService.resetForTests();
+    deviceConnections.clear();
+  });
+
+  it('downloads, verifies, zlib-compresses and streams BLE progress through OTA status subscribers', async () => {
+    const events = [];
+    const [device, adapter] = connectBle('ble1', {
+      startBleOta: jest.fn(async (ota, progress) => {
+        expect(Buffer.from(ota.wireData)).toEqual(zlib.deflateSync(raw, { level: 6 }));
+        expect(zlib.inflateSync(ota.wireData)).toEqual(raw);
+        expect(Buffer.from(ota.expectedSha256).toString('hex')).toBe(sha256);
+        expect(ota).toMatchObject({ rawSize: raw.length, wireSize: ota.wireData.length, flags: 5, windowSize: 16384 });
+        progress({ stage: 'starting', progress: 0, msg: 'starting renderer' });
+        progress({ stage: 'start', progress: 0, msg: 'device ready' });
+        progress({ stage: 'downloading', progress: 77, speedKBs: 13.25, retrying: true, retries: 2, msg: 'transferring' });
+        progress({ stage: 'verifying', progress: 99, msg: 'verifying' });
+        progress({ stage: 'success', progress: 100, msg: 'rebooting' });
+        return { ok: true };
+      }),
+    });
+    firmwareOtaService.onOtaStatus(device.id, (event) => events.push(event));
+    expect(firmwareOtaService.getOtaStatus(device.id).transport).toBeNull();
+    const result = await firmwareOtaService.updateDeviceToLatest(device);
+    expect(result).toMatchObject({ ok: true, connectionType: 'ble', transport: 'ble', status: { status: 'requested', transport: 'ble' } });
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(binaryFetcher).toHaveBeenCalledWith(result.firmware.url, {
+      signal: expect.anything(), maxBytes: 4 * 1024 * 1024, expectedSizeBytes: raw.length,
+    });
+    expect(adapter.startBleOta).toHaveBeenCalledTimes(1);
+    expect(adapter.send).not.toHaveBeenCalled();
+    expect(events.map(({ status, progress, transport }) => [status, progress, transport])).toEqual([
+      ['requested', 0, 'ble'], ['start', 0, 'ble'], ['start', 0, 'ble'], ['downloading', 0, 'ble'],
+      ['downloading', 77, 'ble'], ['downloading', 99, 'ble'], ['success', 100, 'ble'],
+    ]);
+    expect(events.map(({ stage, active }) => [stage, active])).toEqual([
+      ['queued', true], ['downloading_firmware', true], ['starting', true], ['transferring', true],
+      ['transferring', true], ['verifying', true], ['success', false],
+    ]);
+    expect(events[4]).toMatchObject({ speedKBs: 13.25, msg: 'transferring', retrying: true, retries: 2 });
+    expect(firmwareOtaService.recordOtaStatus(device.id, { status: 'success' }).transport).toBe('ble');
+  });
+
+  it.each([
+    ['metadata', {}, {}, { otaSupported: false }],
+    ['adapter', { otaSupported: false }, {}, {}],
+    ['no entry point', { startBleOta: undefined }, {}, {}],
+    ['device', {}, { otaSupported: false }, {}],
+    ['public connection', {}, { connections: [{ type: 'ble', otaSupported: false }] }, {}],
+  ])('rejects unsupported BLE signaled through %s', async (_, adapter, fields, metadata) => {
+    const [device] = connectBle('legacy', adapter, fields, metadata);
+    await expect(firmwareOtaService.updateDeviceToLatest(device)).rejects.toMatchObject({ code: 'BLE_OTA_NOT_SUPPORTED', status: 409 });
+    expect(binaryFetcher).not.toHaveBeenCalled();
+  });
+
+  it('serializes BLE jobs, skips legacy BLE in a mixed batch and publishes MQTT immediately', async () => {
+    const started = deferred();
+    const finish = deferred();
+    const [one, oneAdapter] = connectBle('one', { startBleOta: jest.fn(() => { started.resolve(); return finish.promise; }) });
+    const [two, twoAdapter] = connectBle('two');
+    const [legacy] = connectBle('legacy', { otaSupported: false });
+    connectMqtt('wifi');
+    const wifi = { id: 'wifi', type: 'CUNZHI01', connected: true, data: version };
+    try {
+      const result = await firmwareOtaService.updateDevicesToLatest([one, two, legacy, wifi]);
+      expect(result).toMatchObject({ requestedCount: 3, skippedCount: 1, failedCount: 0 });
+      expect(result.results[2]).toMatchObject({ skipped: true, error: { code: 'BLE_OTA_NOT_SUPPORTED' } });
+      expect(mqttClient.publish).toHaveBeenCalledWith('/drecv/wifi', expect.objectContaining({ method: 'ota_update' }));
+      expect(firmwareOtaService.getOtaStatus('wifi').transport).toBe('mqtt');
+      await started.promise;
+      expect(oneAdapter.startBleOta).toHaveBeenCalledTimes(1);
+      expect(twoAdapter.startBleOta).not.toHaveBeenCalled();
+      for (const device of [one, two]) {
+        await expect(firmwareOtaService.updateDeviceToLatest(device)).rejects.toMatchObject({ code: 'OTA_ALREADY_IN_PROGRESS', status: 409 });
+      }
+    } finally {
+      finish.resolve({ ok: true });
+    }
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(twoAdapter.startBleOta).toHaveBeenCalledTimes(1);
+    expect(firmwareOtaService.getOtaStatus('two')).toMatchObject({ status: 'success', transport: 'ble' });
+  });
+
+  it('cancels queued and active OTA, then frees the slot for the next device', async () => {
+    const started = deferred();
+    const active = deferred();
+    const abortBleOta = jest.fn(async () => active.reject(Object.assign(new Error('蓝牙升级已取消'), { code: 'BLE_OTA_ABORTED' })));
+    const [one] = connectBle('one', { startBleOta: () => { started.resolve(); return active.promise; }, abortBleOta });
+    const [two, twoAdapter] = connectBle('two');
+    const [three, threeAdapter] = connectBle('three');
+    try {
+      await firmwareOtaService.updateDevicesToLatest([one, two, three]);
+      await started.promise;
+      await expect(firmwareOtaService.abortDeviceOta('two')).resolves.toMatchObject({
+        ok: true, aborted: true, status: { status: 'failed', transport: 'ble', msg: '蓝牙升级已取消' },
+      });
+      expect(abortBleOta).not.toHaveBeenCalled();
+      await expect(firmwareOtaService.abortDeviceOta('one')).resolves.toMatchObject({ ok: true, aborted: true });
+      expect(abortBleOta).toHaveBeenCalledTimes(1);
+    } finally {
+      active.resolve({ ok: true });
+    }
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(twoAdapter.startBleOta).not.toHaveBeenCalled();
+    expect(threeAdapter.startBleOta).toHaveBeenCalledTimes(1);
+    expect(firmwareOtaService.getOtaStatus('one')).toMatchObject({ status: 'failed', transport: 'ble', msg: '蓝牙升级已取消' });
+    await expect(firmwareOtaService.abortDeviceOta('one')).resolves.toMatchObject({ ok: true, aborted: false });
+  });
+
+  it('cancels an active download even when the injected fetcher ignores the signal', async () => {
+    const stuck = deferred();
+    binaryFetcher.mockImplementationOnce(() => stuck.promise);
+    const [one, oneAdapter] = connectBle('one');
+    const [two, twoAdapter] = connectBle('two');
+    try {
+      await firmwareOtaService.updateDevicesToLatest([one, two]);
+      await expect(firmwareOtaService.abortDeviceOta('one')).resolves.toMatchObject({ aborted: true });
+    } finally {
+      stuck.resolve(raw);
+    }
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(oneAdapter.startBleOta).not.toHaveBeenCalled();
+    expect(twoAdapter.startBleOta).toHaveBeenCalledTimes(1);
+    expect(firmwareOtaService.getOtaStatus('one')).toMatchObject({ status: 'failed', msg: '蓝牙升级已取消' });
+  });
+
+  it('filters OTA reports by owner and refuses dual-transport starts until the current job settles', async () => {
+    const started = deferred();
+    const finish = deferred();
+    const [device] = connectBle('dual', { startBleOta: () => { started.resolve(); return finish.promise; } });
+    connectMqtt(device.id);
+    deviceConnections.setControlConnection(device.id, 'mqtt');
+    await firmwareOtaService.updateDeviceToLatest(device);
+    deviceConnections.setControlConnection(device.id, 'ble');
+    await expect(firmwareOtaService.updateDeviceToLatest(device)).rejects.toMatchObject({ code: 'OTA_ALREADY_IN_PROGRESS' });
+    firmwareOtaService.recordOtaStatus(device.id, { status: 'failed' }, { sourceTransport: 'mqtt' });
+    try {
+      await firmwareOtaService.updateDeviceToLatest(device);
+      await started.promise;
+      const before = firmwareOtaService.getOtaStatus(device.id);
+      expect(firmwareOtaService.recordOtaStatus(device.id, { status: 'success' }, { sourceTransport: 'mqtt' })).toBe(before);
+      deviceConnections.setControlConnection(device.id, 'mqtt');
+      await expect(firmwareOtaService.updateDeviceToLatest(device)).rejects.toMatchObject({ code: 'OTA_ALREADY_IN_PROGRESS' });
+      expect(mqttClient.publish).toHaveBeenCalledTimes(1);
+    } finally {
+      finish.resolve({ ok: true });
+    }
+  });
+
+  it.each(['queued', 'downloading'])('rejects a direct transport switch while a BLE job is %s', async (stage) => {
+    const barrier = deferred();
+    const started = deferred();
+    const [device, adapter] = connectBle('dual');
+    connectMqtt(device.id);
+    try {
+      if (stage === 'queued') {
+        const [first] = connectBle('first', { startBleOta: () => { started.resolve(); return barrier.promise; } });
+        await firmwareOtaService.updateDevicesToLatest([first, device]);
+      } else {
+        binaryFetcher.mockImplementationOnce(() => { started.resolve(); return barrier.promise; });
+        await firmwareOtaService.updateDeviceToLatest(device);
+      }
+      await started.promise;
+      deviceConnections.setControlConnection(device.id, 'mqtt');
+    } finally {
+      barrier.resolve(stage === 'queued' ? { ok: true } : raw);
+    }
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(adapter.startBleOta).not.toHaveBeenCalled();
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'failed', active: false, code: 'BLE_OTA_TRANSPORT_CHANGED',
+    });
+  });
+
+  it.each(['progress', 'adapter'])('refuses cancellation after FINISH as detected by %s', async (source) => {
+    const started = deferred();
+    const finish = deferred();
+    const abort = jest.fn(async () => ({ ok: true, aborted: false, code: 'BLE_OTA_CANNOT_ABORT_FINISHING' }));
+    const [device] = connectBle('finishing', {
+      startBleOta: (_, progress) => {
+        if (source === 'progress') progress({ stage: 'verifying', progress: 99 });
+        started.resolve();
+        return finish.promise;
+      },
+      abortBleOta: abort,
+    });
+    try {
+      await firmwareOtaService.updateDeviceToLatest(device);
+      await started.promise;
+      await expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({
+        code: 'BLE_OTA_CANNOT_ABORT_FINISHING', status: 409,
+      });
+      expect(abort).toHaveBeenCalledTimes(source === 'adapter' ? 1 : 0);
+      expect(firmwareOtaService.hasActiveOta(device.id)).toBe(true);
+    } finally {
+      finish.resolve({ ok: true });
+    }
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({ status: 'success', active: false });
+  });
+
+  it.each(['manifest', 'custom'])('enforces the firmware cap on the %s size before GATT', async (source) => {
+    const size = firmwareOtaService.MAX_BLE_FIRMWARE_BYTES + 1;
+    if (source === 'manifest') {
+      firmwareOtaService.setManifestFetcher(async () => ({ ...manifest, firmwares: [{ ...entry, size_bytes: size }] }));
+    } else {
+      binaryFetcher.mockResolvedValueOnce(Buffer.alloc(size));
+    }
+    const [device, adapter] = connectBle('large');
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(binaryFetcher).toHaveBeenCalledTimes(source === 'custom' ? 1 : 0);
+    expect(adapter.startBleOta).not.toHaveBeenCalled();
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({ status: 'failed', code: 'FIRMWARE_TOO_LARGE' });
+  });
+
+  it.each([
+    ['declared oversize', 4 * 1024 * 1024 + 1, 'FIRMWARE_TOO_LARGE'],
+    ['declared mismatch', 1, 'FIRMWARE_SIZE_MISMATCH'],
+    ['chunked oversize', null, 'FIRMWARE_SIZE_MISMATCH'],
+  ])('cancels the default download immediately on %s', async (_, contentLength, code) => {
+    const reader = {
+      read: jest.fn().mockResolvedValue({ done: false, value: new Uint8Array(raw.length + 1) }),
+      cancel: jest.fn().mockResolvedValue(undefined), releaseLock: jest.fn(),
+    };
+    const body = { getReader: jest.fn(() => reader), cancel: jest.fn().mockResolvedValue(undefined) };
+    const fetch = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true, headers: { get: () => contentLength }, body,
+    });
+    firmwareOtaService.setBinaryFetcher();
+    const [device, adapter] = connectBle('large');
+    try {
+      await firmwareOtaService.updateDeviceToLatest(device);
+      await firmwareOtaService.waitForBleOtaIdle();
+      expect(adapter.startBleOta).not.toHaveBeenCalled();
+      expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({ status: 'failed', code });
+      if (contentLength != null) {
+        expect(body.cancel).toHaveBeenCalledTimes(1);
+        expect(body.getReader).not.toHaveBeenCalled();
+      } else {
+        expect(reader.read).toHaveBeenCalledTimes(1);
+        expect(reader.cancel).toHaveBeenCalledTimes(1);
+        expect(reader.releaseLock).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it.each([
+    [{ size_bytes: raw.length + 1 }, null, /大小/],
+    [{ size_bytes: undefined }, null, /大小/],
+    [{ sha256: '0'.repeat(64) }, null, /SHA-256/],
+    [{ sha256: undefined }, null, /SHA-256/],
+    [{}, new Error('download failed'), /download failed/],
+  ])('fails invalid downloads with %j before writing over BLE', async (fields, fetchError, message) => {
+    firmwareOtaService.setManifestFetcher(async () => ({ ...manifest, firmwares: [{ ...entry, ...fields }] }));
+    if (fetchError) binaryFetcher.mockRejectedValueOnce(fetchError);
+    const [device, adapter] = connectBle('device');
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(adapter.startBleOta).not.toHaveBeenCalled();
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'failed', transport: 'ble', msg: expect.stringMatching(message),
+    });
+  });
+
+  it('resolves all hardware types and a future manifest-only type without case/space restrictions', async () => {
+    const types = ['TD01', 'DIANJI', 'QTZ', 'ZIDONGSUO', 'PJ01', 'QIYA', 'DZC01', 'CUNZHI01', 'RT01', 'DAN01', 'HX01', 'OSR6', 'FUTURE_99'];
+    firmwareOtaService.setManifestFetcher(async () => ({
+      ...manifest,
+      firmwares: types.map((type) => ({ ...entry, device: ` ${type.toLowerCase()} ` })),
+    }));
+    const results = await firmwareOtaService.getLatestFirmwareForDevices(types.map((type) => ({ type: ` ${type} `, data: version })));
+    expect(results.map((result) => result.firmware?.device.trim().toUpperCase())).toEqual(types);
+    const [future, adapter] = connectBle('future', {}, { type: 'FUTURE_99' });
+    await firmwareOtaService.updateDeviceToLatest(future);
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(adapter.startBleOta).toHaveBeenCalledTimes(1);
   });
 });

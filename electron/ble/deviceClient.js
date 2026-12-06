@@ -7,6 +7,7 @@ const {
   encodePropertyValue,
   propertyType,
 } = require('./protocol');
+const { BleOtaClient, bleOtaError } = require('./bleOtaClient');
 
 const SAFE_DISCONNECT_PROPERTIES = Object.freeze({
   PJ01: { power: 0 },
@@ -25,6 +26,8 @@ const SAFE_DISCONNECT_PROPERTIES = Object.freeze({
     report_delay_ms: 5000,
   },
   DAN01: { report_delay_ms: 200 },
+  RT01: { motor: 0, target_pressure: 0 },
+  HX01: { report_delay_ms: 200 },
 });
 
 function bytesFromDataView(value) {
@@ -51,6 +54,19 @@ async function writeCharacteristic(characteristic, value) {
   throw new Error(`Characteristic ${characteristic.uuid} is not writable`);
 }
 
+async function waitForPreparation(operation, signal) {
+  signal.throwIfAborted();
+  let onAbort;
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+    })]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 class BleDeviceClient {
   constructor(device, { onEvent = () => {}, modeSwitchDelayMs = 200 } = {}) {
     if (!device?.gatt) throw new TypeError('Bluetooth device requires GATT');
@@ -66,6 +82,15 @@ class BleDeviceClient {
     this.modeCharacteristic = null;
     this.messageCharacteristic = null;
     this.commandCharacteristic = null;
+    this.otaControlCharacteristic = null;
+    this.otaDataCharacteristic = null;
+    this.otaSupported = false;
+    this.otaActive = false;
+    this.activeOtaClient = null;
+    this.activeOtaRequestId = null;
+    this.otaPreparationAbort = null;
+    this.otaRun = null;
+    this.expectingOtaReboot = false;
     this.properties = new Map();
     this.reportedValues = {};
     this.notificationListeners = [];
@@ -77,6 +102,7 @@ class BleDeviceClient {
   async connect() {
     let modeEnabled = false;
     this.reportedValues = {};
+    this.expectingOtaReboot = false;
     try {
       const server = await this.device.gatt.connect();
       const service = await server.getPrimaryService(BLE_UUIDS.service);
@@ -85,6 +111,9 @@ class BleDeviceClient {
       this.modeCharacteristic = characteristics.find((item) => sameUuid(item.uuid, BLE_UUIDS.mode));
       this.messageCharacteristic = characteristics.find((item) => sameUuid(item.uuid, BLE_UUIDS.message));
       this.commandCharacteristic = characteristics.find((item) => sameUuid(item.uuid, BLE_UUIDS.command));
+      this.otaControlCharacteristic = characteristics.find((item) => sameUuid(item.uuid, BLE_UUIDS.otaControl));
+      this.otaDataCharacteristic = characteristics.find((item) => sameUuid(item.uuid, BLE_UUIDS.otaData));
+      this.otaSupported = Boolean(this.otaControlCharacteristic && this.otaDataCharacteristic);
       const identityCharacteristic = characteristics.find((item) => sameUuid(item.uuid, BLE_UUIDS.identity));
       if (!this.modeCharacteristic) throw new Error('Characteristic 0xFF02 not found');
       if (!this.commandCharacteristic) throw new Error('Characteristic 0xFF03 not found');
@@ -130,6 +159,7 @@ class BleDeviceClient {
         type: this.type,
         connectionType: 'ble',
         firmwareVersion: this.firmwareVersion,
+        otaSupported: this.otaSupported,
         legacyIdentity: this.legacyIdentity,
         browserDeviceId: this.browserDeviceId,
         data,
@@ -162,6 +192,8 @@ class BleDeviceClient {
         || sameUuid(characteristic.uuid, BLE_UUIDS.message)
         || sameUuid(characteristic.uuid, BLE_UUIDS.command)
         || sameUuid(characteristic.uuid, BLE_UUIDS.identity)
+        || sameUuid(characteristic.uuid, BLE_UUIDS.otaControl)
+        || sameUuid(characteristic.uuid, BLE_UUIDS.otaData)
       ) {
         continue;
       }
@@ -256,7 +288,10 @@ class BleDeviceClient {
   }
 
   async send(message) {
-    if (!this.connected) throw new Error(`BLE device is not connected: ${this.id}`);
+    if (this.otaActive || this.expectingOtaReboot) {
+      throw bleOtaError('BLE_OTA_IN_PROGRESS', '蓝牙升级正在进行或设备即将重启');
+    }
+    if (!this.connected || this.disconnectPromise) throw new Error(`BLE device is not connected: ${this.id}`);
     if (message?.method === 'update') {
       const updates = Object.entries(message).filter(([key]) => key !== 'method');
       return this.enqueueWrite(async () => {
@@ -277,6 +312,81 @@ class BleDeviceClient {
     ));
   }
 
+  async safeStopProperties(overrides, { signal, bestEffort = false } = {}) {
+    // Safety defaults take precedence over options supplied with a job.
+    const safe = { ...overrides, ...SAFE_DISCONNECT_PROPERTIES[this.type] };
+    for (const [name, value] of Object.entries(safe)) {
+      signal?.throwIfAborted();
+      const characteristic = this.properties.get(name)?.characteristic;
+      if (!characteristic || !(characteristic.properties.write || characteristic.properties.writeWithoutResponse)) continue;
+      try {
+        if (!bestEffort && !characteristic.properties.write) {
+          throw new Error(`BLE property does not support acknowledged writes: ${name}`);
+        }
+        await writeCharacteristic(characteristic, encodePropertyValue(name, value));
+      } catch (error) {
+        if (!bestEffort) throw error;
+      }
+    }
+  }
+
+  async runBleOta(payload, { requestId, onProgress, ...options } = {}) {
+    const isConnected = () => this.connected && this.device.gatt.connected;
+    if (!isConnected() || this.disconnectPromise) {
+      throw bleOtaError('BLE_DEVICE_NOT_CONNECTED', '蓝牙设备未连接');
+    }
+    if (!this.otaSupported) throw bleOtaError('BLE_OTA_NOT_SUPPORTED', '当前设备固件不支持蓝牙升级');
+    if (this.otaActive || this.expectingOtaReboot) {
+      throw bleOtaError('BLE_OTA_IN_PROGRESS', '蓝牙升级正在进行或设备即将重启');
+    }
+
+    // Reserve before yielding so no new command can overtake the queued writes.
+    this.otaActive = true;
+    this.expectingOtaReboot = false;
+    this.activeOtaRequestId = requestId;
+    const preparation = new AbortController();
+    this.otaPreparationAbort = preparation;
+    const safeStop = this.enqueueWrite(async () => {
+      preparation.signal.throwIfAborted();
+      if (!isConnected()) throw bleOtaError('BLE_OTA_DISCONNECTED', '设备在蓝牙升级过程中断开连接');
+      try {
+        await this.safeStopProperties(payload?.safeStopProperties, { signal: preparation.signal });
+      } catch (error) {
+        preparation.signal.throwIfAborted();
+        if (!isConnected()) throw bleOtaError('BLE_OTA_DISCONNECTED', '设备在蓝牙升级过程中断开连接');
+        throw bleOtaError('BLE_OTA_SAFE_STOP_FAILED', `蓝牙升级前安全停机失败: ${error.message}`);
+      }
+    });
+    this.otaRun = (async () => {
+      await waitForPreparation(safeStop, preparation.signal);
+      preparation.signal.throwIfAborted();
+      const client = new BleOtaClient({
+        ...options, controlCharacteristic: this.otaControlCharacteristic,
+        dataCharacteristic: this.otaDataCharacteristic, isConnected,
+      });
+      this.activeOtaClient = client;
+      const result = await client.run({ ...payload, onProgress });
+      this.expectingOtaReboot = true;
+      return result;
+    })().finally(() => {
+      this.otaActive = false;
+      this.activeOtaClient = null;
+      this.activeOtaRequestId = null;
+      this.otaPreparationAbort = null;
+      this.otaRun = null;
+    });
+    return this.otaRun;
+  }
+
+  async abortBleOta(requestId) {
+    if (!this.otaActive || (requestId != null && requestId !== this.activeOtaRequestId)) {
+      return { ok: true, aborted: false };
+    }
+    if (this.activeOtaClient) return { ok: true, ...await this.activeOtaClient.abort() };
+    this.otaPreparationAbort.abort(bleOtaError('BLE_OTA_ABORTED', '蓝牙升级已取消'));
+    return { ok: true, aborted: true };
+  }
+
   async disconnect() {
     if (this.disconnectPromise) return this.disconnectPromise;
     this.disconnectPromise = this.performDisconnect();
@@ -289,32 +399,31 @@ class BleDeviceClient {
 
   async performDisconnect() {
     try {
-      if (this.connected) {
-        const safe = SAFE_DISCONNECT_PROPERTIES[this.type] || {};
-        const supported = Object.fromEntries(
-          Object.entries(safe).filter(([name]) => this.properties.has(name)),
-        );
-        if (Object.keys(supported).length > 0) {
-          try { await this.send({ method: 'update', ...supported }); } catch (_) {}
-        }
+      if (this.otaActive) {
+        const run = this.otaRun;
+        await this.abortBleOta();
+        await run?.catch(() => {});
+      }
+      if (this.connected && !this.expectingOtaReboot) {
         try {
           await this.writeChain.catch(() => {});
+          await this.safeStopProperties(undefined, { bestEffort: true });
           await writeCharacteristic(this.modeCharacteristic, Uint8Array.of(0));
         } catch (_) {}
       }
       if (this.device.gatt.connected) this.device.gatt.disconnect();
     } finally {
-      this.connected = false;
-      this.cleanupListeners();
-      this.onEvent('disconnected', { id: this.id });
+      this.handleGattDisconnected();
     }
   }
 
   handleGattDisconnected() {
     if (!this.connected) return;
+    if (this.activeOtaClient?.completed) this.expectingOtaReboot = true;
+    this.activeOtaClient?.notifyDisconnected();
     this.connected = false;
     this.cleanupListeners();
-    this.onEvent('disconnected', { id: this.id });
+    this.onEvent('disconnected', { id: this.id, ...(this.expectingOtaReboot ? { expectedReboot: true } : {}) });
   }
 
   cleanupListeners() {

@@ -1,6 +1,6 @@
 const { ipcRenderer } = require('electron');
 const { BleDeviceClient } = require('./ble/deviceClient');
-const { BLE_UUIDS } = require('./ble/protocol');
+const { BLE_UUIDS, UNDERSILICON_BLE_NAME_PREFIXES } = require('./ble/protocol');
 const { BlufiProvisionClient } = require('./blufi/provisionClient');
 const { BrandBleClient, V2_UUIDS, DGLAB_V2_NAMES } = require('./ble/brandDeviceClient');
 const { YcyBleClient } = require('./ble/ycyDeviceClient');
@@ -61,6 +61,43 @@ ipcRenderer.on('ble:command', async (_event, request) => {
   }
 });
 
+ipcRenderer.on('ble:ota-start', async (_event, request) => {
+  const { id, requestId, payload } = request || {};
+  const client = bleClients.get(id);
+  if (!client) {
+    ipcRenderer.send('ble:ota-result', {
+      id, requestId, ok: false, code: 'BLE_DEVICE_NOT_CONNECTED', error: 'BLE device is not connected',
+    });
+    return;
+  }
+  try {
+    ipcRenderer.send('ble:ota-progress', {
+      id, requestId, progress: { stage: 'starting', progress: 0, msg: '正在准备设备蓝牙升级...' },
+    });
+    const result = await client.runBleOta(payload, {
+      requestId,
+      onProgress: (progress) => ipcRenderer.send('ble:ota-progress', { id, requestId, progress }),
+    });
+    ipcRenderer.send('ble:ota-result', { id, requestId, ok: true, result });
+  } catch (error) {
+    ipcRenderer.send('ble:ota-result', {
+      id, requestId, ok: false, code: error?.code || 'BLE_OTA_FAILED', error: error?.message || String(error),
+    });
+  }
+});
+
+ipcRenderer.on('ble:ota-abort', async (_event, request) => {
+  const { id, requestId, abortRequestId } = request || {};
+  const client = bleClients.get(id);
+  let result;
+  try {
+    result = await client?.abortBleOta(requestId) ?? { ok: true, aborted: false };
+  } catch (error) {
+    result = { ok: false, aborted: false, code: error.code, message: error.message };
+  }
+  if (abortRequestId) ipcRenderer.send('ble:ota-abort-result', { id, requestId, abortRequestId, ...result });
+});
+
 ipcRenderer.on('ble:disconnect-all', async (_event, request) => {
   let ok = false;
   try {
@@ -74,6 +111,15 @@ ipcRenderer.on('ble:disconnect-all', async (_event, request) => {
   }
 });
 
+async function requestBleDevice(purpose, options) {
+  const scan = await ipcRenderer.invoke('ble:begin-scan', purpose);
+  try {
+    return { device: await navigator.bluetooth.requestDevice(options), generation: scan?.generation };
+  } finally {
+    await Promise.resolve(ipcRenderer.invoke('ble:end-scan', scan?.scanId)).catch(() => {});
+  }
+}
+
 window.bleApi = {
   isSupported: () => !!navigator.bluetooth?.requestDevice,
   connect: async () => {
@@ -82,15 +128,21 @@ window.bleApi = {
       error.code = 'BLE_NOT_SUPPORTED';
       throw error;
     }
-    const device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: 'BLUFI' }],
+    const { device, generation } = await requestBleDevice('device', {
+      filters: [
+        { namePrefix: 'BLUFI' },
+        { services: [BLE_UUIDS.service] },
+        ...UNDERSILICON_BLE_NAME_PREFIXES.map((namePrefix) => ({ namePrefix })),
+      ],
       optionalServices: [BLE_UUIDS.service],
     });
-    const client = new BleDeviceClient(device, { onEvent: emitBleClientEvent });
+    const client = new BleDeviceClient(device, {
+      onEvent: (event, payload) => emitBleClientEvent(event, { ...payload, generation }),
+    });
     try {
       const metadata = await client.connect();
       bleClients.set(metadata.id, client);
-      await ipcRenderer.invoke('ble:connected', metadata);
+      await ipcRenderer.invoke('ble:connected', metadata, generation);
       return metadata;
     } catch (error) {
       bleClients.delete(client.id);
@@ -352,7 +404,9 @@ window.provisionApi = {
   isSupported: () => !!navigator.bluetooth?.requestDevice,
   provision: (credentials, onStatus) => {
     const client = new BlufiProvisionClient({
-      bluetooth: navigator.bluetooth,
+      bluetooth: navigator.bluetooth && {
+        requestDevice: async (options) => (await requestBleDevice('blufi', options)).device,
+      },
       onStatus,
       locale: resolveAppLocale(
         window.localStorage && window.localStorage.getItem('app-locale'),

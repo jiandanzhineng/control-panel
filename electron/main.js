@@ -915,7 +915,7 @@ function createWindow() {
   // 游戏页 iframe 与面板的麦克风：只放行本机来源，其余权限保持默认。
   attachGameMediaPermissions(win.webContents.session);
   bleMainIntegration.attachWindow(win);
-  brandBleMainIntegration?.attachWindow(win);
+  brandBleMainIntegration?.attachWindow(win, { hasDeviceScan: bleMainIntegration.hasActiveScan });
   win.on('close', (event) => quitCoordinator.handleWindowClose(event));
 
   // 外部链接（target="_blank" 或 window.open）使用系统默认浏览器打开，而非 Electron 新窗口

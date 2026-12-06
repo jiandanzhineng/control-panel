@@ -71,9 +71,11 @@ function toFirmwareInfo(entry) {
 }
 
 function findFirmware(manifest, deviceType, kind) {
+  const normalizedType = String(deviceType || '').trim().toUpperCase();
+  if (!normalizedType) return undefined;
   return manifest.firmwares.find((item) => (
     item
-    && item.device === deviceType
+    && String(item.device || '').trim().toUpperCase() === normalizedType
     && item.kind === kind
     && item.object_key
   ));

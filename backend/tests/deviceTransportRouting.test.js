@@ -20,11 +20,13 @@ jest.mock('../services/nicknameService', () => ({
 
 jest.mock('../services/firmwareOtaService', () => ({
   recordOtaStatus: jest.fn(),
+  getActiveOtaTransport: jest.fn(),
 }));
 
 const deviceService = require('../services/deviceService');
 const deviceConnections = require('../services/deviceConnectionService');
 const fileStorage = require('../utils/fileStorage');
+const firmwareOtaService = require('../services/firmwareOtaService');
 
 describe('device transport routing', () => {
   beforeEach(() => {
@@ -32,6 +34,8 @@ describe('device transport routing', () => {
     deviceService.clearRuntimeTransports();
     deviceService.stopOfflineCheck();
     fileStorage.getItem.mockReturnValue(null);
+    firmwareOtaService.getActiveOtaTransport.mockReset();
+    firmwareOtaService.recordOtaStatus.mockClear();
   });
 
   it('routes an existing device operation through its connected BLE transport', () => {
@@ -206,6 +210,23 @@ describe('device transport routing', () => {
       controlConnection: 'mqtt',
       connections: [{ type: 'mqtt' }, { type: 'serial' }],
     });
+  });
+
+  it('blocks control-transport changes during OTA and labels status with the actual source', () => {
+    const id = 'aabbccddeeff';
+    for (const connectionType of ['ble', 'serial']) {
+      deviceService.connectTransportDevice({ id, type: 'TD01', connectionType }, { send() {} });
+    }
+    firmwareOtaService.getActiveOtaTransport.mockReturnValue('ble');
+    expect(() => deviceService.setControlConnection(id, 'serial')).toThrow(/固件升级/);
+    expect(deviceConnections.getControlConnection(id).type).toBe('ble');
+    expect(deviceService.setControlConnection(id, 'ble').controlConnection).toBe('ble');
+
+    const payload = { method: 'ota_status', status: 'downloading', progress: 1, transport: 'ble' };
+    deviceService.handleTransportMessage(id, payload, 'serial');
+    expect(firmwareOtaService.recordOtaStatus).toHaveBeenCalledWith(id, payload, { sourceTransport: 'serial' });
+    firmwareOtaService.getActiveOtaTransport.mockReturnValue(null);
+    expect(deviceService.setControlConnection(id, 'serial').controlConnection).toBe('serial');
   });
 
   it('expires only MQTT while serial and BLE keep the physical device online', async () => {

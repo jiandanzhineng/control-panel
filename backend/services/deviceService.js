@@ -563,6 +563,7 @@ function connectTransportDevice(deviceData, transport) {
       ...(deviceData.portPath ? { portPath: deviceData.portPath } : {}),
       ...(deviceData.browserDeviceId ? { browserDeviceId: deviceData.browserDeviceId } : {}),
       ...(deviceData.legacyIdentity !== undefined ? { legacyIdentity: !!deviceData.legacyIdentity } : {}),
+      ...(deviceData.otaSupported !== undefined ? { otaSupported: !!deviceData.otaSupported } : {}),
     },
   });
   device.name = deviceData.name || device.name;
@@ -606,7 +607,7 @@ function handleTransportMessage(deviceId, payload, connectionType) {
       updateDeviceData(deviceId, update);
     }
   } else if (payload.method === 'ota_status') {
-    firmwareOtaService.recordOtaStatus(deviceId, payload);
+    firmwareOtaService.recordOtaStatus(deviceId, payload, { sourceTransport: connectionType });
   }
   deviceConnections.touchConnection(deviceId, connectionType, {
     firmwareVersion: payload.ver,
@@ -641,6 +642,12 @@ function setControlConnection(deviceId, connectionType) {
   if (!device) {
     const error = new Error('设备不存在');
     error.code = 'DEVICE_NOT_FOUND';
+    throw error;
+  }
+  const activeTransport = firmwareOtaService.getActiveOtaTransport?.(deviceId);
+  if (activeTransport && activeTransport !== connectionType) {
+    const error = new Error('该设备正在进行固件升级，无法切换控制通道');
+    error.code = 'OTA_ALREADY_IN_PROGRESS';
     throw error;
   }
   deviceConnections.setControlConnection(deviceId, connectionType);
