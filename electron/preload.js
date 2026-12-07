@@ -1,6 +1,7 @@
 const { ipcRenderer } = require('electron');
 const { BleDeviceClient } = require('./ble/deviceClient');
-const { BLE_UUIDS } = require('./ble/protocol');
+const { bleOtaError } = require('./ble/bleOtaClient');
+const { BLE_UUIDS, UNDERSILICON_BLE_NAME_PREFIXES } = require('./ble/protocol');
 const { BlufiProvisionClient } = require('./blufi/provisionClient');
 const { BrandBleClient, V2_UUIDS, DGLAB_V2_NAMES } = require('./ble/brandDeviceClient');
 const { YcyBleClient } = require('./ble/ycyDeviceClient');
@@ -10,32 +11,130 @@ const { resolveAppLocale } = require('./locale');
 
 const BACKEND_URL = process.env.BACKEND_URL || 'http://127.0.0.1:3000';
 const bleClients = new Map();
+let bleSessionSequence = 0;
+let disconnectAllEpoch = 0;
 
-function emitBleClientEvent(event, payload) {
-  if (event === 'property') {
+function createBleSessionId() {
+  return `ble-session-${Date.now()}-${++bleSessionSequence}`;
+}
+
+function getMatchingBleClient(id, sessionId) {
+  const client = bleClients.get(id);
+  if (!client) return null;
+  if (sessionId && client.sessionId && client.sessionId !== sessionId) return null;
+  return client;
+}
+
+function findBleClientsForDevice(device) {
+  const matches = [];
+  for (const [id, client] of bleClients.entries()) {
+    if (client.device === device || (device?.id && client.browserDeviceId === device.id)) {
+      matches.push([id, client]);
+    }
+  }
+  return matches;
+}
+
+function formatDisconnectResult(result) {
+  const safeStopConfirmed = result?.safeStopConfirmed === true;
+  const linkClosed = result?.linkClosed === true;
+  return {
+    ok: result?.ok === true && safeStopConfirmed && linkClosed,
+    safeStopConfirmed,
+    linkClosed,
+    ...(result?.alreadyDisconnected ? { alreadyDisconnected: true } : {}),
+    ...(result?.safeStopTimedOut ? { safeStopTimedOut: true } : {}),
+    ...(result?.modeCloseTimedOut || result?.queueTimedOut || result?.closeTimedOut ? { closeTimedOut: true } : {}),
+    ...(result?.forcedDisconnect ? { forcedDisconnect: true } : {}),
+    ...(result?.failedSafeStopProperties?.length ? { failedSafeStopProperties: result.failedSafeStopProperties } : {}),
+  };
+}
+
+function emitBleClientEvent(client, event, payload) {
+  if (bleClients.get(payload.id) !== client) return;
+  if (event === 'disconnected') {
+    if (!client.device?.gatt?.connected) {
+      bleClients.delete(payload.id);
+    }
+    ipcRenderer.send('ble:disconnected', payload);
+  } else if (event === 'property') {
     ipcRenderer.send('ble:property', payload);
   } else if (event === 'message') {
     ipcRenderer.send('ble:message', payload);
-  } else if (event === 'disconnected') {
-    bleClients.delete(payload.id);
-    ipcRenderer.send('ble:disconnected', payload);
   } else if (event === 'error') {
     ipcRenderer.send('ble:command-error', payload);
   }
 }
 
-async function disconnectAllBleClients() {
-  await Promise.allSettled([...bleClients.values()].map((client) => client.disconnect()));
-  bleClients.clear();
-  return { ok: true };
+async function disconnectAllBleClients({ totalTimeoutMs, deadlineAt } = {}) {
+  disconnectAllEpoch += 1;
+  const targets = [...bleClients.entries()];
+  const hasTimeout = Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0;
+  const hasDeadline = Number.isFinite(deadlineAt);
+  const disconnectOpts = hasTimeout || hasDeadline
+    ? {
+      ...(hasTimeout ? { totalTimeoutMs } : {}),
+      ...(hasDeadline ? { deadlineAt } : {}),
+    }
+    : undefined;
+  const results = await Promise.allSettled(targets.map(([, client]) => client.disconnect(disconnectOpts)));
+  let ok = true;
+  let safeStopConfirmed = true;
+  let linkClosed = true;
+  let safeStopTimedOut = false;
+  let closeTimedOut = false;
+  let forcedDisconnect = false;
+  const unconfirmedDeviceIds = [];
+  results.forEach((entry, index) => {
+    const [id, client] = targets[index];
+    if (entry.status === 'rejected') {
+      ok = false;
+      safeStopConfirmed = false;
+      linkClosed = false;
+      unconfirmedDeviceIds.push(id);
+      return;
+    }
+    const value = entry.value;
+    const targetLinkClosed = value && typeof value === 'object' ? value.linkClosed !== false : true;
+    if (targetLinkClosed && bleClients.get(id) === client) {
+      bleClients.delete(id);
+    }
+    if (value && typeof value === 'object') {
+      if (value.ok === false) ok = false;
+      if (value.linkClosed === false) {
+        linkClosed = false;
+        ok = false;
+      }
+      if (value.safeStopConfirmed === false) {
+        safeStopConfirmed = false;
+        ok = false;
+        unconfirmedDeviceIds.push(id);
+      }
+      if (value.safeStopTimedOut) safeStopTimedOut = true;
+      if (value.modeCloseTimedOut || value.queueTimedOut) closeTimedOut = true;
+      if (value.forcedDisconnect) forcedDisconnect = true;
+    }
+  });
+  return {
+    ok,
+    safeStopConfirmed,
+    linkClosed,
+    ...(safeStopTimedOut ? { safeStopTimedOut: true } : {}),
+    ...(closeTimedOut ? { closeTimedOut: true } : {}),
+    ...(forcedDisconnect ? { forcedDisconnect: true } : {}),
+    ...(unconfirmedDeviceIds.length ? { unconfirmedDeviceIds } : {}),
+  };
 }
 
 ipcRenderer.on('ble:command', async (_event, request) => {
-  const client = bleClients.get(request?.id);
+  const sessionId = request?.sessionId;
+  const sessionField = sessionId ? { sessionId } : {};
+  const client = getMatchingBleClient(request?.id, sessionId);
   if (!client) {
     ipcRenderer.send('ble:command-result', {
       id: request?.id,
       requestId: request?.requestId,
+      ...sessionField,
       ok: false,
       code: 'BLE_DEVICE_NOT_CONNECTED',
       error: 'BLE device is not connected',
@@ -43,16 +142,29 @@ ipcRenderer.on('ble:command', async (_event, request) => {
     return;
   }
   try {
-    await client.send(request.message);
+    await client.send(request.message, {
+      onQueued: () => ipcRenderer.send('ble:command-queued', {
+        id: request.id,
+        requestId: request.requestId,
+        ...sessionField,
+      }),
+      onStart: () => ipcRenderer.send('ble:command-started', {
+        id: request.id,
+        requestId: request.requestId,
+        ...sessionField,
+      }),
+    });
     ipcRenderer.send('ble:command-result', {
       id: request.id,
       requestId: request.requestId,
+      ...sessionField,
       ok: true,
     });
   } catch (error) {
     ipcRenderer.send('ble:command-result', {
       id: request.id,
       requestId: request.requestId,
+      ...sessionField,
       ok: false,
       code: error?.code || 'BLE_COMMAND_FAILED',
       error: error?.message || String(error),
@@ -61,18 +173,86 @@ ipcRenderer.on('ble:command', async (_event, request) => {
   }
 });
 
-ipcRenderer.on('ble:disconnect-all', async (_event, request) => {
-  let ok = false;
+ipcRenderer.on('ble:disconnect-session', (_event, request) => {
+  const client = getMatchingBleClient(request?.id, request?.sessionId);
+  if (!client) return;
+  if (typeof client.tripGattCircuitBreaker === 'function') {
+    client.tripGattCircuitBreaker(undefined, {
+      forcedReason: bleOtaError('BLE_OTA_DISCONNECTED', '蓝牙会话被强制断开'),
+    });
+  } else {
+    void client.disconnect?.().catch(() => {});
+  }
+});
+
+ipcRenderer.on('ble:ota-start', async (_event, request) => {
+  const { id, requestId, payload, sessionId } = request || {};
+  const sessionField = sessionId ? { sessionId } : {};
+  const client = getMatchingBleClient(id, sessionId);
+  if (!client) {
+    ipcRenderer.send('ble:ota-result', {
+      id, requestId, ...sessionField, ok: false, code: 'BLE_DEVICE_NOT_CONNECTED', error: 'BLE device is not connected',
+    });
+    return;
+  }
   try {
-    const result = await disconnectAllBleClients();
-    ok = result.ok;
-  } finally {
-    ipcRenderer.send('ble:disconnect-all-complete', {
-      requestId: request?.requestId,
-      ok,
+    ipcRenderer.send('ble:ota-progress', {
+      id, requestId, ...sessionField, progress: { stage: 'starting', progress: 0, msg: '正在准备设备蓝牙升级...' },
+    });
+    const result = await client.runBleOta(payload, {
+      requestId,
+      onProgress: (progress) => ipcRenderer.send('ble:ota-progress', { id, requestId, ...sessionField, progress }),
+    });
+    ipcRenderer.send('ble:ota-result', { id, requestId, ...sessionField, ok: true, result });
+  } catch (error) {
+    ipcRenderer.send('ble:ota-result', {
+      id, requestId, ...sessionField, ok: false, code: error?.code || 'BLE_OTA_FAILED', error: error?.message || String(error),
     });
   }
 });
+
+ipcRenderer.on('ble:ota-abort', async (_event, request) => {
+  const { id, requestId, abortRequestId, sessionId } = request || {};
+  const sessionField = sessionId ? { sessionId } : {};
+  const client = getMatchingBleClient(id, sessionId);
+  let result;
+  try {
+    result = await client?.abortBleOta(requestId) ?? { ok: true, aborted: false };
+  } catch (error) {
+    result = { ok: false, aborted: false, code: error.code, message: error.message };
+  }
+  if (abortRequestId) ipcRenderer.send('ble:ota-abort-result', { id, requestId, abortRequestId, ...sessionField, ...result });
+});
+
+ipcRenderer.on('ble:disconnect-all', async (_event, request) => {
+  let result = { ok: false, safeStopConfirmed: false, linkClosed: false };
+  try {
+    result = await disconnectAllBleClients({
+      totalTimeoutMs: request?.timeoutMs,
+      ...(Number.isFinite(request?.deadlineAt) ? { deadlineAt: request.deadlineAt } : {}),
+    });
+  } finally {
+    ipcRenderer.send('ble:disconnect-all-complete', {
+      requestId: request?.requestId,
+      ok: result.ok === true,
+      safeStopConfirmed: result.safeStopConfirmed === true,
+      linkClosed: result.linkClosed === true,
+      ...(result.safeStopTimedOut ? { safeStopTimedOut: true } : {}),
+      ...(result.closeTimedOut ? { closeTimedOut: true } : {}),
+      ...(result.forcedDisconnect ? { forcedDisconnect: true } : {}),
+      ...(result.unconfirmedDeviceIds?.length ? { unconfirmedDeviceIds: result.unconfirmedDeviceIds } : {}),
+    });
+  }
+});
+
+async function requestBleDevice(purpose, options) {
+  const scan = await ipcRenderer.invoke('ble:begin-scan', purpose);
+  try {
+    return { device: await navigator.bluetooth.requestDevice(options), generation: scan?.generation };
+  } finally {
+    await Promise.resolve(ipcRenderer.invoke('ble:end-scan', scan?.scanId)).catch(() => {});
+  }
+}
 
 window.bleApi = {
   isSupported: () => !!navigator.bluetooth?.requestDevice,
@@ -82,28 +262,78 @@ window.bleApi = {
       error.code = 'BLE_NOT_SUPPORTED';
       throw error;
     }
-    const device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: 'BLUFI' }],
+    const connectEpoch = disconnectAllEpoch;
+    const { device, generation } = await requestBleDevice('device', {
+      filters: [
+        { namePrefix: 'BLUFI' },
+        { services: [BLE_UUIDS.service] },
+        ...UNDERSILICON_BLE_NAME_PREFIXES.map((namePrefix) => ({ namePrefix })),
+      ],
       optionalServices: [BLE_UUIDS.service],
     });
-    const client = new BleDeviceClient(device, { onEvent: emitBleClientEvent });
+    if (connectEpoch !== disconnectAllEpoch) {
+      throw bleOtaError('BLE_DEVICE_NOT_CONNECTED', 'BLE connection cancelled');
+    }
+
+    // Disconnect any existing session on the same BluetoothDevice cleanly before reconnecting.
+    for (const [oldId, oldClient] of findBleClientsForDevice(device)) {
+      await oldClient.disconnect().catch(() => {});
+      if (bleClients.get(oldId) === oldClient) bleClients.delete(oldId);
+    }
+    if (connectEpoch !== disconnectAllEpoch) {
+      throw bleOtaError('BLE_DEVICE_NOT_CONNECTED', 'BLE connection cancelled');
+    }
+
+    const sessionId = createBleSessionId();
+    const client = new BleDeviceClient(device, {
+      sessionId,
+      onEvent: (event, payload) => emitBleClientEvent(client, event, { ...payload, generation, sessionId }),
+    });
+    let connectedId = null;
+    let connectedRegistered = false;
+    let previousClient = null;
     try {
       const metadata = await client.connect();
-      bleClients.set(metadata.id, client);
-      await ipcRenderer.invoke('ble:connected', metadata);
-      return metadata;
+      if (connectEpoch !== disconnectAllEpoch) {
+        throw bleOtaError('BLE_DEVICE_NOT_CONNECTED', 'BLE connection cancelled');
+      }
+      const connectedMeta = { ...metadata, sessionId };
+      connectedId = connectedMeta.id;
+      previousClient = bleClients.get(connectedId) || null;
+      bleClients.set(connectedId, client);
+      await ipcRenderer.invoke('ble:connected', connectedMeta, generation);
+      connectedRegistered = true;
+      if (connectEpoch !== disconnectAllEpoch) {
+        throw bleOtaError('BLE_DEVICE_NOT_CONNECTED', 'BLE connection cancelled');
+      }
+      if (previousClient && previousClient !== client) {
+        void previousClient.disconnect?.().catch(() => {});
+      }
+      return connectedMeta;
     } catch (error) {
-      bleClients.delete(client.id);
+      if (connectedId && bleClients.get(connectedId) === client) {
+        if (previousClient && previousClient.connected) bleClients.set(connectedId, previousClient);
+        else bleClients.delete(connectedId);
+      } else if (bleClients.get(client.id) === client) {
+        bleClients.delete(client.id);
+      }
       try { await client.disconnect(); } catch (_) {}
+      if (connectedRegistered && connectedId) {
+        ipcRenderer.send('ble:disconnected', { id: connectedId, generation, sessionId });
+      }
       throw error;
     }
   },
   disconnect: async (id) => {
     const client = bleClients.get(id);
-    if (!client) return { ok: true, alreadyDisconnected: true };
-    await client.disconnect();
-    bleClients.delete(id);
-    return { ok: true };
+    if (!client) {
+      return { ok: true, alreadyDisconnected: true, safeStopConfirmed: true, linkClosed: true };
+    }
+    const result = await client.disconnect();
+    if (result?.linkClosed !== false && bleClients.get(id) === client) {
+      bleClients.delete(id);
+    }
+    return formatDisconnectResult(result);
   },
   disconnectAll: disconnectAllBleClients,
   connectedDeviceIds: () => [...bleClients.keys()],
@@ -352,7 +582,9 @@ window.provisionApi = {
   isSupported: () => !!navigator.bluetooth?.requestDevice,
   provision: (credentials, onStatus) => {
     const client = new BlufiProvisionClient({
-      bluetooth: navigator.bluetooth,
+      bluetooth: navigator.bluetooth && {
+        requestDevice: async (options) => (await requestBleDevice('blufi', options)).device,
+      },
       onStatus,
       locale: resolveAppLocale(
         window.localStorage && window.localStorage.getItem('app-locale'),

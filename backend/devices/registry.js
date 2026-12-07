@@ -138,6 +138,21 @@ const registeredTypes = [
     close: (ctx) => ctx.writeProps({ report_delay_ms: 200 }),
   }),
 
+  new BaseDeviceType({
+    type: 'RT01',
+    name: '负压气动控制器',
+    capabilities: ['sphincterPressure', 'buttonInput'],
+    executionStop: true,
+    close: (ctx) => ctx.writeProps({ motor: 0, target_pressure: 0, deflate: 0 }),
+  }),
+
+  new BaseDeviceType({
+    type: 'HX01',
+    name: '呼吸监测传感器',
+    capabilities: ['reporting', 'buttonInput'],
+    close: (ctx) => ctx.writeProps({ report_delay_ms: 200 }),
+  }),
+
   // 标准蓝牙心率带：纯上行传感器，无动作、无 close（心率不归零，只标记 stale）。
   new BaseDeviceType({
     type: 'HRM',

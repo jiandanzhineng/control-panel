@@ -915,7 +915,7 @@ function createWindow() {
   // 游戏页 iframe 与面板的麦克风：只放行本机来源，其余权限保持默认。
   attachGameMediaPermissions(win.webContents.session);
   bleMainIntegration.attachWindow(win);
-  brandBleMainIntegration?.attachWindow(win);
+  brandBleMainIntegration?.attachWindow(win, { hasDeviceScan: bleMainIntegration.hasActiveScan });
   win.on('close', (event) => quitCoordinator.handleWindowClose(event));
 
   // 外部链接（target="_blank" 或 window.open）使用系统默认浏览器打开，而非 Electron 新窗口
@@ -1296,15 +1296,28 @@ const quitCoordinator = createQuitCoordinator({
     askCloseBehavior();
   },
   shutdown: async () => {
+    const warnIfUnconfirmed = (result) => {
+      if (result && (
+        result.safeStopConfirmed === false
+        || result.linkClosed === false
+        || result.timedOut
+        || result.ok === false
+      )) {
+        console.warn('[electron] BLE disconnect before quit did not confirm safe stop or link close:', result);
+      }
+    };
     if (typeof backendApp?.shutdownBackend === 'function') {
       await backendApp.shutdownBackend('electron-before-quit', {
-        beforeTransportShutdown: () => Promise.all([
-          bleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }),
-          brandBleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }),
-        ]),
+        beforeTransportShutdown: async () => {
+          const [bleResult] = await Promise.all([
+            bleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }),
+            brandBleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }),
+          ]);
+          warnIfUnconfirmed(bleResult);
+        },
       });
     } else {
-      await bleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 });
+      warnIfUnconfirmed(await bleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }));
       await brandBleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 });
       await closeServer(server);
     }

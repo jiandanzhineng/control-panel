@@ -33,6 +33,18 @@ interface UpdateStatus {
   recommendedChannel?: UpdateChannel;
 }
 
+interface BleDisconnectResult {
+  ok: boolean;
+  alreadyDisconnected?: boolean;
+  safeStopConfirmed?: boolean;
+  linkClosed?: boolean;
+  safeStopTimedOut?: boolean;
+  closeTimedOut?: boolean;
+  forcedDisconnect?: boolean;
+  failedSafeStopProperties?: string[];
+  unconfirmedDeviceIds?: string[];
+}
+
 interface Window {
   windowApi?: {
     customTitleBar?: boolean;
@@ -78,8 +90,8 @@ interface Window {
       browserDeviceId: string;
       data: Record<string, unknown>;
     }>;
-    disconnect: (id: string) => Promise<{ ok: boolean; alreadyDisconnected?: boolean }>;
-    disconnectAll: () => Promise<{ ok: boolean }>;
+    disconnect: (id: string) => Promise<BleDisconnectResult>;
+    disconnectAll: () => Promise<BleDisconnectResult>;
     connectedDeviceIds: () => string[];
     selectDevice: (deviceId: string) => Promise<{ ok: boolean }>;
     cancelSelection: () => Promise<{ ok: boolean }>;

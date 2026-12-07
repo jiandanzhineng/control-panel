@@ -2,6 +2,7 @@ const VALID_TRANSPORTS = new Set(['mqtt', 'serial', 'ble', 'remote', 'brand', 'b
 const agentControl = require('./agentControlService');
 
 const devices = new Map();
+let connectionSequence = 0;
 
 function createError(code, message) {
   const error = new Error(message);
@@ -24,6 +25,17 @@ function getOrCreateDevice(deviceId) {
   return entry;
 }
 
+function matchesConnection(connection, matcher) {
+  if (!connection) return false;
+  if (!matcher) return true;
+  if (typeof matcher.send === 'function') {
+    return connection.adapter === matcher;
+  }
+  if (matcher.adapter && connection.adapter !== matcher.adapter) return false;
+  if (matcher.sessionId != null && connection.sessionId !== matcher.sessionId) return false;
+  return true;
+}
+
 function registerConnection(deviceId, type, adapter, details = {}) {
   if (!deviceId) throw createError('DEVICE_ID_REQUIRED', 'Device id is required');
   requireTransport(type);
@@ -34,15 +46,22 @@ function registerConnection(deviceId, type, adapter, details = {}) {
   const now = Date.now();
   const device = getOrCreateDevice(deviceId);
   const existing = device.connections.get(type);
+  const sessionId = details.sessionId ?? adapter.sessionId ?? details.metadata?.sessionId ?? null;
+  const isNewSession = Boolean(existing && sessionId != null && existing.sessionId !== sessionId);
+  const isNewConnection = !existing || isNewSession;
+  const baseMetadata = isNewSession ? {} : (existing?.metadata || {});
   const connection = {
     type,
     adapter,
-    connectedAt: existing?.connectedAt || now,
+    sessionId: sessionId ?? (isNewSession ? null : existing?.sessionId ?? null),
+    connectionSeq: isNewConnection ? ++connectionSequence : existing.connectionSeq,
+    connectedAt: isNewConnection ? now : (existing?.connectedAt || now),
     lastActivity: now,
-    firmwareVersion: details.firmwareVersion ?? existing?.firmwareVersion ?? null,
+    firmwareVersion: details.firmwareVersion ?? (isNewSession ? null : existing?.firmwareVersion ?? null),
     metadata: {
-      ...(existing?.metadata || {}),
+      ...baseMetadata,
       ...(details.metadata || {}),
+      ...(sessionId != null ? { sessionId } : {}),
     },
   };
   device.connections.set(type, connection);
@@ -54,7 +73,7 @@ function registerConnection(deviceId, type, adapter, details = {}) {
 
 function touchConnection(deviceId, type, details = {}) {
   const connection = devices.get(deviceId)?.connections.get(type);
-  if (!connection) return false;
+  if (!matchesConnection(connection, details)) return false;
   connection.lastActivity = Date.now();
   if (details.firmwareVersion !== undefined) {
     connection.firmwareVersion = details.firmwareVersion;
@@ -65,10 +84,10 @@ function touchConnection(deviceId, type, details = {}) {
   return true;
 }
 
-function unregisterConnection(deviceId, type, adapter = null) {
+function unregisterConnection(deviceId, type, matcher = null) {
   const device = devices.get(deviceId);
   const connection = device?.connections.get(type);
-  if (!connection || (adapter && connection.adapter !== adapter)) return false;
+  if (!matchesConnection(connection, matcher)) return false;
 
   device.connections.delete(type);
   if (device.controlConnection === type) {
@@ -127,8 +146,13 @@ function send(deviceId, message = {}) {
   };
 }
 
-function hasConnection(deviceId, type) {
-  return !!devices.get(deviceId)?.connections.has(type);
+function hasConnection(deviceId, type, matcher = null) {
+  const connection = devices.get(deviceId)?.connections.get(type);
+  return matchesConnection(connection, matcher);
+}
+
+function getConnectionRecord(deviceId, type) {
+  return devices.get(deviceId)?.connections.get(type) || null;
 }
 
 function listConnectionRecords(deviceId) {
@@ -157,6 +181,10 @@ function getDeviceConnections(deviceId) {
   };
 }
 
+function getConnectionSequence() {
+  return connectionSequence;
+}
+
 function clear() {
   devices.clear();
 }
@@ -168,6 +196,8 @@ module.exports = {
   unregisterConnection,
   setControlConnection,
   getControlConnection,
+  getConnectionRecord,
+  getConnectionSequence,
   getDeviceConnections,
   listConnectionRecords,
   hasConnection,
