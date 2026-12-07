@@ -142,7 +142,8 @@ const registeredTypes = [
     type: 'RT01',
     name: '负压气动控制器',
     capabilities: ['sphincterPressure', 'buttonInput'],
-    close: (ctx) => ctx.writeProps({ motor: 0, target_pressure: 0 }),
+    executionStop: true,
+    close: (ctx) => ctx.writeProps({ motor: 0, target_pressure: 0, deflate: 0 }),
   }),
 
   new BaseDeviceType({

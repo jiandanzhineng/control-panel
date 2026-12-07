@@ -1296,15 +1296,28 @@ const quitCoordinator = createQuitCoordinator({
     askCloseBehavior();
   },
   shutdown: async () => {
+    const warnIfUnconfirmed = (result) => {
+      if (result && (
+        result.safeStopConfirmed === false
+        || result.linkClosed === false
+        || result.timedOut
+        || result.ok === false
+      )) {
+        console.warn('[electron] BLE disconnect before quit did not confirm safe stop or link close:', result);
+      }
+    };
     if (typeof backendApp?.shutdownBackend === 'function') {
       await backendApp.shutdownBackend('electron-before-quit', {
-        beforeTransportShutdown: () => Promise.all([
-          bleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }),
-          brandBleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }),
-        ]),
+        beforeTransportShutdown: async () => {
+          const [bleResult] = await Promise.all([
+            bleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }),
+            brandBleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }),
+          ]);
+          warnIfUnconfirmed(bleResult);
+        },
       });
     } else {
-      await bleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 });
+      warnIfUnconfirmed(await bleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 }));
       await brandBleMainIntegration?.requestDisconnectAll(mainWindow, { timeoutMs: 3000 });
       await closeServer(server);
     }

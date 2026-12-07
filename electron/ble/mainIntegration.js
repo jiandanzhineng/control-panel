@@ -1,14 +1,19 @@
 const { bleOtaError } = require('./bleOtaClient');
 
+const FINISHING_OTA_STAGES = new Set(['verifying', 'finishing', 'awaiting_reboot', 'confirming_version']);
+
 function createBleMainIntegration({
   ipcMain, getDeviceService, logger = console,
-  otaStartTimeoutMs = 20000, otaStallTimeoutMs = 45000, abortTimeoutMs = 4000,
+  otaStartTimeoutMs = 20000, otaStallTimeoutMs = 45000, otaMaxDurationMs = 900000,
+  otaFinishGraceTimeoutMs = 40000, abortTimeoutMs = 4000,
+  commandTimeoutMs = 8000, commandQueueTimeoutMs = 15000,
 }) {
   const selections = new Map();
   const scanPurposes = new Map();
   const ownerGenerations = new Map();
   const deviceOwners = new Map();
   const commandRequests = new Map();
+  const sessionCommandQueues = new Map();
   const disconnectRequests = new Map();
   const otaRequests = new Map();
   const abortRequests = new Map();
@@ -17,6 +22,7 @@ function createBleMainIntegration({
   let otaRequestSequence = 0;
   let abortRequestSequence = 0;
   let scanSequence = 0;
+  let sessionSequence = 0;
   let handlersRegistered = false;
 
   function selectionFor(sender) {
@@ -32,9 +38,12 @@ function createBleMainIntegration({
     return generation != null && owner?.ownerId === sender.id && owner.generation === generation;
   }
 
-  function isOwner(sender, deviceId, generation) {
+  function isOwner(sender, deviceId, generation, sessionId) {
     const owner = deviceOwners.get(deviceId);
-    return isCurrentOwner(sender, owner) && owner.generation === generation;
+    return isCurrentOwner(sender, owner)
+      && owner.generation === generation
+      && sessionId != null
+      && owner.sessionId === sessionId;
   }
 
   function clearScan(ownerId, selectedId = '') {
@@ -60,47 +69,196 @@ function createBleMainIntegration({
     pending.resolve(result);
   }
 
-  function finishCommandRequest(requestId, result) {
+  function getCommandLane(laneKey, create = false) {
+    let lane = sessionCommandQueues.get(laneKey);
+    if (!lane && create) {
+      lane = { active: null, queue: [] };
+      sessionCommandQueues.set(laneKey, lane);
+    }
+    return lane;
+  }
+
+  function cleanupCommandLane(laneKey) {
+    const lane = sessionCommandQueues.get(laneKey);
+    if (lane && !lane.active && lane.queue.length === 0) {
+      sessionCommandQueues.delete(laneKey);
+    }
+  }
+
+  function armCommandTimer(pending, durationMs) {
+    clearTimeout(pending.timer);
+    pending.timer = setTimeout(() => {
+      finishCommandRequest(pending.requestId, {
+        ok: false,
+        code: 'BLE_COMMAND_TIMEOUT',
+        error: 'BLE command execution timed out',
+      }, { skipDrain: true });
+      if (!pending.sender.isDestroyed() && isOwner(pending.sender, pending.deviceId, pending.generation, pending.sessionId)) {
+        try { pending.sender.send('ble:disconnect-session', { id: pending.deviceId, sessionId: pending.sessionId }); } catch (_) {}
+      }
+    }, durationMs);
+  }
+
+  function drainCommandLane(laneKey) {
+    const lane = sessionCommandQueues.get(laneKey);
+    if (!lane || lane.active) return;
+    while (lane.queue.length > 0 && !lane.active) {
+      const next = lane.queue.shift();
+      if (!commandRequests.has(next.requestId)) continue;
+      clearTimeout(next.timer);
+      next.timer = null;
+      if (next.sender.isDestroyed() || !isOwner(next.sender, next.deviceId, next.generation, next.sessionId)) {
+        finishCommandRequest(next.requestId, {
+          ok: false,
+          code: 'BLE_DEVICE_NOT_CONNECTED',
+          error: 'BLE device is not connected',
+        }, { skipDrain: true });
+        continue;
+      }
+      lane.active = next;
+      next.dispatched = true;
+      armCommandTimer(next, next.execTimeoutMs);
+      try {
+        next.sender.send('ble:command', {
+          id: next.deviceId,
+          sessionId: next.sessionId,
+          message: next.message,
+          requestId: next.requestId,
+        });
+      } catch (error) {
+        finishCommandRequest(next.requestId, { code: error.code, error: error.message }, { skipDrain: true });
+      }
+    }
+    cleanupCommandLane(laneKey);
+  }
+
+  function finishCommandRequest(requestId, result, { skipDrain = false } = {}) {
     const pending = commandRequests.get(requestId);
     if (!pending) return;
     commandRequests.delete(requestId);
     clearTimeout(pending.timer);
+    pending.timer = null;
+    const lane = sessionCommandQueues.get(pending.laneKey);
+    if (lane) {
+      if (lane.active === pending) {
+        lane.active = null;
+      } else {
+        const idx = lane.queue.indexOf(pending);
+        if (idx >= 0) lane.queue.splice(idx, 1);
+      }
+      cleanupCommandLane(pending.laneKey);
+    }
     if (result?.ok === true) {
       pending.resolve({ ok: true });
-      return;
+    } else {
+      const error = new Error(result?.error || 'BLE command failed');
+      error.code = result?.code || 'BLE_COMMAND_FAILED';
+      pending.reject(error);
     }
-    const error = new Error(result?.error || 'BLE command failed');
-    error.code = result?.code || 'BLE_COMMAND_FAILED';
-    pending.reject(error);
+    if (!skipDrain) {
+      drainCommandLane(pending.laneKey);
+    }
   }
 
-  function sendCommand(sender, deviceId, generation, message, { timeoutMs = 8000 } = {}) {
+  function rejectPendingSessionRequests(
+    deviceId,
+    sessionId,
+    { expectedReboot = false, preserveFinishingOta = false, otaFailure = null } = {},
+  ) {
+    for (const [abortRequestId, pending] of [...abortRequests.entries()]) {
+      if (pending.deviceId === deviceId && pending.sessionId === sessionId) {
+        const targetOta = otaRequests.get(pending.requestId);
+        const keepFinishing = expectedReboot === true || (preserveFinishingOta === true && targetOta?.finishing === true);
+        finishAbortRequest(abortRequestId, {
+          ok: true,
+          aborted: !keepFinishing,
+          ...(keepFinishing && { code: 'BLE_OTA_CANNOT_ABORT_FINISHING' }),
+        });
+      }
+    }
+    for (const [requestId, pending] of [...commandRequests.entries()]) {
+      if (pending.deviceId === deviceId && pending.sessionId === sessionId) {
+        finishCommandRequest(
+          requestId,
+          { code: 'BLE_DEVICE_NOT_CONNECTED', error: 'BLE device disconnected' },
+          { skipDrain: true },
+        );
+      }
+    }
+    if (expectedReboot !== true) {
+      for (const [requestId, pending] of [...otaRequests.entries()]) {
+        if (pending.deviceId !== deviceId || pending.sessionId !== sessionId) continue;
+        if (otaFailure && otaFailure.requestId === requestId) {
+          finishOtaRequest(requestId, {
+            ok: false,
+            code: otaFailure.code || 'BLE_OTA_FAILED',
+            error: otaFailure.error || 'BLE OTA failed',
+          });
+          continue;
+        }
+        if (preserveFinishingOta === true && pending.finishing) {
+          armFinishGraceTimer(requestId, pending);
+          continue;
+        }
+        finishOtaRequest(requestId, { code: 'BLE_OTA_DISCONNECTED', error: '设备在蓝牙升级过程中断开连接' });
+      }
+    }
+  }
+
+  function computeCommandExecTimeoutMs(message, baseTimeoutMs) {
+    if (message?.method !== 'update') return baseTimeoutMs;
+    const propCount = Object.keys(message).filter((key) => key !== 'method').length;
+    if (propCount <= 1) return baseTimeoutMs;
+    const maxBudget = Math.max(180000, baseTimeoutMs);
+    return Math.min(maxBudget, propCount * baseTimeoutMs);
+  }
+
+  function sendCommand(sender, deviceId, generation, sessionId, message, {
+    timeoutMs = commandTimeoutMs,
+    queueTimeoutMs = commandQueueTimeoutMs,
+  } = {}) {
     if (sender.isDestroyed()) {
       return Promise.reject(new Error(`BLE renderer is unavailable: ${deviceId}`));
     }
-    if (!isOwner(sender, deviceId, generation)) {
+    if (!isOwner(sender, deviceId, generation, sessionId)) {
       return Promise.reject(bleOtaError('BLE_DEVICE_NOT_CONNECTED', 'BLE device is not connected'));
     }
     const requestId = `ble-command-${Date.now()}-${++commandRequestSequence}`;
+    const laneKey = `${deviceId}\0${sessionId}`;
+    const execTimeoutMs = computeCommandExecTimeoutMs(message, timeoutMs);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        finishCommandRequest(requestId, {
-          ok: false,
-          code: 'BLE_COMMAND_TIMEOUT',
-          error: 'BLE command execution timed out',
-        });
-      }, timeoutMs);
-      commandRequests.set(requestId, {
+      const pending = {
         ...ownerFor(sender),
+        sender,
         deviceId,
+        sessionId,
+        laneKey,
+        message,
+        requestId,
+        execTimeoutMs,
+        queueTimeoutMs,
+        dispatched: false,
         resolve,
         reject,
-        timer,
-      });
-      try {
-        sender.send('ble:command', { id: deviceId, message, requestId });
-      } catch (error) {
-        finishCommandRequest(requestId, { code: error.code, error: error.message });
+        timer: null,
+      };
+      commandRequests.set(requestId, pending);
+      const lane = getCommandLane(laneKey, true);
+      if (lane.active) {
+        lane.queue.push(pending);
+        if (Number.isFinite(queueTimeoutMs) && queueTimeoutMs > 0) {
+          pending.timer = setTimeout(() => {
+            // Queue expiration only cancels the unstarted command without disconnecting a healthy link.
+            finishCommandRequest(requestId, {
+              ok: false,
+              code: 'BLE_GATT_QUEUE_TIMEOUT',
+              error: 'BLE command queue timed out',
+            }, { skipDrain: true });
+          }, queueTimeoutMs);
+        }
+      } else {
+        lane.queue.push(pending);
+        drainCommandLane(laneKey);
       }
     });
   }
@@ -110,37 +268,81 @@ function createBleMainIntegration({
     if (!pending) return;
     otaRequests.delete(requestId);
     clearTimeout(pending.timer);
+    clearTimeout(pending.deadlineTimer);
+    clearTimeout(pending.finishGraceTimer);
     if (ok === true) pending.resolve(result);
     else pending.reject(bleOtaError(code || 'BLE_OTA_FAILED', error || 'BLE OTA failed'));
+  }
+
+  function armFinishGraceTimer(requestId, pending, { refresh = false } = {}) {
+    if (otaRequests.get(requestId) !== pending) return;
+    if (pending.finishGraceTimer && !refresh) return;
+    if (pending.finishGraceTimer) clearTimeout(pending.finishGraceTimer);
+    pending.finishGraceTimer = setTimeout(() => {
+      finishOtaRequest(requestId, {
+        code: 'BLE_OTA_FINISH_TIMEOUT',
+        error: '等待设备固件提交结果超时',
+      });
+    }, otaFinishGraceTimeoutMs);
+  }
+
+  function handleOtaTimeout(requestId, pending, code, error) {
+    if (otaRequests.get(requestId) !== pending) return;
+    if (pending.finishing) {
+      // Once FINISH/verifying is underway, keep ownership of the request for a bounded grace
+      // window so a late success/failure result is not discarded.
+      armFinishGraceTimer(requestId, pending);
+      return;
+    }
+    finishOtaRequest(requestId, { code, error });
+    if (!pending.sender.isDestroyed() && isOwner(pending.sender, pending.deviceId, pending.generation, pending.sessionId)) {
+      try { pending.sender.send('ble:ota-abort', { id: pending.deviceId, sessionId: pending.sessionId, requestId }); } catch (_) {}
+    }
   }
 
   function armOtaWatchdog(requestId, pending, hasProgress) {
     clearTimeout(pending.timer);
     pending.timer = setTimeout(() => {
-      finishOtaRequest(requestId, {
-        code: hasProgress ? 'BLE_OTA_TIMEOUT' : 'BLE_OTA_START_TIMEOUT',
-        error: hasProgress ? '等待蓝牙升级进度超时' : '等待蓝牙升级启动超时',
-      });
-      if (!pending.sender.isDestroyed() && isOwner(pending.sender, pending.deviceId, pending.generation)) {
-        try { pending.sender.send('ble:ota-abort', { id: pending.deviceId, requestId }); } catch (_) {}
-      }
+      handleOtaTimeout(
+        requestId,
+        pending,
+        hasProgress ? 'BLE_OTA_TIMEOUT' : 'BLE_OTA_START_TIMEOUT',
+        hasProgress ? '等待蓝牙升级进度超时' : '等待蓝牙升级启动超时',
+      );
     }, hasProgress ? otaStallTimeoutMs : otaStartTimeoutMs);
   }
 
-  function startBleOta(sender, deviceId, generation, payload, onProgress) {
+  function startBleOta(sender, deviceId, generation, sessionId, payload, onProgress) {
     if (sender.isDestroyed()) {
       return Promise.reject(bleOtaError('BLE_RENDERER_DESTROYED', 'BLE renderer was destroyed'));
     }
-    if (!isOwner(sender, deviceId, generation)) {
+    if (!isOwner(sender, deviceId, generation, sessionId)) {
       return Promise.reject(bleOtaError('BLE_DEVICE_NOT_CONNECTED', 'BLE device is not connected'));
     }
     const requestId = `ble-ota-${++otaRequestSequence}`;
     return new Promise((resolve, reject) => {
-      const pending = { ...ownerFor(sender), sender, deviceId, resolve, reject, onProgress };
+      const pending = {
+        ...ownerFor(sender),
+        sender,
+        deviceId,
+        sessionId,
+        resolve,
+        reject,
+        onProgress,
+        finishing: false,
+        timer: null,
+        deadlineTimer: null,
+        finishGraceTimer: null,
+      };
       otaRequests.set(requestId, pending);
       armOtaWatchdog(requestId, pending, false);
+      if (Number.isFinite(otaMaxDurationMs) && otaMaxDurationMs > 0) {
+        pending.deadlineTimer = setTimeout(() => {
+          handleOtaTimeout(requestId, pending, 'BLE_OTA_TOTAL_TIMEOUT', '蓝牙升级总耗时超时');
+        }, otaMaxDurationMs);
+      }
       try {
-        sender.send('ble:ota-start', { id: deviceId, requestId, payload });
+        sender.send('ble:ota-start', { id: deviceId, sessionId, requestId, payload });
       } catch (error) {
         finishOtaRequest(requestId, { code: error.code, error: error.message });
       }
@@ -149,16 +351,22 @@ function createBleMainIntegration({
 
   function ownedOtaRequest(event, payload) {
     const pending = otaRequests.get(payload?.requestId);
-    if (isCurrentOwner(event.sender, pending) && pending.deviceId === payload?.id) return pending;
+    if (isCurrentOwner(event.sender, pending)
+        && pending.deviceId === payload?.id
+        && pending.sessionId === payload?.sessionId) {
+      return pending;
+    }
     return null;
   }
 
-  function abortBleOta(sender, deviceId, generation, requestId) {
-    const matches = (pending) => isCurrentOwner(sender, pending) && pending.deviceId === deviceId;
+  function abortBleOta(sender, deviceId, generation, sessionId, requestId) {
+    const matches = (pending) => isCurrentOwner(sender, pending)
+      && pending.deviceId === deviceId
+      && pending.sessionId === sessionId;
     if (requestId == null) {
       for (const [id, pending] of otaRequests) if (matches(pending)) requestId = id;
     }
-    if (sender.isDestroyed() || !isOwner(sender, deviceId, generation) || !matches(otaRequests.get(requestId))) {
+    if (sender.isDestroyed() || !isOwner(sender, deviceId, generation, sessionId) || !matches(otaRequests.get(requestId))) {
       return Promise.resolve({ ok: true, aborted: false });
     }
     const abortRequestId = `ble-ota-abort-${++abortRequestSequence}`;
@@ -166,9 +374,9 @@ function createBleMainIntegration({
       const timer = setTimeout(() => {
         finishAbortRequest(abortRequestId, { ok: false, aborted: false, code: 'BLE_OTA_ABORT_TIMEOUT' });
       }, abortTimeoutMs);
-      abortRequests.set(abortRequestId, { ...ownerFor(sender), deviceId, requestId, resolve, timer });
+      abortRequests.set(abortRequestId, { ...ownerFor(sender), deviceId, sessionId, requestId, resolve, timer });
       try {
-        sender.send('ble:ota-abort', { id: deviceId, requestId, abortRequestId });
+        sender.send('ble:ota-abort', { id: deviceId, sessionId, requestId, abortRequestId });
       } catch (error) {
         finishAbortRequest(abortRequestId, { ok: false, aborted: false, code: error.code, message: error.message });
       }
@@ -219,25 +427,38 @@ function createBleMainIntegration({
       if (generation == null || generation !== ownerGenerations.get(sender.id)) {
         throw bleOtaError('BLE_RENDERER_NAVIGATED', 'BLE renderer navigated');
       }
-      deviceOwners.set(metadata.id, ownerFor(sender));
-      return getDeviceService().connectTransportDevice(metadata, {
+      const previousOwner = deviceOwners.get(metadata.id);
+      const sessionId = metadata.sessionId || `ble-session-${++sessionSequence}`;
+      const adapter = {
         kind: 'ble',
+        sessionId,
         otaSupported: metadata.otaSupported,
         send(message) {
-          return sendCommand(sender, metadata.id, generation, message);
+          return sendCommand(sender, metadata.id, generation, sessionId, message);
         },
         startBleOta(payload, onProgress) {
-          return startBleOta(sender, metadata.id, generation, payload, onProgress);
+          return startBleOta(sender, metadata.id, generation, sessionId, payload, onProgress);
         },
         abortBleOta(requestId) {
-          return abortBleOta(sender, metadata.id, generation, requestId);
+          return abortBleOta(sender, metadata.id, generation, sessionId, requestId);
         },
-      });
+      };
+      deviceOwners.set(metadata.id, { ...ownerFor(sender), sessionId, adapter });
+      if (previousOwner && previousOwner.sessionId !== sessionId) {
+        rejectPendingSessionRequests(metadata.id, previousOwner.sessionId, { preserveFinishingOta: true });
+      }
+      return getDeviceService().connectTransportDevice(metadata, adapter);
     });
 
     ipcMain.on('ble:ota-progress', (event, payload) => {
       const pending = ownedOtaRequest(event, payload);
       if (!pending || !payload.progress || typeof payload.progress.stage !== 'string') return;
+      if (FINISHING_OTA_STAGES.has(payload.progress.stage)) {
+        pending.finishing = true;
+        if (payload.progress.stage === 'awaiting_reboot' && pending.finishGraceTimer) {
+          armFinishGraceTimer(payload.requestId, pending, { refresh: true });
+        }
+      }
       armOtaWatchdog(payload.requestId, pending, true);
       try { pending.onProgress?.(payload.progress); } catch (error) {
         logger.warn?.('[electron] BLE OTA progress handler failed', error);
@@ -251,67 +472,87 @@ function createBleMainIntegration({
     ipcMain.on('ble:ota-abort-result', (event, payload) => {
       const pending = abortRequests.get(payload?.abortRequestId);
       if (!isCurrentOwner(event.sender, pending) || pending.deviceId !== payload.id
-          || pending.requestId !== payload.requestId || !isOwner(event.sender, payload.id, pending.generation)) return;
+          || pending.requestId !== payload.requestId || pending.sessionId !== payload.sessionId
+          || !isOwner(event.sender, payload.id, pending.generation, pending.sessionId)) return;
       const { ok, aborted, committed, code, message } = payload;
-      finishAbortRequest(payload.abortRequestId, { ok, aborted, ...(committed && { committed }), code, message });
+      finishAbortRequest(payload.abortRequestId, {
+        ok,
+        aborted,
+        ...(committed !== undefined ? { committed: Boolean(committed) } : {}),
+        code,
+        message,
+      });
     });
 
     ipcMain.on('ble:property', (event, payload) => {
-      if (!payload?.id || !payload?.key || !isOwner(event.sender, payload.id, payload.generation)) return;
+      if (!payload?.id || !payload?.key || !isOwner(event.sender, payload.id, payload.generation, payload.sessionId)) return;
       getDeviceService().handleTransportProperty(
         payload.id,
         payload.key,
         payload.value,
         'ble',
+        { sessionId: payload.sessionId },
       );
     });
 
     ipcMain.on('ble:message', (event, payload) => {
-      if (!payload?.id || !payload?.message || !isOwner(event.sender, payload.id, payload.generation)) return;
-      getDeviceService().handleTransportMessage(payload.id, payload.message, 'ble');
+      if (!payload?.id || !payload?.message || !isOwner(event.sender, payload.id, payload.generation, payload.sessionId)) return;
+      getDeviceService().handleTransportMessage(payload.id, payload.message, 'ble', { sessionId: payload.sessionId });
     });
 
     ipcMain.on('ble:disconnected', (event, payload) => {
-      if (!payload?.id || !isOwner(event.sender, payload.id, payload.generation)) return;
+      if (!payload?.id || !isOwner(event.sender, payload.id, payload.generation, payload.sessionId)) return;
+      const owner = deviceOwners.get(payload.id);
       deviceOwners.delete(payload.id);
-      for (const [abortRequestId, pending] of abortRequests) {
-        if (isCurrentOwner(event.sender, pending) && pending.deviceId === payload.id) {
-          finishAbortRequest(abortRequestId, {
-            ok: true, aborted: payload.expectedReboot !== true,
-            ...(payload.expectedReboot && { code: 'BLE_OTA_CANNOT_ABORT_FINISHING' }),
-          });
-        }
-      }
-      for (const [requestId, pending] of commandRequests) {
-        if (isCurrentOwner(event.sender, pending) && pending.deviceId === payload.id) {
-          finishCommandRequest(requestId, { code: 'BLE_DEVICE_NOT_CONNECTED', error: 'BLE device disconnected' });
-        }
-      }
-      if (payload.expectedReboot !== true) {
-        for (const [requestId, pending] of otaRequests) {
-          if (isCurrentOwner(event.sender, pending) && pending.deviceId === payload.id) {
-            finishOtaRequest(requestId, { code: 'BLE_OTA_DISCONNECTED', error: '设备在蓝牙升级过程中断开连接' });
-          }
-        }
-      }
-      getDeviceService().disconnectTransportDevice(payload.id, 'ble');
+      rejectPendingSessionRequests(payload.id, owner.sessionId, {
+        expectedReboot: payload.expectedReboot === true,
+        otaFailure: payload.otaFailure || null,
+      });
+      getDeviceService().disconnectTransportDevice(payload.id, 'ble', {
+        sessionId: owner.sessionId,
+        adapter: owner.adapter,
+      });
+    });
+
+    ipcMain.on('ble:command-queued', (event, payload) => {
+      const pending = commandRequests.get(payload?.requestId);
+      if (!isCurrentOwner(event.sender, pending) || pending.deviceId !== payload?.id
+          || pending.sessionId !== payload?.sessionId
+          || !isOwner(event.sender, pending.deviceId, pending.generation, pending.sessionId)) return;
+      if (pending.started) return;
+      const queueGuardMs = Number.isFinite(pending.queueTimeoutMs) && pending.queueTimeoutMs > 0
+        ? pending.queueTimeoutMs + Math.min(2000, Math.max(20, Math.floor(pending.queueTimeoutMs * 0.25)))
+        : pending.execTimeoutMs;
+      armCommandTimer(pending, Math.max(pending.execTimeoutMs, queueGuardMs));
+    });
+
+    ipcMain.on('ble:command-started', (event, payload) => {
+      const pending = commandRequests.get(payload?.requestId);
+      if (!isCurrentOwner(event.sender, pending) || pending.deviceId !== payload?.id
+          || pending.sessionId !== payload?.sessionId
+          || !isOwner(event.sender, pending.deviceId, pending.generation, pending.sessionId)) return;
+      pending.started = true;
+      armCommandTimer(pending, pending.execTimeoutMs);
     });
 
     ipcMain.on('ble:command-error', (event, payload) => {
-      if (!payload?.id || !isOwner(event.sender, payload.id, payload.generation)) return;
+      if (!payload?.id || !isOwner(event.sender, payload.id, payload.generation, payload.sessionId)) return;
       const pending = commandRequests.get(payload.requestId);
-      if (isCurrentOwner(event.sender, pending) && pending.deviceId === payload.id) finishCommandRequest(payload.requestId, {
-        ok: false,
-        code: payload.code,
-        error: payload.error,
-      });
+      if (isCurrentOwner(event.sender, pending) && pending.deviceId === payload.id && pending.sessionId === payload.sessionId) {
+        finishCommandRequest(payload.requestId, {
+          ok: false,
+          code: payload.code,
+          error: payload.error,
+        });
+      }
       logger.warn?.('[electron] BLE command failed', payload);
     });
 
     ipcMain.on('ble:command-result', (event, payload) => {
       const pending = commandRequests.get(payload?.requestId);
       if (!isCurrentOwner(event.sender, pending) || pending.deviceId !== payload?.id
-          || !isOwner(event.sender, pending.deviceId, pending.generation)) return;
+          || pending.sessionId !== payload?.sessionId
+          || !isOwner(event.sender, pending.deviceId, pending.generation, pending.sessionId)) return;
       if (payload.ok !== true) logger.warn?.('[electron] BLE command failed', payload);
       finishCommandRequest(payload.requestId, payload);
     });
@@ -319,26 +560,49 @@ function createBleMainIntegration({
     ipcMain.on('ble:disconnect-all-complete', (event, payload) => {
       const pending = disconnectRequests.get(payload?.requestId);
       if (!isCurrentOwner(event.sender, pending)) return;
-      finishDisconnectRequest(payload.requestId, { ok: payload.ok === true });
+      finishDisconnectRequest(payload.requestId, {
+        ok: payload.ok === true,
+        ...(payload.safeStopConfirmed !== undefined ? { safeStopConfirmed: payload.safeStopConfirmed === true } : {}),
+        ...(payload.linkClosed !== undefined ? { linkClosed: payload.linkClosed === true } : {}),
+        ...(payload.safeStopTimedOut ? { safeStopTimedOut: true } : {}),
+        ...(payload.closeTimedOut ? { closeTimedOut: true } : {}),
+        ...(payload.forcedDisconnect ? { forcedDisconnect: true } : {}),
+        ...(Array.isArray(payload.unconfirmedDeviceIds) && payload.unconfirmedDeviceIds.length
+          ? { unconfirmedDeviceIds: payload.unconfirmedDeviceIds }
+          : {}),
+      });
     });
   }
 
   function requestDisconnectAll(window, { timeoutMs = 3000 } = {}) {
     const contents = window?.webContents;
     if (!contents || contents.isDestroyed() || !ownerGenerations.has(contents.id)) {
-      return Promise.resolve({ ok: true, alreadyDisconnected: true });
+      return Promise.resolve({ ok: true, alreadyDisconnected: true, safeStopConfirmed: true, linkClosed: true });
     }
 
     const requestId = `ble-disconnect-${Date.now()}-${++disconnectRequestSequence}`;
+    const reserveMs = timeoutMs > 500 ? 250 : Math.floor(timeoutMs * 0.2);
+    const rendererTimeoutMs = Math.max(1, Math.min(timeoutMs, timeoutMs - reserveMs));
+    const deadlineAt = Date.now() + rendererTimeoutMs;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        finishDisconnectRequest(requestId, { ok: false, timedOut: true });
+        finishDisconnectRequest(requestId, {
+          ok: false,
+          safeStopConfirmed: false,
+          linkClosed: false,
+          timedOut: true,
+        });
       }, timeoutMs);
       disconnectRequests.set(requestId, { ...ownerFor(contents), resolve, timer });
       try {
-        contents.send('ble:disconnect-all', { requestId });
+        contents.send('ble:disconnect-all', { requestId, timeoutMs: rendererTimeoutMs, deadlineAt });
       } catch (_) {
-        finishDisconnectRequest(requestId, { ok: false, rendererDestroyed: true });
+        finishDisconnectRequest(requestId, {
+          ok: false,
+          safeStopConfirmed: false,
+          linkClosed: false,
+          rendererDestroyed: true,
+        });
       }
     });
   }
@@ -385,7 +649,11 @@ function createBleMainIntegration({
       for (const [requestId, pending] of [...disconnectRequests.entries()]) {
         if (pending.ownerId === ownerId) {
           finishDisconnectRequest(requestId, {
-            ok: false, code, ...(code === 'BLE_RENDERER_DESTROYED' && { rendererDestroyed: true }),
+            ok: false,
+            safeStopConfirmed: false,
+            linkClosed: false,
+            code,
+            ...(code === 'BLE_RENDERER_DESTROYED' && { rendererDestroyed: true }),
           });
         }
       }
@@ -395,13 +663,16 @@ function createBleMainIntegration({
             ok: false,
             code,
             error,
-          });
+          }, { skipDrain: true });
         }
       }
       for (const [deviceId, owner] of deviceOwners) {
         if (owner.ownerId !== ownerId) continue;
         deviceOwners.delete(deviceId);
-        getDeviceService().disconnectTransportDevice(deviceId, 'ble');
+        getDeviceService().disconnectTransportDevice(deviceId, 'ble', {
+          sessionId: owner.sessionId,
+          adapter: owner.adapter,
+        });
       }
     };
     const nextGeneration = () => ownerGenerations.set(ownerId, ownerGenerations.get(ownerId) + 1);

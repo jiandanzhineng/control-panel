@@ -36,6 +36,11 @@ describe('BLE hardware protocol', () => {
     expect(decodePropertyValue('pressure', Uint8Array.from([0, 0, 192, 63]))).toBe(1.5);
     expect([...encodePropertyValue('pressure', 12.34)]).toEqual([210, 4, 0, 254]);
     expect([...encodePropertyValue('pressure', -12.5)]).toEqual([131, 255, 255, 255]);
+    for (const key of ['target_pressure', 'min_pressure']) {
+      expect(decodePropertyValue(key, Uint8Array.from([0, 0, 72, 193]))).toBe(-12.5);
+      expect([...encodePropertyValue(key, -12.5)]).toEqual([131, 255, 255, 255]);
+      expect([...encodePropertyValue(key, 0)]).toEqual([0, 0, 0, 0]);
+    }
   });
 
   it('handles string properties and JSON message channels', () => {

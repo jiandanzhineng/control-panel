@@ -11,8 +11,9 @@ function makeGatt({ control, data, ...options } = {}) {
     const value = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     for (const handler of listeners) handler({ target: { value } });
   };
+  const stopNotifications = jest.fn(async () => {});
   const gatt = {
-    listeners, writes,
+    listeners, writes, emit, stopNotifications,
     link(mtu = 517) {
       const bytes = Buffer.alloc(14);
       bytes[0] = 0x84;
@@ -49,6 +50,7 @@ function makeGatt({ control, data, ...options } = {}) {
       addEventListener: (_, handler) => listeners.add(handler),
       removeEventListener: (_, handler) => listeners.delete(handler),
       startNotifications: async () => {},
+      stopNotifications,
       writeValueWithResponse: async (bytes) => {
         writes.push(bytes[0]);
         if (bytes[0] === CMD.ABORT) { gatt.ack(0, 0xfe); return; }
@@ -118,9 +120,12 @@ describe('BLE OTA client', () => {
       onProgress: (value) => stages.push(value.stage),
     });
     expect(startFrame.readUInt16LE(2)).toBe(16384);
-    expect(stages).toEqual(['start', ...ends.map(() => 'downloading'), 'verifying', 'success']);
+    expect(stages).toEqual(['start', ...ends.map(() => 'downloading'), 'verifying', 'awaiting_reboot']);
     expect(ends).toEqual([4096, 8192, 12288, wire.length]);
-    expect(result).toMatchObject({ ok: true, retries: 0, mtu, windowSize: 4096, txPhy: 2, rxPhy: 1, totalDeviceMs: 1234 });
+    expect(result).toMatchObject({
+      ok: true, committed: true, awaitingReboot: true, doneConfirmed: true,
+      retries: 0, mtu, windowSize: 4096, txPhy: 2, rxPhy: 1, totalDeviceMs: 1234,
+    });
     expect(writes).toEqual([CMD.LINK_INFO, CMD.START, CMD.FINISH]);
     expect(client.completed).toBe(true);
     expect(listeners.size).toBe(0);
@@ -341,11 +346,233 @@ describe('BLE OTA client', () => {
     });
     const run = gatt.client.run(payload(1));
     await finishing;
-    await expect(gatt.client.abort()).resolves.toMatchObject({ aborted: false, committed: true, code: 'BLE_OTA_CANNOT_ABORT_FINISHING' });
+    await expect(gatt.client.abort()).resolves.toMatchObject({ aborted: false, committed: false, code: 'BLE_OTA_CANNOT_ABORT_FINISHING' });
     expect(gatt.client.aborted).toBe(false);
     expect(gatt.listeners.size).toBe(1);
     gatt.done();
-    await expect(run).resolves.toMatchObject({ ok: true });
+    await expect(run).resolves.toMatchObject({ ok: true, awaitingReboot: true, doneConfirmed: true });
+    expect(gatt.writes).toEqual([CMD.LINK_INFO, CMD.START, CMD.FINISH]);
+  });
+
+  it('resolves as awaiting_reboot with doneConfirmed=false when the device disconnects during FINISH without DONE', async () => {
+    const progress = [];
+    const gatt = makeGatt({
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) {
+          device.disconnect();
+          throw new Error('GATT disconnected during reboot');
+        }
+      },
+      data(_, device) { device.ack(1); },
+    });
+
+    const result = await gatt.client.run({
+      ...payload(1),
+      onProgress: (p) => progress.push(p),
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      committed: false,
+      commitUncertain: true,
+      awaitingReboot: true,
+      doneConfirmed: false,
+      disconnectReason: 'gatt_disconnected_during_finish',
+    });
+    expect(progress.at(-1)).toMatchObject({
+      stage: 'awaiting_reboot',
+      progress: 99,
+      awaitingReboot: true,
+      committed: false,
+      commitUncertain: true,
+      doneConfirmed: false,
+    });
+  });
+
+  it('emits packet-level progress heartbeats during slow low-MTU transfers', async () => {
+    let clock = 1000;
+    const progress = [];
+    const gatt = makeGatt({
+      now: () => clock,
+      heartbeatIntervalMs: 5000,
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link(23);
+        if (bytes[0] === CMD.START) device.ready(23, 1024);
+        if (bytes[0] === CMD.FINISH) device.done();
+      },
+      data({ pktOffset, payload: chunk }, device) {
+        clock += 2000;
+        if (pktOffset + chunk.length === 80) device.ack(80);
+      },
+    });
+
+    const result = await gatt.client.run({
+      ...payload(80),
+      onProgress: (p) => progress.push(p),
+    });
+
+    expect(result).toMatchObject({ ok: true, awaitingReboot: true });
+    const heartbeats = progress.filter((p) => p.heartbeat === true);
+    expect(heartbeats.length).toBeGreaterThanOrEqual(1);
+    expect(heartbeats[0]).toMatchObject({
+      stage: 'downloading',
+      heartbeat: true,
+      sentOffset: expect.any(Number),
+    });
+  });
+
+  it('unsubscribes FF05 notifications on finish/abort, bounds stopNotifications hangs, and ignores late frames', async () => {
+    const completed = makeGatt({
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) device.done();
+      },
+      data(_, device) { device.ack(1); },
+    });
+    await completed.client.run(payload(1));
+    expect(completed.stopNotifications).toHaveBeenCalledTimes(1);
+    expect(completed.listeners.size).toBe(0);
+    // Late stale notification after session end must be ignored without throwing or mutating failure.
+    completed.client.onNotification({ target: { value: new DataView(Uint8Array.of(0x82, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0).buffer) } });
+    expect(completed.client.failure).toBeNull();
+
+    const hungStop = makeGatt({
+      stopNotificationsTimeoutMs: 20,
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) device.done();
+      },
+      data(_, device) { device.ack(1); },
+    });
+    hungStop.stopNotifications.mockImplementation(() => new Promise(() => {}));
+    await expect(hungStop.client.run(payload(1))).resolves.toMatchObject({ ok: true, committed: true, doneConfirmed: true });
+    expect(hungStop.stopNotifications).toHaveBeenCalledTimes(1);
+    // Device is already entering expected reboot after EVT_DONE(0x00), so stopNotifications timeout must not mark wedged.
+    expect(hungStop.client.gattWedged).toBe(false);
+  });
+
+  it('fails with BLE_OTA_DISCONNECTED when link drops during verifying callback before FINISH is sent', async () => {
+    const gatt = makeGatt({
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+      },
+      data(_, device) { device.ack(1); },
+    });
+
+    await expect(gatt.client.run({
+      ...payload(1),
+      onProgress: (p) => {
+        if (p.stage === 'verifying') gatt.disconnect();
+      },
+    })).rejects.toMatchObject({ code: 'BLE_OTA_DISCONNECTED' });
+    expect(gatt.writes).toEqual([CMD.LINK_INFO, CMD.START]);
+    expect(gatt.client.finishDispatched).toBe(false);
+    expect(gatt.client.awaitingReboot).toBe(false);
+  });
+
+  it('rejects locally when FINISH write fails on a live link or times out, and fails on forced disconnect', async () => {
+    const rejected = makeGatt({
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) throw new Error('GATT write rejected');
+      },
+      data(_, device) { device.ack(1); },
+    });
+    await expect(rejected.client.run(payload(1))).rejects.toThrow('GATT write rejected');
+    expect(rejected.client.finishWriteRejected).toBe(true);
+    expect(rejected.client.awaitingReboot).toBe(false);
+
+    const hungFinish = makeGatt({
+      finishTimeoutMs: 25,
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) return new Promise(() => {});
+      },
+      data(_, device) { device.ack(1); },
+    });
+    await expect(hungFinish.client.run(payload(1))).rejects.toMatchObject({ code: 'BLE_OTA_FINISH_TIMEOUT' });
+    expect(hungFinish.client.failure?.code).toBe('BLE_OTA_FINISH_TIMEOUT');
+    expect(hungFinish.client.gattWedged).toBe(true);
+
+    let onFinish;
+    const finishStarted = new Promise((resolve) => { onFinish = resolve; });
+    const forced = makeGatt({
+      finishTimeoutMs: 5000,
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) {
+          onFinish();
+          return new Promise(() => {});
+        }
+      },
+      data(_, device) { device.ack(1); },
+    });
+    const running = forced.client.run(payload(1));
+    await finishStarted;
+    forced.client.failOnForcedDisconnect(Object.assign(new Error('forced'), { code: 'BLE_OTA_FINISH_TIMEOUT' }));
+    forced.disconnect();
+    await expect(running).rejects.toMatchObject({ code: 'BLE_OTA_FINISH_TIMEOUT' });
+    expect(forced.client.awaitingReboot).toBe(false);
+  });
+
+  it('does not mark gattWedged on stopNotifications rejection after EVT_DONE(0x00), but marks wedged on non-reboot failure', async () => {
+    const okReboot = makeGatt({
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) device.done();
+      },
+      data(_, device) { device.ack(1); },
+    });
+    okReboot.stopNotifications.mockRejectedValueOnce(new Error('CCCD write rejected during reboot'));
+    await expect(okReboot.client.run(payload(1))).resolves.toMatchObject({ ok: true, committed: true, doneConfirmed: true });
+    expect(okReboot.client.stopNotificationsFailed).toBe(false);
+    expect(okReboot.client.gattWedged).toBe(false);
+
+    const mismatch = makeGatt({
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) device.done(0x16);
+      },
+      data(_, device) { device.ack(1); },
+    });
+    mismatch.stopNotifications.mockRejectedValueOnce(new Error('CCCD write rejected'));
+    await expect(mismatch.client.run(payload(1))).rejects.toMatchObject({ code: 'BLE_OTA_DEVICE_MISMATCH' });
+    expect(mismatch.client.stopNotificationsFailed).toBe(true);
+    expect(mismatch.client.gattWedged).toBe(true);
+  });
+
+  it('maps EVT_DONE status 0x16 (STATUS_DEVICE_MISMATCH) to BLE_OTA_DEVICE_MISMATCH', async () => {
+    const { unpackOtaNotification } = require('../../electron/ble/protocol');
+    const doneFrame = Buffer.alloc(18);
+    doneFrame.set([0x83, 0x16]);
+    expect(unpackOtaNotification(doneFrame)).toMatchObject({
+      type: 'done',
+      status: 0x16,
+      statusName: 'DEVICE_MISMATCH',
+    });
+
+    const gatt = makeGatt({
+      control(bytes, device) {
+        if (bytes[0] === CMD.LINK_INFO) device.link();
+        if (bytes[0] === CMD.START) device.ready();
+        if (bytes[0] === CMD.FINISH) device.done(0x16);
+      },
+      data(_, device) { device.ack(1); },
+    });
+    await expect(gatt.client.run(payload(1))).rejects.toMatchObject({
+      code: 'BLE_OTA_DEVICE_MISMATCH',
+      message: expect.stringContaining('不匹配'),
+    });
     expect(gatt.writes).toEqual([CMD.LINK_INFO, CMD.START, CMD.FINISH]);
   });
 });

@@ -12,21 +12,27 @@ const {
   findAppFirmware,
   isUpdateAvailable,
   compareVersions,
+  isValidVersion,
+  extractBuildMetadata,
 } = manifestService;
 
 const otaStatusMap = new Map();
 const activeRemoteOtas = new Map();
+const activeFinishObservers = new Map();
+const pendingRebootConfirmations = new Map();
 const MQTT_OTA_LOCK_TIMEOUT_MS = 120000;
+const DEFAULT_REBOOT_CONFIRM_TIMEOUT_MS = 90000;
 const MAX_BLE_FIRMWARE_BYTES = 4 * 1024 * 1024;
 const THIRD_PARTY_TRANSPORTS = new Set(['brand', 'brandBle', 'remote']);
 const OTA_TRANSPORTS = new Set(['mqtt', 'ble', 'serial']);
-const ACTIVE_OTA_STATUSES = new Set(['requested', 'start', 'downloading']);
+const ACTIVE_OTA_STATUSES = new Set(['requested', 'start', 'downloading', 'awaiting_reboot']);
 const deflate = promisify(zlib.deflate);
 const statusHandlers = new Map();
 const bleJobs = new Map();
 const bleQueue = [];
 const bleIdleWaiters = new Set();
 let activeBleJob = null;
+let rebootConfirmTimeoutMs = DEFAULT_REBOOT_CONFIRM_TIMEOUT_MS;
 let firmwareBinaryFetcher = defaultBinaryFetcher;
 
 function checkFirmwareSize(size, maxBytes, expectedSizeBytes, exact = true) {
@@ -136,7 +142,7 @@ function isRemoteOtaActive(deviceId) {
 }
 
 function getActiveOtaTransport(deviceId) {
-  if (bleJobs.has(deviceId)) return 'ble';
+  if (bleJobs.has(deviceId) || pendingRebootConfirmations.has(deviceId)) return 'ble';
   return isRemoteOtaActive(deviceId) ? activeRemoteOtas.get(deviceId).transport : null;
 }
 
@@ -290,7 +296,7 @@ function updateDeviceToLatestFromManifest(device, manifest, options = {}) {
     throw createServiceError('ALREADY_LATEST', '当前设备已是最新固件版本', 409);
   }
 
-  if (controlConnection === 'ble') return queueBleOta(device, latest);
+  if (controlConnection === 'ble') return queueBleOta(device, latest, options);
 
   const message = {
     method: 'ota_update',
@@ -332,7 +338,7 @@ function updateDeviceToLatestFromManifest(device, manifest, options = {}) {
   };
 }
 
-function queueBleOta(device, latest) {
+function queueBleOta(device, latest, options = {}) {
   const connection = deviceConnections.getControlConnection(device.id);
   if (connection?.metadata?.otaSupported === false || connection?.adapter?.otaSupported === false
       || device.otaSupported === false || device.connections?.find((item) => item.type === 'ble')?.otaSupported === false
@@ -342,13 +348,22 @@ function queueBleOta(device, latest) {
     );
   }
 
-  const { firmware, latestVersion } = latest;
+  const { firmware, latestVersion, currentVersion } = latest;
+  const previousVersion = currentVersion || getCurrentVersion(device) || null;
   let settle;
   const settled = new Promise((resolve) => { settle = resolve; });
   const job = {
-    id: device.id, connection, firmware, abortController: new AbortController(),
+    id: device.id,
+    connection,
+    firmware,
+    abortController: new AbortController(),
     context: { firmwareVersion: latestVersion, filename: firmware.filename, url: firmware.url },
-    settled, settle, finishing: false,
+    previousVersion,
+    previousBuildMetadata: extractBuildMetadata(previousVersion),
+    force: Boolean(options.force),
+    settled,
+    settle,
+    finishing: false,
   };
   bleJobs.set(job.id, job);
   bleQueue.push(job);
@@ -357,11 +372,22 @@ function queueBleOta(device, latest) {
   return { ok: true, connectionType: 'ble', transport: 'ble', firmware, status };
 }
 
-function writeBleStatus(job, payload) {
+function writeBleStatus(job, payload, extraContext = null) {
   if (bleJobs.get(job.id) !== job) return;
   job.stage = payload.stage || payload.status;
   if (job.stage === 'verifying') job.finishing = true;
-  return recordOtaStatus(job.id, { ...payload, transport: 'ble' }, { ...job.context, bleJob: job });
+  return recordOtaStatus(
+    job.id,
+    { ...payload, transport: 'ble' },
+    { ...job.context, ...(extraContext || {}), bleJob: job },
+  );
+}
+
+function formatBleOtaFailureMessage(error) {
+  if (error?.code === 'BLE_OTA_DEVICE_MISMATCH') {
+    return error.message || '待刷固件机型与当前设备不匹配，设备已拒绝升级';
+  }
+  return error?.message || '蓝牙升级失败';
 }
 
 async function drainBleQueue() {
@@ -374,10 +400,11 @@ async function drainBleQueue() {
     } catch (error) {
       writeBleStatus(job, {
         status: 'failed', code: error?.code, progress: getOtaStatus(job.id).progress,
-        msg: error?.message || '蓝牙升级失败',
+        msg: formatBleOtaFailureMessage(error),
       });
     } finally {
       if (bleJobs.get(job.id) === job) bleJobs.delete(job.id);
+      if (activeFinishObservers.get(job.id)?.job === job) activeFinishObservers.delete(job.id);
       activeBleJob = null;
       job.settle();
     }
@@ -396,6 +423,386 @@ function fetchBleBinary(url, signal, expectedSizeBytes) {
     Promise.resolve().then(() => firmwareBinaryFetcher(url, { signal, maxBytes: MAX_BLE_FIRMWARE_BYTES, expectedSizeBytes }))
       .then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
   });
+}
+
+function clearPendingReboot(deviceId) {
+  const existing = pendingRebootConfirmations.get(deviceId);
+  if (!existing) return null;
+  clearTimeout(existing.timer);
+  pendingRebootConfirmations.delete(deviceId);
+  return existing;
+}
+
+function snapshotDeviceConnections(deviceId) {
+  const map = new Map();
+  for (const record of deviceConnections.listConnectionRecords(deviceId)) {
+    map.set(record.type, {
+      record,
+      sessionId: record.sessionId ?? null,
+      connectionSeq: record.connectionSeq ?? 0,
+    });
+  }
+  return map;
+}
+
+function isSameBleSession(target, { connectionType, sessionId, connection }) {
+  if (connectionType !== 'ble') return false;
+  if (target.previousSessionId != null && sessionId != null && sessionId === target.previousSessionId) return true;
+  if (connection && target.previousConnection && connection === target.previousConnection) return true;
+  if (
+    connection?.connectionSeq != null
+    && target.previousConnectionSeq != null
+    && connection.connectionSeq === target.previousConnectionSeq
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isOldBleStillActive(target) {
+  return !target.oldBleDisconnected
+    && deviceConnections.listConnectionRecords(target.deviceId).includes(target.previousConnection);
+}
+
+function beginFinishObserver(job) {
+  const previousSessionId = job.connection?.sessionId ?? job.connection?.metadata?.sessionId ?? null;
+  const previousConnectionSeq = job.connection?.connectionSeq ?? null;
+  const baselineConnectionSeq = deviceConnections.getConnectionSequence?.() ?? 0;
+  const oldBleDisconnected = !deviceConnections.listConnectionRecords(job.id).includes(job.connection);
+  const observer = {
+    job,
+    deviceId: job.id,
+    previousConnection: job.connection,
+    previousSessionId,
+    previousConnectionSeq,
+    baselineConnectionSeq,
+    postDisconnectConnectionSeq: oldBleDisconnected ? baselineConnectionSeq : null,
+    finishPhaseEntered: false,
+    oldBleDisconnected,
+    preFinishTransports: snapshotDeviceConnections(job.id),
+    bufferedEvents: [],
+  };
+  activeFinishObservers.set(job.id, observer);
+  return observer;
+}
+
+function markFinishPhaseStarted(job) {
+  const observer = activeFinishObservers.get(job.id);
+  if (!observer || observer.job !== job || observer.finishPhaseEntered) return;
+  observer.finishPhaseEntered = true;
+  observer.baselineConnectionSeq = deviceConnections.getConnectionSequence?.() ?? observer.baselineConnectionSeq;
+  observer.preFinishTransports = snapshotDeviceConnections(job.id);
+  const disconnectedNow = observer.oldBleDisconnected
+    || !deviceConnections.listConnectionRecords(job.id).includes(job.connection);
+  if (disconnectedNow) {
+    observer.oldBleDisconnected = true;
+    if (observer.postDisconnectConnectionSeq == null) {
+      observer.postDisconnectConnectionSeq = observer.baselineConnectionSeq;
+    }
+  }
+  observer.bufferedEvents = [];
+}
+
+function hasFreshRebootEvidence(pending, info, eventKind, reported) {
+  const { connectionType, sessionId = null, connection = null } = info;
+  const effectiveConn = connection || deviceConnections.getConnectionRecord?.(pending.deviceId, connectionType) || null;
+  const oldBleStillActive = isOldBleStillActive(pending);
+
+  if (connectionType === 'ble') {
+    if (isSameBleSession(pending, info)) return false;
+    if (connection && Number.isFinite(connection.connectionSeq)) {
+      return connection.connectionSeq > pending.baselineConnectionSeq;
+    }
+    if (sessionId != null && sessionId !== pending.previousSessionId) return true;
+    if (info.isNewConnection === true || info.freshSession === true || info.bootEvidence === true) return true;
+    if (effectiveConn && Number.isFinite(effectiveConn.connectionSeq)) {
+      return effectiveConn.connectionSeq > pending.baselineConnectionSeq;
+    }
+    return eventKind === 'connected' && !oldBleStillActive;
+  }
+
+  // Non-BLE channels (serial/mqtt) cannot settle before the pre-OTA BLE link disconnects,
+  // nor from pre-disconnect reports that occurred while the old BLE link was still active.
+  if (oldBleStillActive) return false;
+  if (info.afterOldBleDisconnect === false) return false;
+  if (info.bootEvidence === true || info.freshSession === true) {
+    return true;
+  }
+  const nonBleBaselineSeq = pending.postDisconnectConnectionSeq ?? pending.baselineConnectionSeq;
+  if (effectiveConn && Number.isFinite(effectiveConn.connectionSeq) && effectiveConn.connectionSeq > nonBleBaselineSeq) {
+    return true;
+  }
+  // Dual-mode devices (Wi-Fi/MQTT + BLE) reconnecting within DEVICE_OFFLINE_TIMEOUT reuse the
+  // existing MQTT connection record without incrementing connectionSeq. Once the old BLE session
+  // has disconnected, a post-disconnect report whose version explicitly transitions from
+  // previousVersion to targetVersion is verifiable reboot confirmation evidence (without mis-flagging
+  // stale old-version heartbeats as rollbacks).
+  if (
+    reported
+    && isValidVersion(reported)
+    && pending.targetVersion
+    && isValidVersion(pending.targetVersion)
+    && pending.previousVersion
+    && isValidVersion(pending.previousVersion)
+    && compareVersions(reported, pending.targetVersion) === 0
+    && compareVersions(reported, pending.previousVersion) !== 0
+  ) {
+    return true;
+  }
+  if (!effectiveConn && info.isNewConnection === true && !pending.preFinishTransports.has(connectionType)) {
+    return true;
+  }
+  return false;
+}
+
+function enterAwaitingReboot(job, result = {}) {
+  clearPendingReboot(job.id);
+  const observer = activeFinishObservers.get(job.id)?.job === job
+    ? activeFinishObservers.get(job.id)
+    : beginFinishObserver(job);
+  activeFinishObservers.delete(job.id);
+
+  const doneConfirmed = result.doneConfirmed !== false;
+  const commitUncertain = result.commitUncertain === true || !doneConfirmed;
+  const committed = !commitUncertain && result.committed !== false;
+  const disconnectReason = typeof result.disconnectReason === 'string' && result.disconnectReason
+    ? result.disconnectReason
+    : null;
+  const targetVersion = job.context.firmwareVersion || null;
+  const timeoutMs = rebootConfirmTimeoutMs;
+  const deadlineAt = new Date(Date.now() + timeoutMs).toISOString();
+  const oldBleDisconnected = observer.oldBleDisconnected
+    || !deviceConnections.listConnectionRecords(job.id).includes(observer.previousConnection);
+  const postDisconnectConnectionSeq = oldBleDisconnected
+    ? (observer.postDisconnectConnectionSeq ?? observer.baselineConnectionSeq)
+    : null;
+  const pending = {
+    deviceId: job.id,
+    targetVersion,
+    previousVersion: job.previousVersion || null,
+    previousBuildMetadata: job.previousBuildMetadata || null,
+    force: Boolean(job.force),
+    previousConnection: observer.previousConnection,
+    previousSessionId: observer.previousSessionId,
+    previousConnectionSeq: observer.previousConnectionSeq,
+    baselineConnectionSeq: observer.baselineConnectionSeq,
+    postDisconnectConnectionSeq,
+    preFinishTransports: observer.preFinishTransports,
+    oldBleDisconnected,
+    doneConfirmed,
+    committed,
+    commitUncertain,
+    disconnectReason,
+    context: { ...job.context },
+    speedKBs: result.speedKBs,
+    startedAt: Date.now(),
+    deadlineAt,
+    timer: null,
+  };
+  pending.timer = setTimeout(() => {
+    if (pendingRebootConfirmations.get(job.id) !== pending) return;
+    pendingRebootConfirmations.delete(job.id);
+    recordOtaStatus(job.id, {
+      status: 'failed',
+      stage: 'failed',
+      progress: 99,
+      transport: 'ble',
+      doneConfirmed: pending.doneConfirmed,
+      committed: pending.committed,
+      commitUncertain: pending.commitUncertain,
+      ...(pending.disconnectReason ? { disconnectReason: pending.disconnectReason } : {}),
+      versionConfirmed: false,
+      code: pending.doneConfirmed ? 'BLE_OTA_REBOOT_UNCONFIRMED' : 'BLE_OTA_REBOOT_TIMEOUT',
+      msg: pending.doneConfirmed
+        ? '固件已提交重启，但等待设备重连确认新版本超时，请重连设备查看当前版本'
+        : '已发送提交指令后连接断开，提交状态待确认且等待重启确认超时，请重连设备检查当前版本',
+    }, { ...pending.context, pendingReboot: pending });
+  }, timeoutMs);
+  pending.timer.unref?.();
+  pendingRebootConfirmations.set(job.id, pending);
+
+  writeBleStatus(job, {
+    status: 'awaiting_reboot',
+    stage: doneConfirmed ? 'awaiting_reboot' : 'confirming_version',
+    progress: 99,
+    speedKBs: result.speedKBs,
+    doneConfirmed,
+    versionConfirmed: false,
+    committed,
+    commitUncertain,
+    ...(disconnectReason ? { disconnectReason } : {}),
+    rebootDeadlineAt: deadlineAt,
+    msg: doneConfirmed
+      ? '固件已写入启动区，等待设备重启并确认新版本...'
+      : '已发送提交指令后连接断开，提交状态待确认，等待设备重启核验版本...',
+  }, { pendingReboot: pending });
+
+  // Replay buffered early reconnect/version events captured during FINISH.
+  for (const event of observer.bufferedEvents) {
+    if (pendingRebootConfirmations.get(job.id) !== pending) break;
+    settlePendingReboot(job.id, event.info, event.kind);
+  }
+  // Also inspect already-registered fresh connections in case they landed before enterAwaitingReboot.
+  if (pendingRebootConfirmations.get(job.id) === pending) {
+    for (const record of deviceConnections.listConnectionRecords(job.id)) {
+      if (pendingRebootConfirmations.get(job.id) !== pending) break;
+      if (THIRD_PARTY_TRANSPORTS.has(record.type)) continue;
+      if (!record.firmwareVersion) continue;
+      if (record.type === 'ble') {
+        if (isSameBleSession(pending, { connectionType: 'ble', sessionId: record.sessionId, connection: record })) continue;
+        if (!Number.isFinite(record.connectionSeq) || record.connectionSeq <= pending.baselineConnectionSeq) continue;
+      } else {
+        if (!pending.oldBleDisconnected || pending.postDisconnectConnectionSeq == null) continue;
+        if (!Number.isFinite(record.connectionSeq) || record.connectionSeq <= pending.postDisconnectConnectionSeq) continue;
+      }
+      settlePendingReboot(job.id, {
+        connectionType: record.type,
+        sessionId: record.sessionId ?? null,
+        firmwareVersion: record.firmwareVersion,
+        connection: record,
+        isNewConnection: true,
+        afterOldBleDisconnect: pending.oldBleDisconnected,
+      }, 'connected');
+    }
+  }
+}
+
+function settlePendingReboot(deviceId, info = {}, eventKind = 'version') {
+  const {
+    connectionType = null,
+    firmwareVersion = null,
+  } = info;
+  const pending = pendingRebootConfirmations.get(deviceId);
+  if (!pending) return null;
+  if (THIRD_PARTY_TRANSPORTS.has(connectionType)) return null;
+
+  const reported = firmwareVersion === undefined || firmwareVersion === null || firmwareVersion === ''
+    ? null
+    : String(firmwareVersion).trim();
+  if (!reported || !isValidVersion(reported)) return null;
+
+  if (!hasFreshRebootEvidence(pending, info, eventKind, reported)) return null;
+
+  // Without a valid targetVersion, keep reboot confirmation pending instead of assuming success
+  // (preventing downgrades such as 1.2.2 -> 0.9.9 from being marked successful).
+  const statusContext = { ...pending.context, bleJob: bleJobs.get(deviceId), pendingReboot: pending };
+  if (!pending.targetVersion || !isValidVersion(pending.targetVersion)) {
+    return null;
+  }
+
+  const isSameVersionReflash = Boolean(
+    pending.previousVersion
+    && isValidVersion(pending.previousVersion)
+    && compareVersions(pending.previousVersion, pending.targetVersion) === 0,
+  );
+  if (isSameVersionReflash) {
+    const reportedBuildMeta = extractBuildMetadata(reported);
+    const hasImageEvidence = Boolean(
+      info.imageChanged === true
+      || info.bootIdChanged === true
+      || info.bootEvidence === 'image_changed'
+      || (reportedBuildMeta && pending.previousBuildMetadata && reportedBuildMeta !== pending.previousBuildMetadata),
+    );
+    if (!hasImageEvidence) {
+      // Same-version reflash without distinct boot/image evidence stays unconfirmed.
+      return null;
+    }
+  }
+
+  const isExactTarget = compareVersions(reported, pending.targetVersion) === 0;
+  if (isExactTarget) {
+    clearPendingReboot(deviceId);
+    return recordOtaStatus(deviceId, {
+      status: 'success',
+      stage: 'confirmed',
+      progress: 100,
+      transport: 'ble',
+      doneConfirmed: pending.doneConfirmed,
+      committed: true,
+      versionConfirmed: true,
+      confirmedVersion: reported,
+      speedKBs: pending.speedKBs,
+      msg: `蓝牙固件升级成功，已确认版本 ${reported}`,
+    }, statusContext);
+  }
+
+  clearPendingReboot(deviceId);
+  return recordOtaStatus(deviceId, {
+    status: 'failed',
+    stage: 'failed',
+    progress: 99,
+    transport: 'ble',
+    doneConfirmed: pending.doneConfirmed,
+    committed: pending.committed,
+    commitUncertain: pending.commitUncertain,
+    versionConfirmed: false,
+    reportedVersion: reported,
+    code: 'BLE_OTA_ROLLBACK_DETECTED',
+    msg: `设备重连后仍报告旧版本 ${reported}（目标 ${pending.targetVersion}），升级可能已回滚`,
+  }, statusContext);
+}
+
+function handleDeviceDisconnected(deviceId, info = {}) {
+  const observer = activeFinishObservers.get(deviceId);
+  if (observer && isSameBleSession(observer, info)) {
+    observer.oldBleDisconnected = true;
+    if (observer.postDisconnectConnectionSeq == null) {
+      observer.postDisconnectConnectionSeq = deviceConnections.getConnectionSequence?.() ?? observer.baselineConnectionSeq;
+    }
+  }
+  const pending = pendingRebootConfirmations.get(deviceId);
+  if (pending && isSameBleSession(pending, info)) {
+    pending.oldBleDisconnected = true;
+    if (pending.postDisconnectConnectionSeq == null) {
+      pending.postDisconnectConnectionSeq = deviceConnections.getConnectionSequence?.() ?? pending.baselineConnectionSeq;
+    }
+  }
+}
+
+function handleDeviceConnected(deviceId, info = {}) {
+  if (pendingRebootConfirmations.has(deviceId)) {
+    return settlePendingReboot(deviceId, info, 'connected');
+  }
+  const observer = activeFinishObservers.get(deviceId);
+  if (!observer || !observer.finishPhaseEntered || THIRD_PARTY_TRANSPORTS.has(info.connectionType)) {
+    return null;
+  }
+  if (info.connectionType === 'ble') {
+    if (!isSameBleSession(observer, info)) {
+      observer.bufferedEvents.push({ kind: 'connected', info: { ...info } });
+    }
+    return null;
+  }
+  if (!isOldBleStillActive(observer)) {
+    observer.bufferedEvents.push({
+      kind: 'connected',
+      info: { ...info, afterOldBleDisconnect: true },
+    });
+  }
+  return null;
+}
+
+function handleDeviceVersionReport(deviceId, info = {}) {
+  if (pendingRebootConfirmations.has(deviceId)) {
+    return settlePendingReboot(deviceId, info, 'version');
+  }
+  const observer = activeFinishObservers.get(deviceId);
+  if (!observer || !observer.finishPhaseEntered || THIRD_PARTY_TRANSPORTS.has(info.connectionType)) {
+    return null;
+  }
+  if (info.connectionType === 'ble') {
+    if (!isSameBleSession(observer, info)) {
+      observer.bufferedEvents.push({ kind: 'version', info: { ...info } });
+    }
+    return null;
+  }
+  if (!isOldBleStillActive(observer)) {
+    observer.bufferedEvents.push({
+      kind: 'version',
+      info: { ...info, afterOldBleDisconnect: true },
+    });
+  }
+  return null;
 }
 
 async function runBleJob(job) {
@@ -424,33 +831,51 @@ async function runBleJob(job) {
   signal.throwIfAborted();
   checkConnection();
   job.transferStarted = true;
-  const result = await connection.adapter.startBleOta({
-    wireData: new Uint8Array(wire), rawSize: raw.length, wireSize: wire.length,
-    expectedSha256: new Uint8Array(digest), flags: 0x05, windowSize: 16384,
-  }, (progress) => {
-    if (progress?.stage === 'success') {
-      writeBleStatus(job, { ...progress, status: 'success' });
-    } else if (!signal.aborted && progress?.stage === 'starting') {
-      writeBleStatus(job, { ...progress, status: 'start' });
-    } else if (!signal.aborted && ['start', 'downloading', 'verifying'].includes(progress?.stage)) {
-      const verifying = progress.stage === 'verifying';
-      writeBleStatus(job, {
-        ...progress, status: 'downloading', stage: verifying ? 'verifying' : 'transferring',
-        progress: verifying ? 99 : Math.min(98, Math.max(0, progress.progress || 0)),
-      });
-    }
-  });
-  if (result?.ok !== true) throw new Error('蓝牙升级未收到设备成功确认');
-  if (getOtaStatus(id).status !== 'success') {
-    writeBleStatus(job, {
-      status: 'success', progress: 100, speedKBs: result.speedKBs, msg: '蓝牙固件升级成功，设备正在重启',
+  beginFinishObserver(job);
+  let lastAwaitingProgress = null;
+  let result;
+  try {
+    result = await connection.adapter.startBleOta({
+      wireData: new Uint8Array(wire), rawSize: raw.length, wireSize: wire.length,
+      expectedSha256: new Uint8Array(digest), flags: 0x05, windowSize: 16384,
+    }, (progress) => {
+      if (progress?.stage === 'awaiting_reboot' || progress?.stage === 'success') {
+        job.finishing = true;
+        markFinishPhaseStarted(job);
+        lastAwaitingProgress = progress;
+      } else if (!signal.aborted && progress?.stage === 'starting') {
+        writeBleStatus(job, { ...progress, status: 'start' });
+      } else if (!signal.aborted && ['start', 'downloading', 'verifying'].includes(progress?.stage)) {
+        const verifying = progress.stage === 'verifying';
+        if (verifying) markFinishPhaseStarted(job);
+        writeBleStatus(job, {
+          ...progress, status: 'downloading', stage: verifying ? 'verifying' : 'transferring',
+          progress: verifying ? 99 : Math.min(98, Math.max(0, progress.progress || 0)),
+        });
+      }
     });
+  } catch (error) {
+    if (lastAwaitingProgress && (error?.code === 'BLE_RENDERER_NAVIGATED' || error?.code === 'BLE_OTA_FINISH_TIMEOUT')) {
+      enterAwaitingReboot(job, {
+        ...lastAwaitingProgress,
+        disconnectReason: error.code === 'BLE_RENDERER_NAVIGATED' ? 'renderer_navigated' : 'finish_grace_timeout',
+      });
+      return;
+    }
+    throw error;
   }
+  if (result?.ok !== true) throw new Error('蓝牙升级未收到设备成功确认');
+  enterAwaitingReboot(job, { ...(lastAwaitingProgress || {}), ...result });
 }
 
 async function abortDeviceOta(deviceId) {
+  if (pendingRebootConfirmations.has(deviceId)) {
+    throw createServiceError(
+      'BLE_OTA_CANNOT_ABORT_FINISHING', '固件已提交重启，无法取消，请等待设备重连确认版本', 409,
+    );
+  }
   const job = bleJobs.get(deviceId);
-  if (!job || ['success', 'failed'].includes(job.stage)) {
+  if (!job || ['success', 'failed', 'awaiting_reboot'].includes(job.stage)) {
     return { ok: true, aborted: false, status: getOtaStatus(deviceId) };
   }
   if (job.abortPromise) return job.abortPromise;
@@ -507,6 +932,8 @@ function isSkippableUpdateError(error) {
 function recordOtaStatus(deviceId, payload = {}, context = {}) {
   const bleJob = bleJobs.get(deviceId);
   if (bleJob && context.bleJob !== bleJob) return getOtaStatus(deviceId);
+  const pendingReboot = pendingRebootConfirmations.get(deviceId);
+  if (pendingReboot && context.pendingReboot !== pendingReboot) return getOtaStatus(deviceId);
   const incomingTransport = context.sourceTransport || payload.transport || null;
   if (THIRD_PARTY_TRANSPORTS.has(incomingTransport)) return getOtaStatus(deviceId);
   const remote = isRemoteOtaActive(deviceId) ? activeRemoteOtas.get(deviceId) : null;
@@ -523,7 +950,7 @@ function recordOtaStatus(deviceId, payload = {}, context = {}) {
   const next = {
     deviceId,
     status,
-    stage: active && bleJob ? bleJob.stage : status,
+    stage: payload.stage || (active && bleJob ? bleJob.stage : status),
     active,
     progress,
     msg: typeof payload.msg === 'string' ? payload.msg : '',
@@ -532,6 +959,14 @@ function recordOtaStatus(deviceId, payload = {}, context = {}) {
     ...(payload.retrying === true ? { retrying: true } : {}),
     ...(Number.isFinite(payload.retries) ? { retries: payload.retries } : {}),
     ...(Number.isFinite(payload.speedKBs) ? { speedKBs: payload.speedKBs } : {}),
+    ...(payload.doneConfirmed !== undefined ? { doneConfirmed: Boolean(payload.doneConfirmed) } : {}),
+    ...(payload.versionConfirmed !== undefined ? { versionConfirmed: Boolean(payload.versionConfirmed) } : {}),
+    ...(payload.committed !== undefined ? { committed: Boolean(payload.committed) } : {}),
+    ...(payload.commitUncertain === true ? { commitUncertain: true } : {}),
+    ...(payload.disconnectReason ? { disconnectReason: payload.disconnectReason } : {}),
+    ...(payload.confirmedVersion ? { confirmedVersion: payload.confirmedVersion } : {}),
+    ...(payload.reportedVersion ? { reportedVersion: payload.reportedVersion } : {}),
+    ...(payload.rebootDeadlineAt ? { rebootDeadlineAt: payload.rebootDeadlineAt } : {}),
     updatedAt: new Date().toISOString(),
     firmwareVersion: context.firmwareVersion || remote?.context.firmwareVersion || previous.firmwareVersion || null,
     filename: context.filename || remote?.context.filename || previous.filename || null,
@@ -550,6 +985,7 @@ function normalizeStatus(value) {
 
 function normalizeProgress(value, status) {
   if (status === 'success') return 100;
+  if (status === 'awaiting_reboot') return 99;
   if (status === 'start' || status === 'requested') return 0;
 
   const num = Number(value);
@@ -603,10 +1039,19 @@ function setBinaryFetcher(fetcher) {
   firmwareBinaryFetcher = fetcher || defaultBinaryFetcher;
 }
 
+function setRebootConfirmTimeoutMs(timeoutMs) {
+  rebootConfirmTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : DEFAULT_REBOOT_CONFIRM_TIMEOUT_MS;
+}
+
 function resetForTests() {
   for (const job of bleJobs.values()) job.abortController.abort();
   bleJobs.clear();
   bleQueue.length = 0;
+  activeFinishObservers.clear();
+  for (const deviceId of [...pendingRebootConfirmations.keys()]) clearPendingReboot(deviceId);
+  rebootConfirmTimeoutMs = DEFAULT_REBOOT_CONFIRM_TIMEOUT_MS;
   activeRemoteOtas.clear();
   setBinaryFetcher();
   otaStatusMap.clear();
@@ -625,12 +1070,17 @@ module.exports = {
   recordOtaStatus,
   getOtaStatus,
   onOtaStatus,
+  handleDeviceConnected,
+  handleDeviceDisconnected,
+  handleDeviceVersionReport,
   isUpdateAvailable,
   compareVersions,
   setManifestFetcher,
   setBinaryFetcher,
+  setRebootConfirmTimeoutMs,
   resetForTests,
   hasActiveOta,
   getActiveOtaTransport,
   MAX_BLE_FIRMWARE_BYTES,
+  DEFAULT_REBOOT_CONFIRM_TIMEOUT_MS,
 };

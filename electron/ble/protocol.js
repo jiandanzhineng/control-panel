@@ -25,7 +25,7 @@ const BLE_OTA_ACK_STATUS = Object.freeze({
 });
 const BLE_OTA_DONE_STATUS = Object.freeze({
   0x00: 'OK', 0x10: 'SHA256_MISMATCH', 0x11: 'SIZE_MISMATCH', 0x12: 'INFLATE_ERR',
-  0x13: 'OTA_END_ERR', 0x14: 'SET_BOOT_ERR',
+  0x13: 'OTA_END_ERR', 0x14: 'SET_BOOT_ERR', 0x15: 'FLASH_WRITE_ERR', 0x16: 'DEVICE_MISMATCH',
 });
 const BLE_OTA_LIMITS = Object.freeze({
   MAX_ATT_CHAR_LEN: 512, MAX_ATT_WRITE: 512, DATA_HEADER_SIZE: 4, MAX_DATA_PAYLOAD: 508,
@@ -179,6 +179,8 @@ function computeOtaMaxPayload(mtu, options) {
 const FLOAT_PROPERTIES = new Set([
   'pressure',
   'pressure1',
+  'target_pressure',
+  'min_pressure',
   'temperature',
   'distance',
   'height',

@@ -287,4 +287,32 @@ describe('device transport routing', () => {
     await Promise.all(ids.map((id) => deviceService.deleteDeviceById(id)));
     expect(deviceService.state.devices.map((device) => device.id)).toEqual(['local-1']);
   });
+
+  it('prevents a stale BLE sessionId from evicting or mutating a newer BLE session', () => {
+    const id = 'aabbccddeeff';
+    const oldAdapter = { kind: 'ble', sessionId: 'ble-s1', send: jest.fn() };
+    const newAdapter = { kind: 'ble', sessionId: 'ble-s2', send: jest.fn() };
+
+    deviceService.connectTransportDevice({
+      id, name: 'RT01', type: 'RT01', connectionType: 'ble', sessionId: 'ble-s1', data: { motor: 0 },
+    }, oldAdapter);
+    deviceService.connectTransportDevice({
+      id, name: 'RT01', type: 'RT01', connectionType: 'ble', sessionId: 'ble-s2', data: { motor: 1 },
+    }, newAdapter);
+
+    expect(deviceService.handleTransportProperty(id, 'motor', 99, 'ble', { sessionId: 'ble-s1' })).toBe(false);
+    expect(deviceService.handleTransportMessage(id, { method: 'update', motor: 88 }, 'ble', { sessionId: 'ble-s1' })).toBe(false);
+    expect(deviceService.disconnectTransportDevice(id, 'ble', { sessionId: 'ble-s1', adapter: oldAdapter })).toBe(false);
+
+    expect(deviceService.getDeviceForApi(id)).toMatchObject({
+      connected: true,
+      controlConnection: 'ble',
+      data: { motor: 1 },
+    });
+
+    expect(deviceService.handleTransportProperty(id, 'motor', 5, 'ble', { sessionId: 'ble-s2' })).toBe(true);
+    expect(deviceService.getDeviceById(id).data.motor).toBe(5);
+    expect(deviceService.disconnectTransportDevice(id, 'ble', { sessionId: 'ble-s2', adapter: newAdapter })).toBe(true);
+    expect(deviceService.getDeviceForApi(id).connected).toBe(false);
+  });
 });

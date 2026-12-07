@@ -385,13 +385,20 @@ describe('firmwareOtaService BLE queue', () => {
     expect(adapter.send).not.toHaveBeenCalled();
     expect(events.map(({ status, progress, transport }) => [status, progress, transport])).toEqual([
       ['requested', 0, 'ble'], ['start', 0, 'ble'], ['start', 0, 'ble'], ['downloading', 0, 'ble'],
-      ['downloading', 77, 'ble'], ['downloading', 99, 'ble'], ['success', 100, 'ble'],
+      ['downloading', 77, 'ble'], ['downloading', 99, 'ble'], ['awaiting_reboot', 99, 'ble'],
     ]);
     expect(events.map(({ stage, active }) => [stage, active])).toEqual([
       ['queued', true], ['downloading_firmware', true], ['starting', true], ['transferring', true],
-      ['transferring', true], ['verifying', true], ['success', false],
+      ['transferring', true], ['verifying', true], ['awaiting_reboot', true],
     ]);
     expect(events[4]).toMatchObject({ speedKBs: 13.25, msg: 'transferring', retrying: true, retries: 2 });
+    expect(events[6]).toMatchObject({
+      status: 'awaiting_reboot',
+      doneConfirmed: true,
+      versionConfirmed: false,
+      committed: true,
+      rebootDeadlineAt: expect.any(String),
+    });
     expect(firmwareOtaService.recordOtaStatus(device.id, { status: 'success' }).transport).toBe('ble');
   });
 
@@ -432,7 +439,12 @@ describe('firmwareOtaService BLE queue', () => {
     }
     await firmwareOtaService.waitForBleOtaIdle();
     expect(twoAdapter.startBleOta).toHaveBeenCalledTimes(1);
-    expect(firmwareOtaService.getOtaStatus('two')).toMatchObject({ status: 'success', transport: 'ble' });
+    expect(firmwareOtaService.getOtaStatus('two')).toMatchObject({
+      status: 'awaiting_reboot',
+      transport: 'ble',
+      active: true,
+      versionConfirmed: false,
+    });
   });
 
   it('cancels queued and active OTA, then frees the slot for the next device', async () => {
@@ -550,7 +562,15 @@ describe('firmwareOtaService BLE queue', () => {
       finish.resolve({ ok: true });
     }
     await firmwareOtaService.waitForBleOtaIdle();
-    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({ status: 'success', active: false });
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'awaiting_reboot',
+      active: true,
+      doneConfirmed: true,
+      versionConfirmed: false,
+    });
+    await expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({
+      code: 'BLE_OTA_CANNOT_ABORT_FINISHING', status: 409,
+    });
   });
 
   it.each(['manifest', 'custom'])('enforces the firmware cap on the %s size before GATT', async (source) => {
@@ -631,5 +651,436 @@ describe('firmwareOtaService BLE queue', () => {
     await firmwareOtaService.updateDeviceToLatest(future);
     await firmwareOtaService.waitForBleOtaIdle();
     expect(adapter.startBleOta).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles awaiting_reboot to success when a new session confirms the target version (including lost DONE)', async () => {
+    const [device] = connectBle('confirm-ok', {
+      startBleOta: jest.fn(async () => ({ ok: true, committed: true, awaitingReboot: true, doneConfirmed: false })),
+    }, {}, { sessionId: 'ble-s1' });
+
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'awaiting_reboot',
+      stage: 'confirming_version',
+      active: true,
+      doneConfirmed: false,
+      versionConfirmed: false,
+    });
+    expect(firmwareOtaService.hasActiveOta(device.id)).toBe(true);
+
+    // Pre-reboot session reporting old version must not settle the confirmation.
+    const oldConn = deviceConnections.getConnectionRecord(device.id, 'ble');
+    expect(firmwareOtaService.handleDeviceConnected(device.id, {
+      connectionType: 'ble', sessionId: 'ble-s1', firmwareVersion: 'v1.1.0', connection: oldConn,
+    })).toBeNull();
+    expect(firmwareOtaService.getOtaStatus(device.id).status).toBe('awaiting_reboot');
+
+    // Reconnecting with the target version confirms success and releases the lock.
+    firmwareOtaService.handleDeviceConnected(device.id, {
+      connectionType: 'ble', sessionId: 'ble-s2', firmwareVersion: manifest.latest_version,
+    });
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'success',
+      stage: 'confirmed',
+      active: false,
+      progress: 100,
+      doneConfirmed: false,
+      versionConfirmed: true,
+      confirmedVersion: manifest.latest_version,
+    });
+    expect(firmwareOtaService.hasActiveOta(device.id)).toBe(false);
+  });
+
+  it('marks awaiting_reboot as failed with BLE_OTA_ROLLBACK_DETECTED when device reconnects on the old version', async () => {
+    const [device] = connectBle('confirm-rollback', {
+      startBleOta: jest.fn(async () => ({ ok: true, committed: true, awaitingReboot: true, doneConfirmed: true })),
+    }, {}, { sessionId: 'ble-old' });
+
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus(device.id).status).toBe('awaiting_reboot');
+
+    firmwareOtaService.handleDeviceConnected(device.id, {
+      connectionType: 'ble', sessionId: 'ble-new', firmwareVersion: 'v1.1.0',
+    });
+
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'failed',
+      active: false,
+      code: 'BLE_OTA_ROLLBACK_DETECTED',
+      doneConfirmed: true,
+      versionConfirmed: false,
+      reportedVersion: 'v1.1.0',
+    });
+    expect(firmwareOtaService.hasActiveOta(device.id)).toBe(false);
+  });
+
+  it.each([
+    [true, 'BLE_OTA_REBOOT_UNCONFIRMED'],
+    [false, 'BLE_OTA_REBOOT_TIMEOUT'],
+  ])('times out awaiting_reboot (doneConfirmed=%s) with %s and releases active lock', async (doneConfirmed, expectedCode) => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] });
+    try {
+      firmwareOtaService.setRebootConfirmTimeoutMs(100);
+      const [device] = connectBle(`timeout-${doneConfirmed}`, {
+        startBleOta: jest.fn(async () => ({ ok: true, committed: true, awaitingReboot: true, doneConfirmed })),
+      });
+      await firmwareOtaService.updateDeviceToLatest(device);
+      await firmwareOtaService.waitForBleOtaIdle();
+      expect(firmwareOtaService.getOtaStatus(device.id).status).toBe('awaiting_reboot');
+
+      await jest.advanceTimersByTimeAsync(100);
+
+      expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+        status: 'failed',
+        active: false,
+        code: expectedCode,
+        doneConfirmed,
+        versionConfirmed: false,
+      });
+      expect(firmwareOtaService.hasActiveOta(device.id)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('aborts hung manifest fetches after the configured timeout with FIRMWARE_MANIFEST_TIMEOUT', async () => {
+    const manifestService = require('../services/firmwareManifestService');
+    expect(manifestService.DEFAULT_MANIFEST_TIMEOUT_MS).toBe(15000);
+    jest.useFakeTimers();
+    try {
+      let abortedSignal = null;
+      manifestService.setManifestTimeoutMs(50);
+      manifestService.setManifestFetcher((_url, { signal }) => new Promise((_, reject) => {
+        abortedSignal = signal;
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }));
+
+      const fetching = firmwareOtaService.getLatestFirmwareForDevice({ type: 'CUNZHI01', data: version });
+      const rejection = expect(fetching).rejects.toMatchObject({
+        code: 'FIRMWARE_MANIFEST_TIMEOUT',
+        status: 504,
+      });
+      await jest.advanceTimersByTimeAsync(50);
+      await rejection;
+      expect(abortedSignal?.aborted).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('replays early fresh BLE reconnects that arrive before startBleOta resolves (P1-B)', async () => {
+    const deviceService = require('../services/deviceService');
+    const [device] = connectBle('early-reconnect', {
+      startBleOta: jest.fn(async (_payload, onProgress) => {
+        onProgress({ stage: 'verifying', progress: 99 });
+        // Device reboots and reconnects with a fresh BLE session BEFORE the final IPC arrives.
+        deviceConnections.registerConnection('early-reconnect', 'ble', {
+          kind: 'ble',
+          sessionId: 'ble-s2',
+          send: jest.fn(),
+        }, { sessionId: 'ble-s2', firmwareVersion: manifest.latest_version });
+        const newConn = deviceConnections.getConnectionRecord('early-reconnect', 'ble');
+        firmwareOtaService.handleDeviceConnected('early-reconnect', {
+          connectionType: 'ble',
+          sessionId: 'ble-s2',
+          firmwareVersion: manifest.latest_version,
+          connection: newConn,
+          isNewConnection: true,
+        });
+        return { ok: true, committed: true, awaitingReboot: true, doneConfirmed: true };
+      }),
+    }, {}, { sessionId: 'ble-s1' });
+    expect(deviceService).toBeDefined();
+
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await firmwareOtaService.waitForBleOtaIdle();
+
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'success',
+      stage: 'confirmed',
+      active: false,
+      versionConfirmed: true,
+      confirmedVersion: manifest.latest_version,
+    });
+    expect(firmwareOtaService.hasActiveOta(device.id)).toBe(false);
+  });
+
+  it('rejects pre-existing serial/MQTT version reports without fresh session evidence and accepts post-disconnect reconnects (P1-B)', async () => {
+    const [device] = connectBle('multi-channel', {
+      startBleOta: jest.fn(async (_payload, onProgress) => {
+        onProgress({ stage: 'verifying', progress: 99 });
+        return { ok: true, committed: true, awaitingReboot: true, doneConfirmed: true };
+      }),
+    }, {}, { sessionId: 'ble-s1' });
+    // Pre-existing serial & MQTT channels established before FINISH.
+    deviceConnections.registerConnection(device.id, 'serial', { kind: 'serial', send: jest.fn() }, { firmwareVersion: 'v1.1.0' });
+    deviceConnections.registerConnection(device.id, 'mqtt', { kind: 'mqtt', send: jest.fn() }, { firmwareVersion: 'v1.1.0' });
+    const oldSerial = deviceConnections.getConnectionRecord(device.id, 'serial');
+    const oldMqtt = deviceConnections.getConnectionRecord(device.id, 'mqtt');
+
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus(device.id).status).toBe('awaiting_reboot');
+
+    // Pre-existing serial reporting target version while old BLE is still registered must be ignored.
+    expect(firmwareOtaService.handleDeviceVersionReport(device.id, {
+      connectionType: 'serial', firmwareVersion: manifest.latest_version, connection: oldSerial,
+    })).toBeNull();
+    expect(firmwareOtaService.getOtaStatus(device.id).status).toBe('awaiting_reboot');
+
+    // Old BLE disconnects, then stale pre-existing MQTT reports old version -> must NOT falsely mark rollback.
+    const oldBle = deviceConnections.getConnectionRecord(device.id, 'ble');
+    deviceConnections.unregisterConnection(device.id, 'ble');
+    firmwareOtaService.handleDeviceDisconnected(device.id, {
+      connectionType: 'ble', sessionId: 'ble-s1', connection: oldBle,
+    });
+    expect(firmwareOtaService.handleDeviceVersionReport(device.id, {
+      connectionType: 'mqtt', firmwareVersion: 'v1.1.0', connection: oldMqtt,
+    })).toBeNull();
+    expect(firmwareOtaService.getOtaStatus(device.id).status).toBe('awaiting_reboot');
+
+    // Serial actually disconnects and reconnects after reboot with target version -> confirms success.
+    deviceConnections.unregisterConnection(device.id, 'serial');
+    deviceConnections.registerConnection(device.id, 'serial', { kind: 'serial', send: jest.fn() }, {
+      firmwareVersion: manifest.latest_version,
+    });
+    const freshSerial = deviceConnections.getConnectionRecord(device.id, 'serial');
+    firmwareOtaService.handleDeviceConnected(device.id, {
+      connectionType: 'serial',
+      firmwareVersion: manifest.latest_version,
+      connection: freshSerial,
+      isNewConnection: true,
+    });
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'success',
+      versionConfirmed: true,
+      confirmedVersion: manifest.latest_version,
+    });
+  });
+
+  it('orders SemVer prereleases and build metadata strictly and keeps forced same-version reflash unconfirmed without image evidence (P1-B)', async () => {
+    expect(firmwareOtaService.compareVersions('v1.2.3-rc.1', 'v1.2.3')).toBe(-1);
+    expect(firmwareOtaService.compareVersions('v1.2.3', 'v1.2.3-rc.1')).toBe(1);
+    expect(firmwareOtaService.compareVersions('1.2.3+aaa', '1.2.3+bbb')).toBe(0);
+    expect(firmwareOtaService.compareVersions('1.2.3-rc.2', '1.2.3-rc.10')).toBe(-1);
+    expect(firmwareOtaService.isUpdateAvailable('v1.2.3-rc.1', 'v1.2.3')).toBe(true);
+    expect(firmwareOtaService.isUpdateAvailable('v1.2.3+aaa', 'v1.2.3+bbb')).toBe(false);
+
+    // Forced same-version reflash without boot/image change evidence stays awaiting_reboot.
+    const [device] = connectBle('same-ver-reflash', {
+      startBleOta: jest.fn(async () => ({ ok: true, committed: true, awaitingReboot: true, doneConfirmed: true })),
+    }, { data: { ver: manifest.latest_version } }, { sessionId: 'ble-s1', firmwareVersion: manifest.latest_version });
+
+    await firmwareOtaService.updateDeviceToLatest(device, { force: true });
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus(device.id).status).toBe('awaiting_reboot');
+
+    expect(firmwareOtaService.handleDeviceConnected(device.id, {
+      connectionType: 'ble', sessionId: 'ble-s2', firmwareVersion: manifest.latest_version,
+    })).toBeNull();
+    expect(firmwareOtaService.getOtaStatus(device.id).status).toBe('awaiting_reboot');
+
+    // Distinct image/build evidence allows confirmation.
+    firmwareOtaService.handleDeviceConnected(device.id, {
+      connectionType: 'ble',
+      sessionId: 'ble-s3',
+      firmwareVersion: manifest.latest_version,
+      imageChanged: true,
+    });
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'success',
+      versionConfirmed: true,
+    });
+  });
+
+  it('deduplicates concurrent in-flight manifest fetches and recovers cleanly after timeout (P2-C)', async () => {
+    const manifestService = require('../services/firmwareManifestService');
+    jest.useFakeTimers();
+    try {
+      let calls = 0;
+      let capturedSignal = null;
+      manifestService.setManifestTimeoutMs(40);
+      manifestService.setManifestFetcher((_url, { signal }) => {
+        calls += 1;
+        capturedSignal = signal;
+        if (calls === 1) {
+          return new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        return Promise.resolve(manifest);
+      });
+
+      const req1 = firmwareOtaService.getLatestFirmwareForDevice({ type: 'CUNZHI01', data: version });
+      const req2 = firmwareOtaService.getLatestFirmwareForDevice({ type: 'CUNZHI01', data: version });
+      expect(calls).toBe(1);
+
+      const rej1 = expect(req1).rejects.toMatchObject({ code: 'FIRMWARE_MANIFEST_TIMEOUT', status: 504 });
+      const rej2 = expect(req2).rejects.toMatchObject({ code: 'FIRMWARE_MANIFEST_TIMEOUT', status: 504 });
+      await jest.advanceTimersByTimeAsync(40);
+      await Promise.all([rej1, rej2]);
+      expect(capturedSignal?.aborted).toBe(true);
+
+      // Subsequent retry succeeds with a fresh fetch.
+      const recovered = await firmwareOtaService.getLatestFirmwareForDevice({ type: 'CUNZHI01', data: version });
+      expect(calls).toBe(2);
+      expect(recovered.latestVersion).toBe(manifest.latest_version);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('surfaces BLE_OTA_DEVICE_MISMATCH with clear error code and message (#54)', async () => {
+    const [device] = connectBle('mismatch-dev', {
+      startBleOta: jest.fn(async () => {
+        throw Object.assign(new Error('待刷固件机型与当前设备不匹配，设备已拒绝升级'), {
+          code: 'BLE_OTA_DEVICE_MISMATCH',
+        });
+      }),
+    });
+
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({
+      status: 'failed',
+      code: 'BLE_OTA_DEVICE_MISMATCH',
+      msg: expect.stringContaining('不匹配'),
+    });
+  });
+
+  it('confirms dual-mode MQTT+BLE OTA within 60s when MQTT reuses unchanged connectionSeq with new target version (P1-2)', async () => {
+    firmwareOtaService.setManifestFetcher(async () => ({ ...manifest, latest_version: 'v1.1.43', firmwares: [entry] }));
+    // 1. Device initially online over MQTT with v1.1.42 (connectionSeq = 1).
+    deviceConnections.registerConnection('dual-mode', 'mqtt', { kind: 'mqtt', send: jest.fn() }, {
+      firmwareVersion: 'v1.1.42',
+    });
+    const mqttRecord = deviceConnections.getConnectionRecord('dual-mode', 'mqtt');
+    const [device] = connectBle('dual-mode', {
+      startBleOta: jest.fn(async (_payload, onProgress) => {
+        onProgress({ stage: 'verifying', progress: 99 });
+        return { ok: true, committed: true, awaitingReboot: true, doneConfirmed: true };
+      }),
+    }, { data: { ver: 'v1.1.42' } }, { sessionId: 'ble-s1', firmwareVersion: 'v1.1.42' });
+    deviceConnections.setControlConnection('dual-mode', 'ble');
+
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus('dual-mode').status).toBe('awaiting_reboot');
+
+    // Old BLE disconnects.
+    const oldBle = deviceConnections.getConnectionRecord('dual-mode', 'ble');
+    deviceConnections.unregisterConnection('dual-mode', 'ble');
+    firmwareOtaService.handleDeviceDisconnected('dual-mode', {
+      connectionType: 'ble', sessionId: 'ble-s1', connection: oldBle,
+    });
+
+    // Stale MQTT heartbeat carrying old version v1.1.42 (unchanged connectionSeq) must NOT mark rollback.
+    expect(firmwareOtaService.handleDeviceVersionReport('dual-mode', {
+      connectionType: 'mqtt', firmwareVersion: 'v1.1.42', connection: mqttRecord,
+    })).toBeNull();
+    expect(firmwareOtaService.getOtaStatus('dual-mode').status).toBe('awaiting_reboot');
+
+    // Within 60s, device reboots and publishes MQTT report with new target version (same MQTT record, unchanged seq).
+    deviceConnections.registerConnection('dual-mode', 'mqtt', { kind: 'mqtt', send: jest.fn() }, {
+      firmwareVersion: 'v1.1.43',
+    });
+    const reusedMqtt = deviceConnections.getConnectionRecord('dual-mode', 'mqtt');
+    expect(reusedMqtt.connectionSeq).toBe(mqttRecord.connectionSeq);
+    firmwareOtaService.handleDeviceVersionReport('dual-mode', {
+      connectionType: 'mqtt', firmwareVersion: 'v1.1.43', connection: reusedMqtt,
+    });
+
+    expect(firmwareOtaService.getOtaStatus('dual-mode')).toMatchObject({
+      status: 'success',
+      stage: 'confirmed',
+      active: false,
+      versionConfirmed: true,
+      confirmedVersion: 'v1.1.43',
+    });
+    expect(firmwareOtaService.hasActiveOta('dual-mode')).toBe(false);
+  });
+
+  it('does not replay pre-disconnect MQTT reports as rollback, blocks MQTT ota_status during pending reboot, and rejects missing-target downgrade (P1-3)', async () => {
+    firmwareOtaService.setManifestFetcher(async () => ({ ...manifest, latest_version: 'v1.1.43', firmwares: [entry] }));
+    // 1. Pre-disconnect first-time MQTT report during verifying must NOT trigger BLE_OTA_ROLLBACK_DETECTED.
+    let finishOta;
+    let onVerifying;
+    const verifyingEntered = new Promise((resolve) => { onVerifying = resolve; });
+    const [dev1] = connectBle('pre-disc-mqtt', {
+      startBleOta: jest.fn((_payload, onProgress) => new Promise((resolve) => {
+        onProgress({ stage: 'verifying', progress: 99 });
+        onVerifying();
+        finishOta = () => resolve({ ok: true, committed: true, awaitingReboot: true, doneConfirmed: true });
+      })),
+    }, { data: { ver: 'v1.1.42' } }, { sessionId: 'ble-1', firmwareVersion: 'v1.1.42' });
+
+    await firmwareOtaService.updateDeviceToLatest(dev1);
+    await verifyingEntered;
+
+    // Brand-new MQTT arrives BEFORE old BLE disconnects, still reporting old version.
+    deviceConnections.registerConnection('pre-disc-mqtt', 'mqtt', { kind: 'mqtt', send: jest.fn() }, {
+      firmwareVersion: 'v1.1.42',
+    });
+    const preDiscMqtt = deviceConnections.getConnectionRecord('pre-disc-mqtt', 'mqtt');
+    firmwareOtaService.handleDeviceConnected('pre-disc-mqtt', {
+      connectionType: 'mqtt', firmwareVersion: 'v1.1.42', connection: preDiscMqtt, isNewConnection: true,
+    });
+
+    // Now old BLE disconnects and OTA finishes into awaiting_reboot.
+    const oldBle1 = deviceConnections.getConnectionRecord('pre-disc-mqtt', 'ble');
+    deviceConnections.unregisterConnection('pre-disc-mqtt', 'ble');
+    firmwareOtaService.handleDeviceDisconnected('pre-disc-mqtt', {
+      connectionType: 'ble', sessionId: 'ble-1', connection: oldBle1,
+    });
+    finishOta();
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus('pre-disc-mqtt').status).toBe('awaiting_reboot');
+
+    // 2. While pendingRebootConfirmations is active, late MQTT ota_status must NOT overwrite status.
+    firmwareOtaService.recordOtaStatus('pre-disc-mqtt', { status: 'success', progress: 100, msg: 'stale mqtt' }, {
+      sourceTransport: 'mqtt',
+    });
+    expect(firmwareOtaService.getOtaStatus('pre-disc-mqtt').status).toBe('awaiting_reboot');
+
+    // 3. Missing targetVersion must NOT confirm a downgrade (1.2.2 -> 0.9.9).
+    firmwareOtaService.setManifestFetcher(async () => ({ ...manifest, latest_version: null, firmwares: [entry] }));
+    const [dev2] = connectBle('missing-target', {
+      startBleOta: jest.fn(async () => ({ ok: true, committed: true, awaitingReboot: true, doneConfirmed: true })),
+    }, { data: { ver: 'v1.2.2' } }, { sessionId: 'ble-mt-1', firmwareVersion: 'v1.2.2' });
+    await firmwareOtaService.updateDeviceToLatest(dev2, { force: true });
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(firmwareOtaService.getOtaStatus('missing-target').status).toBe('awaiting_reboot');
+
+    expect(firmwareOtaService.handleDeviceConnected('missing-target', {
+      connectionType: 'ble', sessionId: 'ble-mt-2', firmwareVersion: 'v0.9.9',
+    })).toBeNull();
+    expect(firmwareOtaService.getOtaStatus('missing-target').status).toBe('awaiting_reboot');
+  });
+
+  it('enforces strict SemVer 2.0 comparison and per-caller AbortSignal on manifest fetch (P2)', async () => {
+    const manifestService = require('../services/firmwareManifestService');
+    expect(manifestService.compareVersions('1.2.3-ALPHA', '1.2.3-alpha')).toBeLessThan(0);
+    expect(manifestService.compareVersions('1.2.3-9007199254740992', '1.2.3-9007199254740993')).toBeLessThan(0);
+    expect(manifestService.isValidVersion('1..2.3')).toBe(false);
+    expect(manifestService.compareVersions('1..2.3', '1.2.3')).not.toBe(0);
+    expect(manifestService.isSameReleaseVersion('1..2.3', '1.2.3')).toBe(false);
+
+    // Caller AbortSignal releases only its own waiter without aborting other concurrent waiters.
+    let resolveFetch;
+    let sharedSignal = null;
+    manifestService.setManifestFetcher((_url, { signal }) => {
+      sharedSignal = signal;
+      return new Promise((resolve) => { resolveFetch = () => resolve(manifest); });
+    });
+    const controller = new AbortController();
+    const abortedCall = manifestService.fetchLatestManifest({ signal: controller.signal });
+    const survivorCall = manifestService.fetchLatestManifest();
+    controller.abort(new Error('caller cancelled'));
+    await expect(abortedCall).rejects.toMatchObject({ code: 'FIRMWARE_MANIFEST_ABORTED' });
+    expect(sharedSignal?.aborted).toBe(false);
+    resolveFetch();
+    await expect(survivorCall).resolves.toEqual(manifest);
   });
 });

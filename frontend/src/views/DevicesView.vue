@@ -986,8 +986,9 @@ import { listDevices, getDeviceTypes, getDeviceTypeConfigs } from '../api/device
 import { friendlyMessage } from '../api/errorMessage'
 import { useRemoteSession } from '../composables/useRemoteSession'
 import {
-  canCancelBleOta, getControlTransport, getOtaTransportLabelKey, isLegacyBleOta,
-  isOtaActive, isOtaBusy, isOtaProgressTimedOut, isOtaStale, isUpgradedVersionConfirmed,
+  canCancelBleOta, getBleDisconnectFeedback, getControlTransport, getOtaStatusMessageKey,
+  getOtaTransportLabelKey, isAwaitingRebootConfirmation, isLegacyBleOta, isOtaActive,
+  isOtaBusy, isOtaProgressTimedOut, isOtaStale,
 } from '../utils/firmwareOta'
 
 interface DeviceData { [key: string]: any }
@@ -1051,6 +1052,13 @@ interface OtaStatus {
   firmwareVersion: string | null;
   filename: string | null;
   url: string | null;
+  doneConfirmed?: boolean;
+  versionConfirmed?: boolean;
+  committed?: boolean;
+  confirmedVersion?: string;
+  reportedVersion?: string;
+  rebootDeadlineAt?: string | null;
+  code?: string;
 }
 
 const router = useRouter();
@@ -1183,17 +1191,19 @@ const otaProgressPercentage = computed(() => {
 });
 
 const showOtaProgress = computed(() => {
-  return ['requested', 'start', 'downloading', 'success', 'failed'].includes(otaStatus.value?.status || '');
+  return ['requested', 'start', 'downloading', 'awaiting_reboot', 'success', 'failed'].includes(otaStatus.value?.status || '');
 });
 
 const isFirmwareBusy = computed(() => {
   return isOtaActive(otaStatus.value, otaStatusNow.value);
 });
 const otaStale = computed(() => isOtaStale(otaStatus.value, otaStatusNow.value));
-const awaitingUpgradedVersion = computed(() => otaStatus.value?.status === 'success'
-  && !isUpgradedVersionConfirmed(
-    !!selectedDevice.value?.connected, firmwareInfo.value, otaStatus.value.firmwareVersion,
-  ));
+const awaitingUpgradedVersion = computed(() => isAwaitingRebootConfirmation(
+  otaStatus.value,
+  !!selectedDevice.value?.connected,
+  firmwareInfo.value,
+  otaStatusNow.value,
+));
 
 const legacyBleOta = computed(() => isLegacyBleOta(selectedDevice.value));
 const firmwareTransportLabel = computed(() => getOtaTransportLabelKey(
@@ -1219,8 +1229,8 @@ const firmwareActionText = computed(() => {
   if (firmwareLoading.value) return t('devices.firmwareChecking');
   if (!firmwareInfo.value?.supported) return t('devices.firmwareNone');
   if (!firmwareInfo.value?.updateAvailable) return t('devices.firmwareLatest');
-  if (isFirmwareBusy.value) return t('devices.firmwareUpgrading');
   if (awaitingUpgradedVersion.value) return t('firmware.waitingForVersion');
+  if (isFirmwareBusy.value) return t('devices.firmwareUpgrading');
   if (isTimedOutOtaStatus(otaStatus.value)) return t('devices.firmwareRestart');
   return t('devices.firmwareUpdateLatest');
 });
@@ -1237,6 +1247,8 @@ const firmwareSummaryText = computed(() => {
 const firmwareStatusMessage = computed(() => {
   if (otaStale.value) return t('firmware.syncingStatus');
   if (isTimedOutOtaStatus(otaStatus.value)) return t('firmware.timeout');
+  const codeKey = getOtaStatusMessageKey(otaStatus.value);
+  if (codeKey) return t(codeKey);
   return otaStatus.value?.msg || firmwareSummaryText.value;
 });
 
@@ -1682,9 +1694,16 @@ function closeBleDialog(done: () => void) {
 
 async function disconnectBleDevice(device: Device) {
   try {
-    await window.bleApi?.disconnect(device.id);
+    const result = await window.bleApi?.disconnect(device.id);
     await refreshDevices();
-    ElMessage.success(t('devices.bleSafeOff'));
+    const feedback = getBleDisconnectFeedback(result);
+    if (feedback === 'failed') {
+      ElMessage.error(t('devices.bleOffFailed'));
+    } else if (feedback === 'unconfirmed') {
+      ElMessage.warning(t('devices.bleOffUnconfirmed'));
+    } else {
+      ElMessage.success(t('devices.bleSafeOff'));
+    }
   } catch (error: any) {
     ElMessage.error(error?.message || t('devices.bleOffFailed'));
   }
@@ -1715,13 +1734,23 @@ async function clearAllDevices() {
       }
     );
     
-    await window.bleApi?.disconnectAll();
+    const bleDisconnectResult = await window.bleApi?.disconnectAll();
+    const bleFeedback = getBleDisconnectFeedback(bleDisconnectResult);
+    if (bleFeedback === 'failed') {
+      await refreshDevices();
+      ElMessage.error(t('devices.bleOffFailed'));
+      return;
+    }
     const res = await fetch('/api/devices/all', { method: 'DELETE' });
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.message || t('devices.clearFailed'));
     devices.value = [];
     selectedDeviceId.value = '';
-    ElMessage.success(t('devices.cleared'));
+    if (bleFeedback !== 'safe') {
+      ElMessage.warning(t('devices.bleOffUnconfirmed'));
+    } else {
+      ElMessage.success(t('devices.cleared'));
+    }
   } catch (error: any) {
     if (error !== 'cancel') {
       ElMessage.error(error?.message || t('devices.clearFailed'));
@@ -1742,13 +1771,25 @@ async function removeDevice(id: string) {
     );
     
     const device = devices.value.find((item) => item.id === id);
-    if (device && hasConnection(device, 'ble')) await window.bleApi?.disconnect(id);
+    const bleDisconnectResult = device && hasConnection(device, 'ble')
+      ? await window.bleApi?.disconnect(id)
+      : undefined;
+    const bleFeedback = bleDisconnectResult ? getBleDisconnectFeedback(bleDisconnectResult) : 'safe';
+    if (bleFeedback === 'failed') {
+      await refreshDevices();
+      ElMessage.error(t('devices.bleOffFailed'));
+      return;
+    }
     const res = await fetch(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.message || t('devices.deleteFailed'));
     devices.value = devices.value.filter(d => d.id !== id);
     if (selectedDeviceId.value === id) selectedDeviceId.value = '';
-    ElMessage.success(t('devices.deleted'));
+    if (bleFeedback !== 'safe') {
+      ElMessage.warning(t('devices.bleOffUnconfirmed'));
+    } else {
+      ElMessage.success(t('devices.deleted'));
+    }
   } catch (error: any) {
     if (error !== 'cancel') {
       ElMessage.error(error?.message || t('devices.deleteFailed'));
@@ -1951,7 +1992,11 @@ function setupOtaStatusConnection(deviceId: string) {
       try {
         const data = JSON.parse(event.data);
         if (data.deviceId === selectedDeviceId.value) {
+          const previousStatus = otaStatus.value?.status;
           otaStatus.value = data;
+          if (previousStatus === 'awaiting_reboot' && (data.status === 'success' || data.status === 'failed')) {
+            void loadFirmwareInfo(deviceId);
+          }
         }
       } catch (error) {
         console.error('解析 OTA 状态失败:', error);
@@ -2063,14 +2108,14 @@ function getOtaStatusLabel(status?: string) {
 function getOtaStatusTagType(status?: string): 'success' | 'warning' | 'danger' | 'info' | 'primary' {
   if (status === 'success') return 'success';
   if (status === 'failed') return 'danger';
-  if (status === 'requested' || status === 'start' || status === 'downloading') return 'warning';
+  if (status === 'requested' || status === 'start' || status === 'downloading' || status === 'awaiting_reboot') return 'warning';
   return 'info';
 }
 
 function getOtaProgressStatus(status?: string): 'success' | 'exception' | 'warning' | undefined {
   if (status === 'success') return 'success';
   if (status === 'failed') return 'exception';
-  if (status === 'requested' || status === 'start') return 'warning';
+  if (status === 'requested' || status === 'start' || status === 'awaiting_reboot') return 'warning';
   return undefined;
 }
 

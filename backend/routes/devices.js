@@ -44,7 +44,11 @@ router.post('/batch/operations', (req, res) => {
 function getBatchFirmwareDevices(scope = 'online') {
   const rows = deviceService.listDevicesForApi();
   if (scope === 'all') return rows;
-  return rows.filter((device) => device.connected);
+  return rows.filter((device) => (
+    device.connected
+    || firmwareOtaService.hasActiveOta?.(device.id)
+    || firmwareOtaService.getOtaStatus?.(device.id)?.status === 'awaiting_reboot'
+  ));
 }
 
 // 批量查询设备固件信息

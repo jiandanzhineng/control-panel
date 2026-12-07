@@ -556,14 +556,18 @@ function connectTransportDevice(deviceData, transport) {
     device = getDeviceById(deviceData.id);
   }
 
+  const sessionId = deviceData.sessionId ?? transport.sessionId ?? deviceData.transportMetadata?.sessionId ?? null;
+  const previousRecord = deviceConnections.getConnectionRecord?.(device.id, kind) || null;
   deviceConnections.registerConnection(device.id, kind, transport, {
     firmwareVersion: deviceData.firmwareVersion,
+    sessionId,
     metadata: {
       ...(deviceData.transportMetadata || {}),
       ...(deviceData.portPath ? { portPath: deviceData.portPath } : {}),
       ...(deviceData.browserDeviceId ? { browserDeviceId: deviceData.browserDeviceId } : {}),
       ...(deviceData.legacyIdentity !== undefined ? { legacyIdentity: !!deviceData.legacyIdentity } : {}),
       ...(deviceData.otaSupported !== undefined ? { otaSupported: !!deviceData.otaSupported } : {}),
+      ...(sessionId != null ? { sessionId } : {}),
     },
   });
   device.name = deviceData.name || device.name;
@@ -573,23 +577,37 @@ function connectTransportDevice(deviceData, transport) {
   device.lastReport = Date.now();
   refreshDeviceRuntimeState(device);
   updateDeviceData(device.id, deviceData.data || {});
+  const registeredConnection = deviceConnections.getConnectionRecord?.(device.id, kind) || null;
+  const isNewConnection = Boolean(
+    registeredConnection
+    && (!previousRecord || previousRecord.connectionSeq !== registeredConnection.connectionSeq),
+  );
+  firmwareOtaService.handleDeviceConnected?.(device.id, {
+    connectionType: kind,
+    sessionId,
+    firmwareVersion: deviceData.firmwareVersion ?? deviceData.data?.ver ?? null,
+    connection: registeredConnection,
+    isNewConnection,
+  });
   if (previousFingerprint !== deviceConnectionFingerprint(device.id)) {
     emitDeviceListChange('connected', device.id);
   }
   return toApiDevice(device);
 }
 
-function handleTransportProperty(deviceId, key, value, connectionType) {
+function handleTransportProperty(deviceId, key, value, connectionType, options = {}) {
   const device = getDeviceById(deviceId);
-  if (!device || !deviceConnections.hasConnection(deviceId, connectionType)) return false;
-  deviceConnections.touchConnection(deviceId, connectionType);
+  const matcher = options && (options.sessionId != null || options.adapter) ? options : null;
+  if (!device || !deviceConnections.hasConnection(deviceId, connectionType, matcher)) return false;
+  if (!deviceConnections.touchConnection(deviceId, connectionType, matcher || {})) return false;
   updateDeviceData(deviceId, { [key]: value });
   return true;
 }
 
-function handleTransportMessage(deviceId, payload, connectionType) {
+function handleTransportMessage(deviceId, payload, connectionType, options = {}) {
   const device = getDeviceById(deviceId);
-  if (!device || !deviceConnections.hasConnection(deviceId, connectionType)
+  const matcher = options && (options.sessionId != null || options.adapter) ? options : null;
+  if (!device || !deviceConnections.hasConnection(deviceId, connectionType, matcher)
       || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return false;
   }
@@ -610,8 +628,17 @@ function handleTransportMessage(deviceId, payload, connectionType) {
     firmwareOtaService.recordOtaStatus(deviceId, payload, { sourceTransport: connectionType });
   }
   deviceConnections.touchConnection(deviceId, connectionType, {
+    ...(matcher || {}),
     firmwareVersion: payload.ver,
   });
+  if (payload.ver !== undefined && payload.ver !== null && payload.ver !== '') {
+    firmwareOtaService.handleDeviceVersionReport?.(deviceId, {
+      connectionType,
+      sessionId: options?.sessionId ?? null,
+      firmwareVersion: String(payload.ver),
+      connection: deviceConnections.getConnectionRecord?.(deviceId, connectionType) || null,
+    });
+  }
   device.lastReport = Date.now();
   refreshDeviceRuntimeState(device);
   scheduleSaveDevices();
@@ -620,10 +647,19 @@ function handleTransportMessage(deviceId, payload, connectionType) {
   return true;
 }
 
-function disconnectTransportDevice(deviceId, connectionType) {
+function disconnectTransportDevice(deviceId, connectionType, options = {}) {
   const device = getDeviceById(deviceId);
-  const removed = deviceConnections.unregisterConnection(deviceId, connectionType);
+  const matcher = options && (options.sessionId != null || options.adapter || typeof options.send === 'function')
+    ? options
+    : null;
+  const previousRecord = deviceConnections.getConnectionRecord?.(deviceId, connectionType) || null;
+  const removed = deviceConnections.unregisterConnection(deviceId, connectionType, matcher);
   if (!device || !removed) return false;
+  firmwareOtaService.handleDeviceDisconnected?.(deviceId, {
+    connectionType,
+    sessionId: previousRecord?.sessionId ?? options?.sessionId ?? null,
+    connection: previousRecord,
+  });
   refreshDeviceRuntimeState(device);
   device.lastReport = Date.now();
   saveDevices();
@@ -774,6 +810,16 @@ async function invokeDeviceCloseAndWait(deviceId) {
   return command;
 }
 
+const EXECUTION_STOP_CAPABILITIES = ['shock', 'strength', 'vibration', 'suction', 'motors', 'estim', 'pump'];
+
+function resolveExecutionStop(deviceType) {
+  const capabilities = EXECUTION_STOP_CAPABILITIES.filter((key) => deviceType.hasCapability(key));
+  return {
+    eligible: capabilities.length > 0 || Boolean(deviceType.executionStop),
+    capabilities,
+  };
+}
+
 function stopExecutionDevice(deviceId) {
   const device = getDeviceById(deviceId);
   if (!device) {
@@ -783,8 +829,8 @@ function stopExecutionDevice(deviceId) {
   }
 
   const deviceType = deviceRegistry.getDeviceType(device.type);
-  const capabilities = ['shock', 'strength', 'vibration', 'suction', 'motors', 'estim', 'pump'].filter((key) => deviceType.hasCapability(key));
-  if (capabilities.length === 0) {
+  const { eligible, capabilities } = resolveExecutionStop(deviceType);
+  if (!eligible) {
     return {
       deviceId,
       eligible: false,
@@ -820,8 +866,8 @@ async function stopExecutionDeviceAndWait(deviceId) {
   }
 
   const deviceType = deviceRegistry.getDeviceType(device.type);
-  const capabilities = ['shock', 'strength', 'vibration', 'suction', 'motors', 'estim', 'pump'].filter((key) => deviceType.hasCapability(key));
-  if (capabilities.length === 0) {
+  const { eligible, capabilities } = resolveExecutionStop(deviceType);
+  if (!eligible) {
     return {
       deviceId,
       eligible: false,

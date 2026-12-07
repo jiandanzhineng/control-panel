@@ -219,8 +219,10 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { Refresh, Sunny, Upload } from '@element-plus/icons-vue';
 import { track } from '../analytics';
 import {
-  canCancelBleOta, getControlTransport, getOtaTransportLabelKey, isLegacyBleOta,
-  isOtaActive, isOtaBusy, isOtaProgressTimedOut, isOtaStale, isUpgradedVersionConfirmed,
+  applyConfirmedVersionToFirmware, canCancelBleOta, canUpgradeBatchRow,
+  getControlTransport, getOtaStatusMessageKey, getOtaTransportLabelKey, isLegacyBleOta,
+  isOtaActive, isOtaBusy, isOtaProgressTimedOut, isOtaStale, nextOfflineSuccessTracking,
+  resolveSnapshotFirmware, shouldTrackBatchRowRefresh, type TrackedUpgradeEntry,
 } from '../utils/firmwareOta';
 
 const { t } = useI18n();
@@ -275,6 +277,13 @@ interface OtaStatus {
   firmwareVersion: string | null;
   filename: string | null;
   url: string | null;
+  doneConfirmed?: boolean;
+  versionConfirmed?: boolean;
+  committed?: boolean;
+  confirmedVersion?: string;
+  reportedVersion?: string;
+  rebootDeadlineAt?: string | null;
+  code?: string;
 }
 
 interface BatchRow {
@@ -307,12 +316,17 @@ const statusEventSource = ref<EventSource | null>(null);
 const streamConnected = ref(false);
 const otaStatusNow = ref(Date.now());
 const otaStatusTimer = ref<number | null>(null);
-const recentlyUpgradedIds = ref(new Map<string, { targetVersion: string | null; attempts: number }>());
+const recentlyUpgradedIds = ref(new Map<string, TrackedUpgradeEntry>());
+const rowStateGenerations = new Map<string, number>();
 const snapshotLifetime = new AbortController();
 let refreshingStatuses = false;
 let nextStatusRefreshAt = 0;
 let pollingVersions = false;
 let nextVersionPollAt = 0;
+
+function bumpRowGeneration(id: string) {
+  rowStateGenerations.set(id, (rowStateGenerations.get(id) || 0) + 1);
+}
 
 const upgradeTargets = computed(() => rows.value.filter(canUpgradeRow));
 const latestRows = computed(() => rows.value.filter(isLatestRow));
@@ -350,7 +364,10 @@ async function loadBatchFirmware() {
       .filter((row) => recentlyUpgradedIds.value.has(row.device.id) && !onlineIds.has(row.device.id))
       .map((row) => ({ ...row, device: { ...row.device, connected: false } }));
     rows.value = [...online, ...pendingReconnect];
-    for (const row of rows.value) trackUpgradedRow(row);
+    for (const row of rows.value) {
+      bumpRowGeneration(row.device.id);
+      trackUpgradedRow(row);
+    }
     setupStatusStream();
   } catch (error: any) {
     if (snapshotLifetime.signal.aborted) return;
@@ -422,23 +439,64 @@ function stopOtaStatusTimer() {
   }
 }
 
+function resolveDeviceVersion(device: Device, fallback: string | null) {
+  const bleVersion = getControlTransport(device) === 'ble'
+    ? device.connections?.find((conn) => conn.type === 'ble' && conn.connected)?.firmwareVersion
+    : undefined;
+  const raw = bleVersion ?? device.data?.ver;
+  if (raw !== undefined && raw !== null && raw !== '') return String(raw);
+  return fallback;
+}
+
 function updateRowStatus(status: OtaStatus) {
+  let needImmediateRefresh = false;
+  bumpRowGeneration(status.deviceId);
   rows.value = rows.value.map((row) => {
     if (row.device.id !== status.deviceId) return row;
-    const next = { ...row, status };
-    if (status.status === 'success' && row.status.status !== 'success') trackUpgradedRow(next);
+    const nextFirmware = status.status === 'success' && status.versionConfirmed === true && status.confirmedVersion
+      ? applyConfirmedVersionToFirmware(row.firmware, status.confirmedVersion)
+      : row.firmware;
+    const next = { ...row, firmware: nextFirmware, status };
+    if (!shouldTrackBatchRowRefresh(next)) {
+      recentlyUpgradedIds.value.delete(row.device.id);
+    } else if (
+      status.status === 'success' && status.versionConfirmed === true && !next.device.connected
+    ) {
+      const targetVersion = status.confirmedVersion || status.firmwareVersion || next.firmware.latestVersion;
+      const tracking = nextOfflineSuccessTracking(
+        recentlyUpgradedIds.value.get(row.device.id),
+        targetVersion,
+        status.updatedAt ?? null,
+      );
+      recentlyUpgradedIds.value.set(row.device.id, tracking.entry);
+      if (tracking.shouldTriggerImmediateRefresh) needImmediateRefresh = true;
+    } else if (
+      (status.status === 'awaiting_reboot' || status.status === 'success')
+      && row.status.status !== status.status
+    ) {
+      trackUpgradedRow(next);
+    }
     return next;
   });
+  if (needImmediateRefresh && !pollingVersions && !loading.value) {
+    void refreshUpgradedRows();
+  }
 }
 
 function trackUpgradedRow(row: BatchRow) {
-  if (row.status.status !== 'success') return;
   const id = row.device.id;
-  const targetVersion = row.status.firmwareVersion || row.firmware.latestVersion;
-  if (isUpgradedVersionConfirmed(row.device.connected, row.firmware, targetVersion)) {
+  if (!shouldTrackBatchRowRefresh(row)) {
     recentlyUpgradedIds.value.delete(id);
-  } else if (recentlyUpgradedIds.value.get(id)?.targetVersion !== targetVersion) {
-    recentlyUpgradedIds.value.set(id, { targetVersion, attempts: 0 });
+    return;
+  }
+  const targetVersion = row.status.confirmedVersion || row.status.firmwareVersion || row.firmware.latestVersion;
+  const existing = recentlyUpgradedIds.value.get(id);
+  if (existing?.targetVersion !== targetVersion) {
+    recentlyUpgradedIds.value.set(id, {
+      targetVersion,
+      updatedAt: row.status.updatedAt ?? null,
+      attempts: 0,
+    });
   }
 }
 
@@ -467,22 +525,31 @@ async function refreshUpgradedRows() {
   for (const upgrade of recentlyUpgradedIds.value.values()) {
     if (upgrade.attempts < 15) upgrade.attempts++;
   }
+  const generationSnapshot = new Map(
+    rows.value.map((row) => [row.device.id, rowStateGenerations.get(row.device.id) || 0]),
+  );
   const signal = AbortSignal.any([snapshotLifetime.signal, AbortSignal.timeout(3000)]);
   try {
-    const res = await fetch('/api/devices/firmware/batch?scope=all', { signal });
+    // Poll local device state only so version confirmation does not depend on remote manifest latency.
+    const res = await fetch('/api/devices', { signal });
     if (!res.ok) return;
-    const data = await res.json();
-    if (signal.aborted || loading.value || !Array.isArray(data.devices)) return;
-    const snapshots = new Map<string, BatchRow>(data.devices.map((row: BatchRow) => [row.device.id, row]));
+    const devices: Device[] = await res.json();
+    if (signal.aborted || loading.value || !Array.isArray(devices)) return;
+    const snapshots = new Map<string, Device>(devices.map((device) => [device.id, device]));
     rows.value = rows.value.map((row) => {
       const id = row.device.id;
       const upgrade = recentlyUpgradedIds.value.get(id);
       const snapshot = snapshots.get(id);
       if (!upgrade || !snapshot) return row;
-      if (isUpgradedVersionConfirmed(snapshot.device.connected, snapshot.firmware, upgrade.targetVersion)) {
+      // Ignore stale /api/devices snapshots if SSE updated this row while the request was in flight.
+      if ((rowStateGenerations.get(id) || 0) !== generationSnapshot.get(id)) return row;
+      const snapshotVersion = resolveDeviceVersion(snapshot, row.firmware.currentVersion);
+      const nextFirmware: FirmwareInfo = resolveSnapshotFirmware(row.firmware, row.status, snapshotVersion);
+      const nextRow = { ...row, device: snapshot, firmware: nextFirmware };
+      if (!shouldTrackBatchRowRefresh(nextRow)) {
         recentlyUpgradedIds.value.delete(id);
       }
-      return { ...row, device: snapshot.device, firmware: snapshot.firmware };
+      return nextRow;
     });
   } catch (_) {
     // Keep the last state when the backend cannot be reached.
@@ -628,14 +695,7 @@ function isLatestRow(row: BatchRow) {
 }
 
 function canUpgradeRow(row: BatchRow) {
-  const upgrade = recentlyUpgradedIds.value.get(row.device.id);
-  return row.device.connected
-    && row.status.status !== 'success'
-    && (!upgrade || row.firmware.currentVersion === upgrade.targetVersion)
-    && !isLegacyBleOta(row.device)
-    && row.firmware.supported
-    && row.firmware.updateAvailable
-    && !isOtaActive(row.status, otaStatusNow.value);
+  return canUpgradeBatchRow(row, otaStatusNow.value, recentlyUpgradedIds.value.get(row.device.id));
 }
 
 function canAbortRow(row: BatchRow) {
@@ -674,6 +734,8 @@ function getStatusMessage(row: BatchRow) {
   if (isLegacyBleOta(row.device)) return t('firmware.legacyBleHint');
   if (isOtaStale(row.status, otaStatusNow.value)) return t('firmware.syncingStatus');
   if (isTimedOutOtaStatus(row.status)) return t('firmware.timeout');
+  const codeKey = getOtaStatusMessageKey(row.status);
+  if (codeKey) return t(codeKey);
   return row.status.msg || getRowSummary(row);
 }
 
@@ -691,11 +753,12 @@ function getOtaStatusTagType(status?: string): 'success' | 'warning' | 'danger' 
 }
 
 function showProgress(status?: string) {
-  return ['requested', 'start', 'downloading', 'success', 'failed'].includes(status || '');
+  return ['requested', 'start', 'downloading', 'awaiting_reboot', 'success', 'failed'].includes(status || '');
 }
 
 function getProgress(status: OtaStatus) {
   if (typeof status.progress === 'number') return status.progress;
+  if (status.status === 'awaiting_reboot') return 99;
   if (status.status === 'success') return 100;
   return 0;
 }
@@ -703,7 +766,7 @@ function getProgress(status: OtaStatus) {
 function getProgressStatus(status?: string): 'success' | 'exception' | 'warning' | undefined {
   if (status === 'success') return 'success';
   if (status === 'failed') return 'exception';
-  if (status === 'requested' || status === 'start') return 'warning';
+  if (status === 'requested' || status === 'start' || status === 'awaiting_reboot') return 'warning';
   return undefined;
 }
 
