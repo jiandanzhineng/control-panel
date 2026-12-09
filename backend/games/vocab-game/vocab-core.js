@@ -141,6 +141,47 @@
     return arr
   }
 
+  // 稳定的 32 位哈希（FNV-1a）：把「词库 + 日期」变成当天的随机种子。
+  function hashSeed(text) {
+    let h = 2166136261
+    const s = String(text == null ? '' : text)
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i)
+      h = Math.imul(h, 16777619)
+    }
+    return h >>> 0
+  }
+
+  // mulberry32：同一个种子得到同一串随机数，PC 和手机各自生成当天计划时结果一致。
+  function seededRandom(seed) {
+    let state = (seed >>> 0) || 1
+    return function () {
+      state = (state + 0x6D2B79F5) >>> 0
+      let t = state
+      t = Math.imul(t ^ (t >>> 15), t | 1)
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+  }
+
+  // 今天的新词：按「词库 + 日期」得到固定种子，把整个词库洗成当天的一份随机顺序，
+  // 再按这份顺序取没学过、今天还没排进计划的 limit 个。
+  // 每天顺序都不同，所以对用户是随机的；同一天同一词库的多台设备抽到同一批新词，
+  // 云存档合并（ids 取并集）后不会突破每日新词上限。
+  // seen 是全局进度（别的词库学过的词不再当新词），taken 是今天已经排进计划的词。
+  function pickNewIds(bankIds, seen, taken, limit, seedText) {
+    const want = Math.max(0, Math.floor(toNumber(limit, 0)))
+    if (!want) return []
+    const order = shuffle(bankIds, seededRandom(hashSeed(seedText)))
+    const out = []
+    for (let i = 0; i < order.length && out.length < want; i++) {
+      const id = order[i]
+      if (seen.has(id) || (taken && taken.has(id))) continue
+      out.push(id)
+    }
+    return out
+  }
+
   // 把新词均匀插进复习词里，避免新词连续扎堆；随机只用来做一点位置抖动。
   function spreadNewWords(reviewIds, newIds, random) {
     const review = Array.isArray(reviewIds) ? reviewIds.slice() : []
@@ -180,13 +221,9 @@
     const reviewIds = due.slice(0, reviewCap).map(item => item.id)
 
     // “从没学过”按全局进度判断，所以别的词库学过的词不会再当新词出现。
-    const newIds = []
+    // 新词按当天固定种子把全库洗牌后取没学过的前 newPerDay 个，每天抽到的词和先后顺序都不同。
     const seen = new Set(Object.keys(progress))
-    for (let i = 0; i < bankIds.length && newIds.length < newPerDay; i++) {
-      const id = bankIds[i]
-      if (seen.has(id)) continue
-      newIds.push(id)
-    }
+    const newIds = pickNewIds(bankIds, seen, null, newPerDay, bank + '|' + today)
     const ids = spreadNewWords(reviewIds, newIds, o.random)
     return { bank: bank, ids: ids, done: [], extra: 0, newIds: newIds, u: now }
   }
@@ -199,12 +236,7 @@
     const bankIds = (Array.isArray(o.bankIds) ? o.bankIds : []).map(String)
     const have = new Set(base.ids.concat(base.newIds || []))
     const limit = clampInt(o.newPerDay, 20, 0, 200)
-    const fresh = []
-    for (let i = 0; i < bankIds.length && fresh.length < limit; i++) {
-      const id = bankIds[i]
-      if (progress[id] || have.has(id)) continue
-      fresh.push(id)
-    }
+    const fresh = pickNewIds(bankIds, new Set(Object.keys(progress)), have, limit, (base.bank || '') + '|' + dayIndex(o.now))
     if (!fresh.length) return { added: 0, plan: base }
     return {
       added: fresh.length,
@@ -275,13 +307,13 @@
         ids.push(item.id)
       })
     }
-    for (let i = 0; i < bankIds.length && newIds.length < newPerDay; i++) {
-      const id = bankIds[i]
-      if (progress[id] || used.has(id)) continue
+    // 名额没满时按当天的全库随机顺序补齐（不按词库顺序）。
+    const fill = pickNewIds(bankIds, new Set(Object.keys(progress)), used, newPerDay - newIds.length, bank + '|' + today)
+    fill.forEach(id => {
       used.add(id)
       ids.push(id)
       newIds.push(id)
-    }
+    })
     return { bank: bank, ids: ids, done: (base.done || []).slice(), extra: base.extra, newIds: newIds, u: now }
   }
 
@@ -663,6 +695,9 @@
     updateWord: updateWord,
     recordAnswer: recordAnswer,
     shuffle: shuffle,
+    hashSeed: hashSeed,
+    seededRandom: seededRandom,
+    pickNewIds: pickNewIds,
     spreadNewWords: spreadNewWords,
     buildDailyPlan: buildDailyPlan,
     buildExtraPlan: buildExtraPlan,

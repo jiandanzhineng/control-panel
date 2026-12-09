@@ -131,7 +131,7 @@ test('复习词按到期日从早到晚取，超过 reviewCap 的顺延', () => 
   assert.strictEqual(plan.done.length, 0)
 })
 
-test('新词只当前词库、按词库顺序，且别的词库学过的词不再算新词', () => {
+test('新词只取当前词库里没学过的词，别的词库学过的词不再算新词', () => {
   const today = 20000
   const bankIds = ['a', 'b', 'c', 'd', 'e']
   const progress = { a: { k: 1, due: today + 5, last: today, wrong: 0, u: 1 } }
@@ -145,8 +145,54 @@ test('新词只当前词库、按词库顺序，且别的词库学过的词不�
     reviewCap: 0,
     random: seeded(2)
   })
-  assert.deepStrictEqual(plan.ids, ['b', 'c'])
-  assert.deepStrictEqual(plan.newIds, ['b', 'c'])
+  assert.strictEqual(plan.newIds.length, 2)
+  assert.deepStrictEqual(plan.ids, plan.newIds)
+  plan.newIds.forEach(id => {
+    assert.ok(bankIds.indexOf(id) > 0, '新词必须来自当前词库且不是学过的 a: ' + id)
+    assert.ok(!progress[id], '学过的词不能再当新词: ' + id)
+  })
+})
+
+test('新词按当天种子全库随机：不只取前 N 个候选，同一天同进度结果一致，换一天就变', () => {
+  const today = 20000
+  const words = fakeBank(100)
+  const bankIds = words.map(w => w.id)
+  const progress = {}
+  for (let i = 0; i < 50; i++) progress['word' + i] = { k: 1, due: today + 9, last: today, wrong: 0, u: 1 }
+  const build = day => core.buildDailyPlan({
+    bank: 'cet4', bankIds: bankIds, progress: progress, today: day, now: 1,
+    newPerDay: 10, reviewCap: 0, random: seeded(1)
+  })
+  const plan = build(today)
+  assert.strictEqual(plan.newIds.length, 10)
+  plan.newIds.forEach(id => {
+    assert.ok(Number(id.replace('word', '')) >= 50, '只能抽没学过的词: ' + id)
+  })
+  const head = bankIds.slice(50, 60)
+  assert.ok(plan.newIds.some(id => head.indexOf(id) < 0), '不能只是把前 N 个候选打乱')
+  assert.deepStrictEqual(build(today).newIds, plan.newIds, '同一天同进度必须抽到同一批')
+  assert.notDeepStrictEqual(build(today + 1).newIds.slice().sort(), plan.newIds.slice().sort(), '换一天应抽到不同的新词')
+})
+
+test('两台设备同一天各自生成计划：抽到同一批新词，云存档合并后不超每日上限', () => {
+  const today = 20000
+  const words = fakeBank(60)
+  const bankIds = words.map(w => w.id)
+  const progress = {}
+  for (let i = 0; i < 20; i++) progress['word' + i] = { k: 1, due: today + 9, last: today, wrong: 0, u: 1 }
+  const make = () => {
+    const plan = core.buildDailyPlan({
+      bank: 'cet4', bankIds: bankIds, progress: progress, today: today, now: 1,
+      newPerDay: 10, reviewCap: 100, random: seeded(5)
+    })
+    return { v: 1, words: progress, plans: { '2026-11-01': plan }, settings: {} }
+  }
+  const a = make()
+  const b = make()
+  assert.deepStrictEqual(a.plans['2026-11-01'].newIds, b.plans['2026-11-01'].newIds)
+  const merged = core.mergeSaves(a, b)
+  assert.strictEqual(merged.plans['2026-11-01'].newIds.length, 10)
+  assert.strictEqual(merged.plans['2026-11-01'].extra, 0)
 })
 
 test('复习和新词混排时，新词不会连续扎堆', () => {
@@ -206,13 +252,17 @@ test('再学一组只追加没学过的新词，extra 加一；没有新词时 a
   const bankIds = ['a', 'b', 'c', 'd', 'e', 'f']
   const progress = { a: { k: 1, due: today + 1, last: today, wrong: 0, u: 1 } }
   const base = { bank: 'cet4', ids: ['a'], done: ['a'], extra: 0, newIds: ['a'], u: 1 }
-  const first = core.buildExtraPlan(base, { bankIds: bankIds, progress: progress, newPerDay: 2, now: 5 })
+  const first = core.buildExtraPlan(base, { bankIds: bankIds, progress: progress, newPerDay: 2, now: 5, random: seeded(7) })
   assert.strictEqual(first.added, 2)
-  assert.deepStrictEqual(first.plan.ids, ['a', 'b', 'c'])
+  assert.strictEqual(first.plan.ids.length, 3)
+  assert.strictEqual(first.plan.ids[0], 'a')
   assert.strictEqual(first.plan.extra, 1)
-  const second = core.buildExtraPlan(first.plan, { bankIds: bankIds, progress: progress, newPerDay: 10, now: 6 })
-  assert.deepStrictEqual(second.plan.ids, ['a', 'b', 'c', 'd', 'e', 'f'])
-  const noMore = core.buildExtraPlan(second.plan, { bankIds: bankIds, progress: progress, newPerDay: 10, now: 7 })
+  first.plan.ids.slice(1).forEach(id => assert.ok(bankIds.indexOf(id) > 0 && !progress[id], '追加的必须是没学过的新词: ' + id))
+  const second = core.buildExtraPlan(first.plan, { bankIds: bankIds, progress: progress, newPerDay: 10, now: 6, random: seeded(8) })
+  assert.strictEqual(second.added, 3)
+  assert.deepStrictEqual(second.plan.ids.slice().sort(), bankIds.slice().sort())
+  assert.strictEqual(new Set(second.plan.ids).size, bankIds.length, '不能重复')
+  const noMore = core.buildExtraPlan(second.plan, { bankIds: bankIds, progress: progress, newPerDay: 10, now: 7, random: seeded(9) })
   assert.strictEqual(noMore.added, 0)
   assert.strictEqual(noMore.plan, second.plan)
 })
@@ -471,10 +521,15 @@ test('换词书：复习词和已答过的词不动，没答过的新词换成�
     progress: progress,
     today: today,
     now: 9,
-    newPerDay: 3
+    newPerDay: 3,
+    random: seeded(11)
   })
-  assert.deepStrictEqual(next.ids, ['r1', 'n1', 'x1', 'x2'])
-  assert.deepStrictEqual(next.newIds, ['n1', 'x1', 'x2'])
+  assert.strictEqual(next.ids.length, 4)
+  assert.deepStrictEqual(next.ids.slice(0, 2), ['r1', 'n1'], '复习词和已答过的新词顺序不动')
+  const filled = next.ids.slice(2)
+  assert.strictEqual(filled.length, 2)
+  filled.forEach(id => assert.ok(['x1', 'x2', 'x3'].indexOf(id) >= 0, '补的必须是新词库里的词: ' + id))
+  assert.deepStrictEqual(next.newIds, ['n1'].concat(filled))
   assert.strictEqual(next.bank, 'ielts')
   assert.strictEqual(next.u, 9)
 })
@@ -484,13 +539,16 @@ test('同词库改每日新词数：保留没答过的新词，超出上限裁�
   const progress = {}
   const base = { bank: 'cet4', ids: ['n1', 'n2', 'n3'], done: [], extra: 0, newIds: ['n1', 'n2', 'n3'], u: 1 }
   const shrunk = core.rebuildPlan(base, {
-    bank: 'cet4', bankIds: ['n1', 'n2', 'n3', 'n4', 'n5'], progress: progress, today: today, now: 2, newPerDay: 2
+    bank: 'cet4', bankIds: ['n1', 'n2', 'n3', 'n4', 'n5'], progress: progress, today: today, now: 2, newPerDay: 2, random: seeded(12)
   })
   assert.deepStrictEqual(shrunk.ids, ['n1', 'n2'])
   const grown = core.rebuildPlan(shrunk, {
-    bank: 'cet4', bankIds: ['n1', 'n2', 'n3', 'n4', 'n5'], progress: progress, today: today, now: 3, newPerDay: 4
+    bank: 'cet4', bankIds: ['n1', 'n2', 'n3', 'n4', 'n5'], progress: progress, today: today, now: 3, newPerDay: 4, random: seeded(13)
   })
-  assert.deepStrictEqual(grown.ids, ['n1', 'n2', 'n3', 'n4'])
+  assert.strictEqual(grown.ids.length, 4)
+  assert.deepStrictEqual(grown.ids.slice(0, 2), ['n1', 'n2'], '保留的新词顺序不动')
+  grown.ids.slice(2).forEach(id => assert.ok(['n3', 'n4', 'n5'].indexOf(id) >= 0, '补的必须是没学过的词: ' + id))
+  assert.deepStrictEqual(grown.newIds, grown.ids)
 })
 
 test('跨语种换词书（英语↔日语）：未完成旧语种词（含当天答错待复答）移出，已完成词保留，补入新语种到期复习和新词', () => {
@@ -516,7 +574,8 @@ test('跨语种换词书（英语↔日语）：未完成旧语种词（含当�
     today: today,
     now: 10,
     newPerDay: 2,
-    reviewCap: 10
+    reviewCap: 10,
+    random: seeded(14)
   })
   assert.strictEqual(next.bank, 'jlpt_n5')
   assert.ok(next.ids.includes('en_r1'), '已完成的旧词保留')
@@ -524,7 +583,8 @@ test('跨语种换词书（英语↔日语）：未完成旧语种词（含当�
   assert.ok(!next.ids.includes('en_wrong'), '当天答错但未完成的旧语种词移除，不混入新语种队首')
   assert.ok(!next.ids.includes('en_n1') && !next.ids.includes('en_n2'), '未答过的旧新词移除')
   assert.ok(next.ids.includes('会う'), '新语种到期复习词加入')
-  assert.deepStrictEqual(next.newIds, ['青', '青い'])
+  assert.strictEqual(next.newIds.length, 2)
+  next.newIds.forEach(id => assert.ok(['青', '青い', '赤'].indexOf(id) >= 0, '补的必须是新语种没学过的词: ' + id))
 })
 
 test('日语 JLPT N5-N1 词库脚本可加载、格式合法且可正常生成四选一选项', () => {

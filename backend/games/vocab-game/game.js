@@ -600,7 +600,8 @@
         today: this.today,
         now: this.now(),
         newPerDay: clampInt(this.config.newPerDay, 20, 0, 200),
-        reviewCap: clampInt(this.config.reviewCap, 100, 0, 500)
+        reviewCap: clampInt(this.config.reviewCap, 100, 0, 500),
+        random: this.random
       })
       this.plan = next
       this.save.plans[key || VC.dateKey(this.now())] = next
@@ -727,7 +728,8 @@
           bankIds: this.bankWords.map(word => word.id),
           progress: this.save.words,
           newPerDay: clampInt(this.config.newPerDay, 20, 0, 200),
-          now: now
+          now: now,
+          random: this.random
         })
         if (!extra.added) {
           this._toast(t('没有更多新词了'), 2500)
