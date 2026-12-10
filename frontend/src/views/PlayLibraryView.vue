@@ -229,6 +229,7 @@ import LocalAppCard from '../components/LocalAppCard.vue';
 import { currentLocale } from '../i18n';
 import { localizePlay } from '../i18n/play';
 import { runtimeTagFor, type RuntimeTag } from '../play/runtimeTag';
+import { sendRemoteGameCommand } from '../api/remoteGame';
 import {
   deviceChips,
   filterGames,
@@ -644,6 +645,17 @@ async function stopCurrent() {
     } else if (current?.carrierType === 'local-app') {
       await fetch(`/api/local-apps/${encodeURIComponent(current.id)}/stop`, { method: 'POST' }).catch(() => null);
       await window.localAppWindowApi?.close();
+      trackPlayEnd('user_stop');
+    } else if (current?.remoteHost) {
+      const resumeQuery = (current.resume as any)?.query || {};
+      await sendRemoteGameCommand('game.stop', {
+        gameSessionId: resumeQuery.gameSessionId || undefined,
+        gameId: current.id,
+        gameName: current.title || undefined,
+      }).catch((error: any) => {
+        // 本局已结束或被替换：没有可停的，直接清掉「正在运行」
+        if (error?.code !== 'STALE_GAME_SESSION') throw error;
+      });
       trackPlayEnd('user_stop');
     } else {
       const res = await fetch('/api/games/stop-current', { method: 'POST' });

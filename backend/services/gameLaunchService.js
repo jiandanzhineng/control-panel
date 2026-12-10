@@ -46,6 +46,13 @@ async function startGame({
   const game = id ? gameService.getGameById(id) : null;
 
   if (id && gameHost.isHostGame(id)) {
+    // 主控端远程：分离式游戏的逻辑必须在被控端跑（§4.5，经 /api/remote-game/command game.start），
+    // 不允许在主控端本机起 HostRuntime 再隔网络驱动被控端设备。
+    if (remoteSession.isOperatorRemoteMode()) {
+      const error = new Error('该游戏在被控端运行，请从游戏库重新启动');
+      error.code = 'REMOTE_HOST_GAME';
+      throw error;
+    }
     if (defer) {
       return {
         ok: true,

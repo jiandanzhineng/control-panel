@@ -1203,6 +1203,14 @@ const en = {
     emptyHint: "Game didn't load? Try refreshing",
     refresh: 'Refresh',
   },
+  remoteHostRun: {
+    mustRunRemote: 'This game runs on the controlled device. Start it again from the game library.',
+    waitingStart: 'Waiting for the controlled device to start the game…',
+    notHosted: 'The controlled device does not have this split game. Ask them to install or update it in the game library first.',
+    versionMismatch: 'Game versions differ (this device {local}, controlled device {remote}). Update the game in the game library first.',
+    statusFailed: 'Failed to read the game list from the controlled device. Please try again.',
+    buttonStartUnsupported: 'This game runs on the controlled device. In remote mode, use Start directly.',
+  },
   remoteGame: {
     title: 'Remote game',
     desc: 'The device host runs the game. A client disconnect does not stop it.',

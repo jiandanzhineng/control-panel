@@ -1203,6 +1203,14 @@ const zh = {
     emptyHint: '游戏没加载出来？请刷新一下',
     refresh: '刷新',
   },
+  remoteHostRun: {
+    mustRunRemote: '该游戏在被控端运行，请回到游戏库重新启动',
+    waitingStart: '正在等待被控端开始游戏…',
+    notHosted: '被控端没有这个分离式游戏，请先让对方在游戏库安装或更新该游戏',
+    versionMismatch: '两端游戏版本不一致（本机 {local}，被控端 {remote}），请先在游戏库更新该游戏',
+    statusFailed: '读取被控端游戏列表失败，请稍后重试',
+    buttonStartUnsupported: '该游戏在被控端运行，远程时请直接点「开始」',
+  },
   remoteGame: {
     title: '远程游戏',
     desc: '由设备所在端执行游戏。对方断线不会停止本机游戏。',
