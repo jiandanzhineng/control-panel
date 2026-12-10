@@ -12,7 +12,10 @@ jest.mock('../services/remoteSessionService', () => ({
 jest.mock('../services/localAppProcessService', () => ({ stopAll: jest.fn(async () => ({ ok: true })) }));
 jest.mock('../services/bridgeService', () => ({ exitCurrent: jest.fn(() => ({ ok: true })) }));
 jest.mock('../services/gameService', () => ({
-  getGameById: jest.fn((id) => (id === 'surge-edging' ? { id, name: '气压突变寸止', gamePath: '/games/x/index.html' } : null)),
+  getGameById: jest.fn((id) => ({
+    'surge-edging': { id, name: '气压突变寸止', gamePath: '/games/x/index.html' },
+    'kegel-page': { id, name: '提肛训练', gamePath: '/games/kegel/index.html' },
+  }[id] || null)),
 }));
 jest.mock('../game-runtime/gameHostService', () => ({
   isHostGame: (id) => id === 'surge-edging',
@@ -50,8 +53,8 @@ describe('remote play occupancy routes', () => {
 
   test('operator remote mode registers the occupancy with the game title', async () => {
     remoteSession.isOperatorRemoteMode.mockReturnValue(true);
-    await request(app()).post('/api/games/surge-edging/start').send({ deviceMapping: {}, parameters: {} }).expect(200);
-    expect(remoteSession.occupyPlay).toHaveBeenCalledWith({ gameId: 'surge-edging', gameName: '气压突变寸止' });
+    await request(app()).post('/api/games/kegel-page/start').send({ deviceMapping: {}, parameters: {} }).expect(200);
+    expect(remoteSession.occupyPlay).toHaveBeenCalledWith({ gameId: 'kegel-page', gameName: '提肛训练' });
   });
 
   test('a refused occupancy fails the start visibly and never launches the game', async () => {
@@ -62,11 +65,18 @@ describe('remote play occupancy routes', () => {
       Object.assign(new Error('被控端正在运行本地玩法'), { code: 'HOST_PLAY_ACTIVE' }),
     );
     const response = await request(app())
-      .post('/api/games/surge-edging/start')
+      .post('/api/games/kegel-page/start')
       .send({ deviceMapping: {}, parameters: {} })
       .expect(409);
     expect(response.body.error).toMatchObject({ code: 'HOST_PLAY_ACTIVE' });
     expect(gameHost.start).not.toHaveBeenCalled();
+  });
+
+  test('operator remote mode refuses a host runtime game on /api/games/:id/start', async () => {
+    remoteSession.isOperatorRemoteMode.mockReturnValue(true);
+    const response = await request(app()).post('/api/games/surge-edging/start').send({ deviceMapping: {}, parameters: {} }).expect(409);
+    expect(response.body.error).toMatchObject({ code: 'REMOTE_HOST_GAME' });
+    expect(remoteSession.occupyPlay).not.toHaveBeenCalled();
   });
 
   test('stop-current releases an occupancy the operator registered', async () => {
