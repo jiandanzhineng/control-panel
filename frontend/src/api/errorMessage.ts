@@ -12,6 +12,7 @@ export const FRIENDLY_ERROR_KEYS: Record<string, string> = {
   PLAY_PREEMPTED: 'remoteSession.errors.playPreempted',
   PLAY_OCCUPANCY_RELEASED: 'remoteSession.errors.occupancyReleased',
   BLE_OTA_DEVICE_MISMATCH: 'firmware.deviceMismatch',
+  REMOTE_HOST_GAME: 'remoteHostRun.mustRunRemote',
 }
 
 /** 读取错误对象上的后端错误码（空字符串视作没有） */

@@ -402,7 +402,7 @@
             {{ startBusy && pendingStartMode === 'immediate' ? t('playConfig.starting') : (carrierType === 'plugin' ? t('playConfig.startPlugin') : t('common.start')) }}
           </el-button>
           <el-button
-            v-if="carrierType === 'game'"
+            v-if="carrierType === 'game' && remoteHostDecision === 'local'"
             :loading="startBusy && pendingStartMode === 'button'"
             :disabled="loadingAll || blocking.length > 0 || startBusy"
             @click="openButtonStartDialog"
@@ -598,6 +598,9 @@ import { useRemoteSession } from '../composables/useRemoteSession';
 import { friendlyMessage } from '../api/errorMessage';
 import { getModels, type ModelEntry } from '../api/models';
 import { needsFrontendOccupy } from '../remote/remotePlay';
+import { decideRemoteHostLaunch, type RemoteHostLaunchDecision } from '../remote/remoteHostLaunch';
+import { getRemoteGameStatus, sendRemoteGameCommand } from '../api/remoteGame';
+import { listHostGames } from '../api/gameRuntime';
 import { currentLocale } from '../i18n';
 import { localeTag } from '../i18n/locale';
 import { localizePlay } from '../i18n/play';
@@ -1511,6 +1514,57 @@ function onCarrierConfirmClosed() {
 
 const remoteSession = useRemoteSession();
 const startBusy = ref(false);
+// 主控端远程：该游戏是否改到被控端运行（加载后预判，用于隐藏按钮启动；启动时再权威判定一次）
+const remoteHostDecision = ref<RemoteHostLaunchDecision>('local');
+
+// 主控端远程模式下，分离式游戏的逻辑在被控端跑（§4.5）：被控端托管列表里有它且版本一致
+// → 'remote'；被控端没有或版本不一致 → 明确报错，不静默退回本机跑（与手机端一致）。
+async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string; remoteRunning: boolean }> {
+  const none = { decision: 'local' as RemoteHostLaunchDecision, localVersion: '', remoteVersion: '', remoteRunning: false };
+  if (!remoteSession.isOperatorRemote.value || carrierType.value !== 'game') return none;
+  // 本机清单取不到时宁可报错，不能当成「不是分离式」去本机跑
+  const localHost = await listHostGames();
+  const localRow: any = localHost.find((game: any) => String(game?.id) === playId.value && game?.runtimeMode === 'host');
+  const localVersion = String(localRow?.version || play.value?.version || '');
+  let status: Awaited<ReturnType<typeof getRemoteGameStatus>>;
+  try {
+    status = await getRemoteGameStatus();
+  } catch (error) {
+    if (localRow) throw error;
+    return none; // 页面式游戏不依赖被控端托管清单
+  }
+  const remoteGames = status?.games || [];
+  const decision = decideRemoteHostLaunch({
+    isOperatorRemote: true, gameId: playId.value, localIsHost: !!localRow, localVersion, remoteGames,
+  });
+  const remoteVersion = String(remoteGames.find((game) => game.id === playId.value)?.version || '');
+  return { decision, localVersion, remoteVersion, remoteRunning: !!status?.snapshot?.running };
+}
+
+function remoteHostBlockedError(result: { decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string }): Error {
+  if (result.decision === 'not_hosted') return new Error(t('remoteHostRun.notHosted'));
+  return new Error(t('remoteHostRun.versionMismatch', { local: result.localVersion || '-', remote: result.remoteVersion || '-' }));
+}
+
+async function refreshRemoteHostDecision() {
+  try { remoteHostDecision.value = (await resolveRemoteHostDecision()).decision; } catch (_) { remoteHostDecision.value = 'local'; }
+}
+
+// 发 game.start 让被控端运行；设备映射直接用配置页的（投影设备 id 与被控端设备 id 相同）
+async function startOnControlledSide(launchParameters: Record<string, unknown>, playTitle: string) {
+  const started: any = await sendRemoteGameCommand('game.start', {
+    gameId: playId.value,
+    gameName: playTitle || undefined,
+    deviceMap: { ...deviceMapping },
+    params: launchParameters,
+  });
+  const query: Record<string, string> = { id: playId.value, locale: currentLocale(), localeTag: localeTag(currentLocale()) };
+  // 本局会话 id：运行页与游戏库的停止/改参只认这一局，被控端重开同一游戏也不会误操作新局
+  const gameSessionId = String(started?.result?.sessionId || started?.sessionId || '');
+  if (gameSessionId) query.gameSessionId = gameSessionId;
+  setActivePlay({ carrierType: 'game', id: playId.value, title: playTitle, remoteHost: true, resume: { name: 'game_remote_runtime', query } });
+  router.push({ name: 'game_remote_runtime', query });
+}
 const startError = ref('');
 
 // 主控端远程模式：玩法跑在本机，被控端要登记一次远程占用；被控端本地玩法运行中会被拒。
@@ -1585,6 +1639,9 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
     await savePlayedGame(installedGamePath);
     if (!(await occupyRemotePlayIfNeeded())) return;
     const playTitle = title.value;
+    const remoteHost = await resolveRemoteHostDecision().catch(() => { throw new Error(t('remoteHostRun.statusFailed')); });
+    if (remoteHost.decision === 'not_hosted' || remoteHost.decision === 'version_mismatch') throw remoteHostBlockedError(remoteHost);
+    if (remoteHost.decision === 'remote' && mode !== 'immediate') throw new Error(t('remoteHostRun.buttonStartUnsupported'));
 
     if (carrierType.value === 'game') {
       trackPlayStart({
@@ -1597,6 +1654,12 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
         roles: mappedRoles(deviceMapping),
         device_count: mappedDeviceCount(deviceMapping),
       });
+      if (remoteHost.decision === 'remote') {
+        await startOnControlledSide(launchParameters, playTitle);
+        return;
+      }
+      // 被控端还在跑上一局分离式游戏：先停掉，避免两局同时驱动同一批设备
+      if (remoteHost.remoteRunning) await sendRemoteGameCommand('game.stop', {}).catch(() => {});
       const started = await requestGameStart(
         playId.value,
         { ...deviceMapping },
@@ -1732,7 +1795,7 @@ function cancel() { router.push({ name: 'play_library' }); }
 onMounted(() => {
   onResize();
   window.addEventListener('resize', onResize);
-  loadAll().then(() => { recomputeBlocking(); void loadModelCatalog(); });
+  loadAll().then(() => { recomputeBlocking(); void loadModelCatalog(); void refreshRemoteHostDecision(); });
 });
 watch(locale, () => { void loadAll().then(() => recomputeBlocking()); });
 onUnmounted(() => {
