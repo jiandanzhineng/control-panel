@@ -40,6 +40,28 @@ describe('device capability registry', () => {
     ]);
   });
 
+  it('exposes HX01 breath monitoring and calibration operations', () => {
+    const hx01 = registry.getDeviceType('HX01');
+    expect(registry.hasCapabilities('HX01', ['breath', 'reporting', 'buttonInput'])).toBe(true);
+    expect(hx01.getMonitorData()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: 'breath_state', visualization: 'breath' }),
+      expect.objectContaining({ key: 'breath_intensity' }),
+      expect.objectContaining({ key: 'sensitivity' }),
+      expect.objectContaining({ key: 'button0', name: '板载按键' }),
+    ]));
+    expect(hx01.getMonitorData().some((item) => item.key === 'button1')).toBe(false);
+
+    const sent = [];
+    hx01.invokeOperation('hx01', 'calibrateNoise', {}, (_id, message) => sent.push(message));
+    hx01.invokeCapability('hx01', 'breath', 'setSensitivity', { value: 75 }, (_id, message) => sent.push(message));
+    hx01.invokeCapability('hx01', 'breath', 'setActionEnabled', { enabled: true }, (_id, message) => sent.push(message));
+    expect(sent).toEqual([
+      { method: 'action', action: 'calibrate_noise' },
+      { method: 'update', sensitivity: 75 },
+      { method: 'update', breath_action_en: 1 },
+    ]);
+  });
+
   it('resolves tiptoe pressure through each device value contract', () => {
     const qtz = registry.getDeviceType('QTZ');
     const cunzhi = registry.getDeviceType('CUNZHI01');

@@ -2214,10 +2214,18 @@ function closeMonitorConnection() {
 
 // 格式化监控数据值
 function formatMonitorValue(key: string, value: any) {
+  if (value === undefined || value === null) return '-';
+  if (key === 'breath_state') {
+    const code = Number(value);
+    if (code === 1) return t('monitor.breathExhale');
+    if (code === 2) return t('monitor.breathInhale');
+    return t('monitor.breathNone');
+  }
+  if (key === 'breath_action_en') {
+    return Number(value) ? t('monitor.enabled') : t('monitor.disabled');
+  }
   const config = deviceMonitorConfig.value[key];
   if (!config) return String(value || '-');
-  
-  if (value === undefined || value === null) return '-';
   
   if (config.unit) {
     return `${value}${config.unit}`;
