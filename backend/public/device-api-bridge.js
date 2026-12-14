@@ -209,6 +209,7 @@
       if (msg.event) handleEvent(msg);
     };
     ws.onclose = function (evt) {
+      clearGuards();
       rejectPendingOnClose();
       const stopped = closeCommandCapture();
       if (stopped) stopped.callback({ generation: stopped.options.generation, code: 'BRIDGE_DISCONNECTED' });
@@ -258,10 +259,52 @@
     }
   }
 
+  // Run in the game document, not in the surviving desktop process.
+  var guards = new Map();
+  var lastGameTick = null;
+  function clearGuards() {
+    guards.forEach(function (g) { clearTimeout(g.timer); });
+    guards.clear();
+  }
+  if (window.addEventListener) {
+    ['pagehide', 'error', 'unhandledrejection'].forEach(function (name) {
+      window.addEventListener(name, clearGuards);
+    });
+  }
+  if (document.addEventListener) document.addEventListener('visibilitychange', function () {
+    if (document.hidden) clearGuards();
+  });
+  function invokeLock(request) {
+    var key = request.deviceId;
+    var old = guards.get(key);
+    if (old) clearTimeout(old.timer);
+    guards.delete(key);
+    if (request.params.open !== false) return sendRequest(request);
+    var guard = {};
+    guards.set(key, guard);
+    function stop() {
+      if (guards.get(key) === guard) guards.delete(key);
+    }
+    function schedule(result) {
+      if (guards.get(key) !== guard) return;
+      if (!result || !result.ok) return stop();
+      guard.timer = setTimeout(function () {
+        if (guards.get(key) !== guard) return;
+        if (document.hidden || (lastGameTick !== null && Math.abs(Date.now() - lastGameTick) > 3000)) return stop();
+        sendRequest({ action: 'invoke', deviceId: key, capability: 'lock', actionName: 'gameAlive' })
+          .then(schedule, stop);
+      }, 10000);
+    }
+    var pendingLock = sendRequest(request);
+    pendingLock.then(function (r) { if (r && r.gameGuard) schedule(r); else stop(); }, stop);
+    return pendingLock;
+  }
+
   function device(logicalId) {
     return {
       invoke: function (capability, action, params) {
-        return sendRequest({ action: 'invoke', deviceId: logicalId, capability: capability, actionName: action, params: params || {} });
+        var request = { action: 'invoke', deviceId: logicalId, capability: capability, actionName: action, params: params || {} };
+        return capability === 'lock' && action === 'setOpen' ? invokeLock(request) : sendRequest(request);
       },
       writeProps: function (props) {
         return sendRequest({ action: 'writeProps', deviceId: logicalId, props: props });
@@ -358,6 +401,7 @@
   var readyPromise = new Promise(function (resolve) { readyResolve = resolve; });
 
   window.DeviceAPI = {
+    noteGameTick: function () { lastGameTick = Date.now(); },
     device: device,
     // 游戏用语音识别（朗读游戏等）。PC 宿主总有这块；手机旧版 App 没有，游戏要判存在性。
     // audio: 16kHz 单声道 WAV 的 base64（不带 data: 前缀）；

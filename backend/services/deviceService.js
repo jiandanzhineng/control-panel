@@ -576,12 +576,16 @@ function connectTransportDevice(deviceData, transport) {
   }
   device.lastReport = Date.now();
   refreshDeviceRuntimeState(device);
-  updateDeviceData(device.id, deviceData.data || {});
   const registeredConnection = deviceConnections.getConnectionRecord?.(device.id, kind) || null;
   const isNewConnection = Boolean(
     registeredConnection
     && (!previousRecord || previousRecord.connectionSeq !== registeredConnection.connectionSeq),
   );
+  if (device.type === 'SK02' && isNewConnection && device.data) {
+    delete device.data.game_guard;
+    delete device.data.lock_ttl;
+  }
+  updateDeviceData(device.id, deviceData.data || {});
   firmwareOtaService.handleDeviceConnected?.(device.id, {
     connectionType: kind,
     sessionId,
@@ -751,6 +755,14 @@ function _interceptVirtualWrite(deviceId, message) {
   return true;
 }
 
+function requireGameGuard(device, message) {
+  if (device.type !== 'SK02' || !message.game_guard) return;
+  if (device.connected === false || ![0, 1].includes(device.data?.game_guard) ||
+      !Number.isInteger(device.data?.lock_ttl)) {
+    throw new Error('SK02 未上报失联释放能力，请检查设备固件');
+  }
+}
+
 function invokeDeviceCapability(deviceId, capabilityKey, actionName, input = {}) {
   const device = getDeviceById(deviceId);
   if (!device) {
@@ -760,6 +772,7 @@ function invokeDeviceCapability(deviceId, capabilityKey, actionName, input = {})
   }
   const deviceType = deviceRegistry.getDeviceType(device.type);
   deviceType.invokeCapability(deviceId, capabilityKey, actionName, input || {}, (id, message) => {
+    requireGameGuard(device, message);
     if (_interceptVirtualWrite(id, message)) return message;
     return sendDeviceMessage(id, message);
   });
@@ -776,6 +789,7 @@ async function invokeDeviceCapabilityAndWait(deviceId, capabilityKey, actionName
   const pending = [];
   const deviceType = deviceRegistry.getDeviceType(device.type);
   deviceType.invokeCapability(deviceId, capabilityKey, actionName, input || {}, (id, message) => {
+    requireGameGuard(device, message);
     if (_interceptVirtualWrite(id, message)) return message;
     pending.push(sendDeviceMessageAndWait(id, message));
     return message;

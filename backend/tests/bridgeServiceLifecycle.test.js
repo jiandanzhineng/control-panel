@@ -12,6 +12,7 @@ jest.mock('../services/virtualDeviceService', () => ({
 }));
 
 jest.mock('../devices/registry', () => ({
+  hasCapability: jest.fn((type, cap) => type === 'SK02' && cap === 'lock'),
   getDeviceCapabilities: jest.fn(() => ['shock', 'strength']),
 }));
 
@@ -105,6 +106,22 @@ describe('bridgeService lifecycle', () => {
 
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it('only opts SK02 into page liveness reports and releases it on exit', () => {
+    const bridge = require('../services/bridgeService');
+    const service = require('../services/deviceService');
+    service.getDeviceById.mockReturnValue({ id: 'sk', type: 'SK02', data: { game_guard: 0 } });
+    bridge.init({});
+    const ws = new FakeWs();
+    initSession(MockWebSocketServer.instance, ws, { lock: ['sk'] });
+    ws.emit('message', Buffer.from(JSON.stringify({
+      id: 'begin', action: 'invoke', deviceId: 'lock', capability: 'lock',
+      actionName: 'setOpen', params: { open: false },
+    })));
+    expect(ws.sent.find(r => r.id === 'begin')?.result).toEqual({ ok: true, gameGuard: true });
+    bridge.exitCurrent();
+    expect(mockInvokeDeviceCapability).toHaveBeenLastCalledWith('sk', 'lock', 'setOpen', { open: true });
   });
 
   it('resets active session on explicit exit', () => {

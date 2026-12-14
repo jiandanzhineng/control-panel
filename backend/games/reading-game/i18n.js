@@ -153,8 +153,9 @@
       "第 {n} 级 · 遮字 {pct}%": "Level {n} · {pct}% masked",
       "遍数": "Passes",
       "正确率": "Accuracy",
-      "自动锁已上锁": "Auto lock engaged",
-      "自动锁已解锁": "Auto lock released",
+      "已请求上锁": "Lock requested",
+      "已请求解锁": "Release requested",
+      "已请求失联释放保护": "Release watchdog requested",
       "自动锁操作失败: {msg}": "Auto lock failed: {msg}",
       "测试音频重新播放失败: {msg}": "Failed to restart test audio: {msg}"
     }

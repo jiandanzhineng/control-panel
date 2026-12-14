@@ -12,6 +12,23 @@ function createApp() {
 }
 
 describe('device capability registry', () => {
+  it('SK02 uses release-only watchdog commands and never falls back to a legacy lock', () => {
+    const type = registry.getDeviceType('SK02');
+    const writes = [];
+    const publish = (_, msg) => writes.push(msg);
+    type.invokeCapability('s', 'lock', 'setOpen', { open: false }, publish);
+    type.invokeCapability('s', 'lock', 'gameAlive', {}, publish);
+    type.invokeClose('s', publish);
+    expect(writes).toEqual([
+      { method: 'update', game_guard: 1 },
+      { method: 'update', game_guard: 2 },
+      { method: 'update', open: 1 },
+    ]);
+    expect(() => type.invokeCapability('s', 'lock', 'setOpen', {}, publish)).toThrow();
+    expect(() => registry.getDeviceType('ZIDONGSUO')
+      .invokeCapability('s', 'lock', 'gameAlive', {}, publish)).toThrow();
+  });
+
   it('maps device types to capability sets', () => {
     expect(registry.hasCapability('TD01', 'strength')).toBe(true);
     expect(registry.hasCapability('ZIDONGSUO', 'lock')).toBe(true);

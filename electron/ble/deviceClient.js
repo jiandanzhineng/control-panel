@@ -16,6 +16,7 @@ const SAFE_DISCONNECT_PROPERTIES = Object.freeze({
   QIYA: { report_delay_ms: 5000 },
   DIANJI: { shock: 0, voltage: 0 },
   ZIDONGSUO: { open: 1 },
+  SK02: { open: 1 },
   QTZ: { report_delay_ms: 10000 },
   DZC01: { report_delay_ms: 5000 },
   CUNZHI01: {

@@ -349,6 +349,9 @@ test('启动失败和 pagehide 都停电击并解锁', () => {
   second.game._onPageHide()
   assert.ok(hasShockStop(second.calls))
   assert.ok(hasLockOpen(second.calls))
+  const count = second.calls.length
+  second.game._onPageHide()
+  assert.strictEqual(second.calls.length, count)
 })
 
 test('日语词书朗读传 ja-JP，假名读音不加斜杠，同形词优先当前词书', async () => {
