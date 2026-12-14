@@ -267,22 +267,16 @@ describe('包内核心损坏', () => {
     expect(error.message).toContain('必要方法');
   });
 
-  test('包内核心损坏但 id 有内置核心时回退，不抛错', () => {
+  test('包内核心损坏时不混用同 id 内置核心', () => {
     const pkg = pkgGame({ id: 'surge-edging', version: '1.4.1', core: MISSING_STEP_CORE });
     const { resolver } = makeResolver({ packages: [pkg] });
-    const core = resolver.createCore('surge-edging');
-    expect(core.snapshot().gameId).toBe('surge-edging');
-    expect(core.constructor.name).toBe('SurgeEdgingCore');
-    expect(resolver.lastError).toBeTruthy();
-    expect(resolver.lastError.message).toContain('回退内置核心');
+    expect(() => resolver.createCore('surge-edging')).toThrow(/缺少必要方法/);
   });
 
-  test('包内核心语法错误时同样回退内置核心', () => {
+  test('包内核心语法错误不能静默回退旧版本', () => {
     const pkg = pkgGame({ id: 'pressure-edging-v2', version: '2.2.1', core: 'module.exports = {' });
     const { resolver } = makeResolver({ packages: [pkg] });
-    const core = resolver.createCore('pressure-edging-v2');
-    expect(core.snapshot().gameId).toBe('pressure-edging-v2');
-    expect(resolver.lastError.message).toContain('pressure-edging-v2');
+    expect(() => resolver.createCore('pressure-edging-v2')).toThrow(/编译失败/);
   });
 });
 

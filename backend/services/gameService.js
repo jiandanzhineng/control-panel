@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const semver = require('semver');
 const fileStorage = require('../utils/fileStorage');
 const logger = require('../utils/logger');
 const { withPlayI18n } = require('../utils/playI18n');
@@ -8,6 +9,8 @@ const { withPlayI18n } = require('../utils/playI18n');
 const backendRoot = path.resolve(__dirname, '..');
 const projectRoot = path.resolve(backendRoot, '..');
 const newGameDir = path.resolve(backendRoot, 'games');
+// 老版独立核心的渲染页仍由游戏站目录维护，打包时仅带上对应页面资源。
+const bundledRenderer = path.join(projectRoot, 'play-registry', 'games', 'surge-edging');
 const SAVED_GAMES_KEY = 'games';
 const REMOVED_BUILTIN_GAMES_KEY = 'removedBuiltinGames';
 
@@ -66,26 +69,31 @@ function extractManifestFromHtml(htmlContent) {
 function scanHtmlGames() {
   const results = [];
   const gameRoot = getGameRoot();
-  if (!fs.existsSync(gameRoot)) return results;
-  const entries = fs.readdirSync(gameRoot, { withFileTypes: true });
-  for (const ent of entries) {
-    if (!ent.isDirectory()) continue;
-    const indexPath = path.join(gameRoot, ent.name, 'index.html');
+  const entries = fs.existsSync(gameRoot) ? fs.readdirSync(gameRoot, { withFileTypes: true }) : [];
+  const folders = entries.filter((ent) => ent.isDirectory()).map((ent) => path.join(gameRoot, ent.name));
+  if (!process.env.BACKEND_GAMES_DIR && !entries.some((ent) => ent.name === 'surge-edging')) {
+    folders.push(bundledRenderer);
+  }
+  for (const dir of folders) {
+    const folder = path.basename(dir);
+    const indexPath = path.join(dir, 'index.html');
     if (!fs.existsSync(indexPath)) continue;
     try {
       const html = fs.readFileSync(indexPath, 'utf8');
       const manifest = extractManifestFromHtml(html);
       if (!manifest) continue;
-      const gameId = manifest.id || ent.name;
+      const gameId = manifest.id || folder;
       results.push(withPlayI18n({
         id: gameId,
-        name: manifest.title || ent.name,
+        name: manifest.title || folder,
+        title: manifest.title || folder,
+        runtime: manifest.runtime,
         description: manifest.description || '',
         howTo: typeof manifest.howTo === 'string' ? manifest.howTo : '',
         status: 'idle',
         type: 'html',
-        gamePath: `/games/${ent.name}/index.html`,
-        folder: ent.name,
+        gamePath: `/games/${folder}/index.html`,
+        folder,
         devices: manifest.devices || [],
         params: manifest.params || [],
         models: manifest.models || [],
@@ -94,10 +102,14 @@ function scanHtmlGames() {
         lastPlayed: null,
       }, manifest));
     } catch (e) {
-      logger.warn('Scan HTML game failed', { dir: ent.name, err: e?.message });
+      logger.warn('Scan HTML game failed', { dir: folder, err: e?.message });
     }
   }
   return results;
+}
+
+function newerVersion(candidate, baseline) {
+  return !!semver.valid(candidate) && (!semver.valid(baseline) || semver.gt(candidate, baseline));
 }
 
 function listGames() {
@@ -108,7 +120,7 @@ function listGames() {
     const normalized = normalizeSavedGame(saved, { existing: saved, markPlayed: false });
     if (!normalized) continue;
     const current = byId.get(normalized.id);
-    if (current) {
+    if (current && !(normalized.cached && newerVersion(normalized.version, current.version))) {
       byId.set(normalized.id, {
         ...current,
         lastPlayed: normalized.lastPlayed || current.lastPlayed || null,
@@ -116,9 +128,6 @@ function listGames() {
         lastParams: normalized.lastParams || {},
         savedAt: normalized.savedAt || current.savedAt,
         playCount: normalized.playCount || 0,
-        cached: normalized.cached || current.cached || false,
-        localGamePath: normalized.localGamePath || current.localGamePath || '',
-        packageSha256: normalized.packageSha256 || current.packageSha256 || '',
       });
     } else {
       byId.set(normalized.id, normalized);
@@ -193,9 +202,11 @@ function normalizeSavedGame(input, { existing = null, markPlayed = true } = {}) 
   const title = cleanString(input.title || input.name || existing?.title || existing?.name, id);
   const lastDeviceMap = asObject(input.deviceMap || input.lastDeviceMap || existing?.lastDeviceMap);
   const lastParams = asObject(input.parameters || input.paramsValues || input.lastParams || existing?.lastParams);
-  const localGamePath = cleanString(input.localGamePath || existing?.localGamePath);
-  const packageSha256 = cleanString(input.packageSha256 || existing?.packageSha256);
-  const cached = input.cached === true || existing?.cached === true || gamePath.startsWith('/games/cache/');
+  // 修复旧版本把代理地址、新版本号和旧缓存路径拼成一条记录的情况。
+  const version = cleanString(input.version || existing?.version, '1.0.0');
+  const cached = gamePath === `/games/cache/${encodeURIComponent(id)}/${encodeURIComponent(version)}/index.html`;
+  const localGamePath = cached ? gamePath : '';
+  const packageSha256 = cached ? cleanString(input.packageSha256) : '';
 
   return withPlayI18n({
     id,
@@ -214,7 +225,13 @@ function normalizeSavedGame(input, { existing = null, markPlayed = true } = {}) 
     packageSha256,
     devices: asArray(input.devices || existing?.devices),
     params: asArray(input.params || existing?.params),
-    version: cleanString(input.version || existing?.version, '1.0.0'),
+    version,
+    runtime: input.runtime,
+    models: asArray(input.models),
+    permissions: asArray(input.permissions),
+    test: input.test === true,
+    category: cleanString(input.category),
+    tags: asArray(input.tags),
     createdAt: Number(existing?.createdAt || input.createdAt || now),
     savedAt: markPlayed ? now : Number(input.savedAt || existing?.savedAt || now),
     lastPlayed: markPlayed ? now : Number(input.lastPlayed || existing?.lastPlayed || 0) || null,
@@ -224,15 +241,25 @@ function normalizeSavedGame(input, { existing = null, markPlayed = true } = {}) 
   }, input.i18n || existing?.i18n);
 }
 
-function savePlayedGame(input) {
+function saveGame(input, markPlayed) {
   const rows = readGames();
   const idx = rows.findIndex((g) => g && String(g.id) === String(input?.id));
   const existing = idx >= 0 ? rows[idx] : null;
-  const normalized = normalizeSavedGame(input, { existing, markPlayed: true });
+  const normalized = normalizeSavedGame(input, { existing, markPlayed });
   if (!normalized) {
     const error = new Error('需提供 id 以及 gamePath 或 externalUrl');
     error.code = 'INVALID_PLAYED_GAME';
     throw error;
+  }
+  // 游玩记录只更新历史；不允许迟到的 /played 或旧包下载把已安装版本降级。
+  if (existing?.cached && (newerVersion(existing.version, normalized.version)
+    || (markPlayed && existing.gamePath === normalized.gamePath && existing.version === normalized.version))) {
+    if (!markPlayed) return existing;
+    const history = {
+      lastPlayed: normalized.lastPlayed, savedAt: normalized.savedAt, playCount: normalized.playCount,
+      lastDeviceMap: normalized.lastDeviceMap, lastParams: normalized.lastParams,
+    };
+    Object.assign(normalized, existing, history);
   }
   if (idx >= 0) rows[idx] = normalized;
   else rows.push(normalized);
@@ -247,7 +274,10 @@ module.exports = {
   deleteGameById,
   ensureGameDir,
   updateGameById,
-  savePlayedGame,
+  savePlayedGame: (input) => saveGame(input, true),
+  saveInstalledGame: (input) => saveGame(input, false),
+  newerVersion,
+  bundledRenderer,
   getGameRoot,
   extractManifestFromHtml,
   scanHtmlGames,

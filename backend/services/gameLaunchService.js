@@ -38,12 +38,17 @@ async function startGame({
   source = 'local',
   defer = false,
   gamePath = null,
+  version = null,
+  packageSha256 = null,
   externalUrl = null,
   agentClientId = null,
 } = {}) {
   const id = String(gameId || '').trim();
   const normalizedMap = normalizeDeviceMap(deviceMapping);
   const game = id ? gameService.getGameById(id) : null;
+  if (game?.cached || String(gamePath || '').startsWith('/games/cache/') || (version && game)) {
+    require('./gameReleaseService').assertInstalled(game, { gamePath, version, packageSha256 });
+  }
 
   if (id && gameHost.isHostGame(id)) {
     // 主控端远程：分离式游戏的逻辑必须在被控端跑（§4.5，经 /api/remote-game/command game.start），
@@ -57,6 +62,8 @@ async function startGame({
       return {
         ok: true,
         deferred: true,
+        version: game?.version,
+        gamePath: game?.gamePath || null,
         deviceMap: normalizedMap,
         params: parameters,
         runtime: { mode: 'host', gameId: id },
@@ -67,6 +74,9 @@ async function startGame({
     try { bridgeService.exitCurrent(); } catch (_) {}
     const started = gameHost.start({
       gameId: id,
+      version: game?.version,
+      packageSha256: game?.packageSha256,
+      gamePath: game?.gamePath,
       deviceMap: normalizedMap,
       params: parameters,
       source,
@@ -74,6 +84,7 @@ async function startGame({
     });
     return {
       ok: true,
+      version: game?.version,
       gamePath: game?.gamePath || null,
       deviceMap: started.deviceMap,
       params: started.snapshot?.params || parameters,
@@ -95,11 +106,13 @@ async function startGame({
   }
   await occupyRemotePlay(id, game);
   await localAppProcessService.stopAll();
+  if (game?.cached) require('./gameReleaseService').assertInstalled(gameService.getGameById(id), game);
   // 页面游戏云存档的 gameId 由宿主持有：签发一次启动令牌，前端拼进 iframe URL。
   // 只给已登记的游戏签令牌（未登记的外部页面不带云存档身份），与原路由一致。
   const gameToken = gameLaunchTokenService.issue(game?.id, { agentClientId });
   return {
     ok: true,
+    version: game?.version,
     gamePath: game?.gamePath || gamePath || null,
     deviceMap: normalizedMap,
     params: parameters,

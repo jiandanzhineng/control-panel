@@ -82,6 +82,15 @@ test('mergeGames covers local-only, online-only and cache detection', () => {
   assert.equal(isCachedGame({ id: 'x' }), false)
 })
 
+test('same-version replacement of a cached release reopens the registry configuration', () => {
+  const packageSha256 = 'a'.repeat(64)
+  const item = local({ version: '1.0.0', cached: true, packageSha256 })
+  const updated = mergeGames([item], [remote({ packageSha256: 'b'.repeat(64) })])[0]
+  assert.equal(updated.launch, 'remote')
+  assert.equal(updated.cached, false)
+  assert.equal(mergeGames([item], [remote({ packageSha256 })])[0].launch, 'local')
+})
+
 test('sortGames puts running first, then last played, local-unplayed, online', () => {
   const cards = mergeGames(
     [

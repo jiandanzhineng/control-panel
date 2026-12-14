@@ -27,6 +27,7 @@ export interface LocalGame {
   externalUrl?: string;
   origin?: string;
   localGamePath?: string;
+  packageSha256?: string;
   [key: string]: unknown;
 }
 
@@ -180,8 +181,11 @@ export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): 
       continue;
     }
     const localVersion = String(local.version || existing.version || '0.0.0');
-    const update = !!(local.version && existing.remoteVersion)
-      && compareVersions(existing.remoteVersion, localVersion) > 0;
+    const sameVersionReplacement = localVersion === existing.remoteVersion && isCachedGame(local)
+      && !!existing.remote?.packageSha256
+      && existing.remote.packageSha256.toLowerCase() !== local.packageSha256?.toLowerCase();
+    const update = sameVersionReplacement || (!!(local.version && existing.remoteVersion)
+      && compareVersions(existing.remoteVersion, localVersion) > 0);
     const launch: GameLaunch = update ? 'remote' : 'local';
     const localDevices = devicesOf(local);
     const remoteDevices = devicesOf(existing.remote);
@@ -195,7 +199,7 @@ export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): 
       launch,
       updateAvailable: update,
       lastPlayed: typeof local.lastPlayed === 'number' ? local.lastPlayed : null,
-      cached: isCachedGame(local),
+      cached: !update && isCachedGame(local),
     });
   }
   return Array.from(byId.values());

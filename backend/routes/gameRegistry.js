@@ -44,7 +44,9 @@ router.put('/source', (req, res) => {
 // 单条详情（供 PlayConfigView，避免每次进配置页重抓远程 HTML）
 router.get('/:id', async (req, res) => {
   try {
-    const g = await registry.getGameById(req.params.id);
+    const g = req.query.launch === '1'
+      ? await require('../services/gameReleaseService').launchDetail(req.params.id)
+      : await registry.getGameById(req.params.id);
     if (!g) return sendError(res, 'REGISTRY_GAME_NOT_FOUND', '远程仓库无此游戏', 404);
     res.json(g);
   } catch (e) {

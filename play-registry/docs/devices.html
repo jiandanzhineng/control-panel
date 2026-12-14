@@ -72,6 +72,8 @@
   <tr><td><code>DZC01</code></td><td>电子秤（<a href="https://docs.undersilicon.cn/docs/device/electronic-scale">文档</a>）</td><td data-cap-list><code>weight</code>、<code>reporting</code></td></tr>
   <tr><td><code>CUNZHI01</code></td><td>寸止玩法设备（<a href="https://docs.undersilicon.cn/docs/device/cunzhi01">文档</a>）</td><td data-cap-list><code>sphincterPressure</code>、<code>tiptoePressure</code>、<code>strength</code>、<code>shock</code>、<code>reporting</code></td></tr>
   <tr><td><code>DAN01</code></td><td>十轴姿态传感器</td><td data-cap-list><code>attitude</code>、<code>reporting</code>、<code>buttonInput</code></td></tr>
+  <tr><td><code>RT01</code></td><td>负压气动控制器</td><td data-cap-list><code>sphincterPressure</code>、<code>buttonInput</code></td></tr>
+  <tr><td><code>HX01</code></td><td>呼吸监测传感器</td><td data-cap-list><code>reporting</code>、<code>buttonInput</code></td></tr>
   <tr><td><code>HRM</code></td><td>心率带</td><td data-cap-list><code>heartRate</code></td></tr>
   <tr><td><code>DGLAB</code></td><td>蓝牙体感设备（郊狼）</td><td data-cap-list><code>shock</code>、<code>estim</code></td></tr>
   <tr><td><code>YCY_EMS</code></td><td>电击型设备（役次元）</td><td data-cap-list><code>shock</code>、<code>estim</code></td></tr>
@@ -92,12 +94,12 @@
   <tr><td><code>strength</code></td><td>强度控制</td><td><code>set(value:0-255)</code>（设置强度）、<code>stop()</code>（停止）</td><td>—</td><td>PJ01, TD01, OSR6, CUNZHI01, YCY_TOY, YCY_CUP, SOSEXY_PID0004, GXP_XA9935</td></tr>
   <tr><td><code>shock</code></td><td>电击控制</td><td><code>start(voltage)</code>（开始）、<code>stop()</code>（停止）</td><td>—</td><td>DIANJI, CUNZHI01, DGLAB, YCY_EMS, SOSEXY_PID0004</td></tr>
   <tr><td><code>lock</code></td><td>锁控制</td><td><code>setOpen(open:bool)</code>（设置锁状态）</td><td>—</td><td>ZIDONGSUO</td></tr>
-  <tr><td><code>sphincterPressure</code></td><td>括约压力</td><td>—</td><td><code>pressureChange</code>（压力变化）</td><td>QIYA, CUNZHI01</td></tr>
+  <tr><td><code>sphincterPressure</code></td><td>括约压力</td><td>—</td><td><code>pressureChange</code>（压力变化）</td><td>QIYA, CUNZHI01, RT01</td></tr>
   <tr><td><code>tiptoePressure</code></td><td>踮脚压力</td><td>—</td><td><code>pressureChange</code>（压力变化）</td><td>QTZ, CUNZHI01</td></tr>
   <tr><td><code>distance</code></td><td>距离</td><td><code>configure(lowBand, highBand, reportDelayMs)</code>（设置阈值和上报间隔）</td><td><code>enterLow</code>（进入近阈值带）、<code>enterHigh</code>（进入远阈值带）</td><td>QTZ</td></tr>
-  <tr><td><code>buttonInput</code></td><td>按钮输入</td><td>—</td><td><code>pressed</code>（短按）、<code>pushDown</code>（按下）、<code>pushUp</code>（松开）</td><td>ZIDONGSUO, QTZ, DAN01</td></tr>
+  <tr><td><code>buttonInput</code></td><td>按钮输入</td><td>—</td><td><code>pressed</code>（短按）、<code>pushDown</code>（按下）、<code>pushUp</code>（松开）</td><td>ZIDONGSUO, QTZ, DAN01, RT01, HX01</td></tr>
   <tr><td><code>weight</code></td><td>重量</td><td>—</td><td><code>weightChange</code>（重量变化）</td><td>DZC01</td></tr>
-  <tr><td><code>reporting</code></td><td>上报频率</td><td><code>setReportDelay(ms)</code>（设置上报间隔）</td><td>—</td><td>QIYA, QTZ, DZC01, CUNZHI01, DAN01</td></tr>
+  <tr><td><code>reporting</code></td><td>上报频率</td><td><code>setReportDelay(ms)</code>（设置上报间隔）</td><td>—</td><td>QIYA, QTZ, DZC01, CUNZHI01, DAN01, HX01</td></tr>
   <tr><td><code>heartRate</code></td><td>心率</td><td>—</td><td><code>heartRateChange</code>（心率变化）、<code>statusChange</code>（读数状态变化）</td><td>HRM</td></tr>
   <tr><td><code>attitude</code></td><td>姿态感知</td><td><code>startMagCalibration()</code>（开始磁场校准）、<code>endMagCalibration()</code>（结束磁场校准）</td><td><code>attitudeChange</code>（四元数变化）</td><td>DAN01</td></tr>
   <tr><td><code>vibration</code></td><td>震动控制</td><td><code>set</code>（设置震动）、<code>stop</code>（停止）</td><td>—</td><td>SOSEXY_PID0004</td></tr>

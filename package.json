@@ -42,6 +42,7 @@
       "electron/**/*",
       "assets/icon.ico",
       "backend/**/*",
+      "play-registry/games/surge-edging/**/*",
       "frontend/dist/**/*",
       "backend/node_modules/**/*",
       "node_modules/**/*",

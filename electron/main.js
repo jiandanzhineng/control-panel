@@ -705,8 +705,8 @@ function registerGameHostIpcHandlers() {
     let body = null;
     try { body = await response.json(); } catch (_) {}
     if (!response.ok) {
-      const error = new Error(body?.message || formatElectronText(currentAppLocale(), 'gameHostCacheFailed', { status: response.status }));
-      error.code = body?.code || 'GAME_HOST_CACHE_FAILED';
+      const error = new Error(body?.error?.message || body?.message || formatElectronText(currentAppLocale(), 'gameHostCacheFailed', { status: response.status }));
+      error.code = body?.error?.code || body?.code || 'GAME_HOST_CACHE_FAILED';
       error.origin = origin;
       throw error;
     }

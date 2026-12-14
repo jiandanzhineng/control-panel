@@ -127,8 +127,8 @@
     return new Promise((resolve, reject) => {
       const id = genId();
       data.id = id;
-      pending.set(id, { resolve, reject });
       if (ws && ws.readyState === 1) {
+        pending.set(id, { resolve, reject });
         ws.send(JSON.stringify(data));
       } else {
         reject(new Error('Bridge not connected'));
@@ -391,8 +391,9 @@
         return sendRequest({ action: 'cloudPut', data: data, baseVersion: baseVersion });
       },
     },
-    getDevices: function () { return sendRequest({ action: 'getDevices' }); },
-    getDeviceMap: function () { return sendRequest({ action: 'getDeviceMap' }); },
+    // 旧页面在首屏渲染时即查询映射。只延后这两个只读请求，不重放任何写操作。
+    getDevices: function () { return readyPromise.then(() => sendRequest({ action: 'getDevices' })); },
+    getDeviceMap: function () { return readyPromise.then(() => sendRequest({ action: 'getDeviceMap' })); },
     log: function (level, message, meta) { sendFire({ action: 'log', level: level, message: message, meta: meta }); },
     onSystemLog: function (cb) { systemLogCallbacks.push(cb); },
     offSystemLog: function (cb) {

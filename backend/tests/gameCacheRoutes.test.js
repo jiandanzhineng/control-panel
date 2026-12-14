@@ -2,12 +2,12 @@ const express = require('express');
 const request = require('supertest');
 
 jest.mock('../services/gameCacheService', () => ({
-  getStatus: jest.fn(),
-  installGame: jest.fn(),
   deleteCache: jest.fn(),
 }));
 
 const gameCacheService = require('../services/gameCacheService');
+jest.mock('../services/gameReleaseService', () => ({ prepare: jest.fn(), getStatus: jest.fn() }));
+const releases = require('../services/gameReleaseService');
 
 function createApp() {
   const app = express();
@@ -22,7 +22,7 @@ describe('game cache routes', () => {
   });
 
   it('GET status returns cache service status', async () => {
-    gameCacheService.getStatus.mockResolvedValue({
+    releases.getStatus.mockResolvedValue({
       id: 'demo-game',
       cacheable: true,
       installed: true,
@@ -36,11 +36,11 @@ describe('game cache routes', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.installed).toBe(true);
-    expect(gameCacheService.getStatus).toHaveBeenCalledWith('demo-game');
+    expect(releases.getStatus).toHaveBeenCalledWith('demo-game');
   });
 
   it('POST install returns install result', async () => {
-    gameCacheService.installGame.mockResolvedValue({
+    releases.prepare.mockResolvedValue({
       id: 'demo-game',
       cacheable: true,
       installed: true,
@@ -54,14 +54,14 @@ describe('game cache routes', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.localGamePath).toBe('/games/cache/demo-game/1.0.0/index.html');
-    expect(gameCacheService.installGame).toHaveBeenCalledWith('demo-game');
+    expect(releases.prepare).toHaveBeenCalledWith('demo-game', {});
   });
 
   it('maps service errors to HTTP status and code', async () => {
     const error = new Error('该游戏未提供完整缓存包');
     error.code = 'GAME_CACHE_NOT_CACHEABLE';
     error.status = 400;
-    gameCacheService.installGame.mockRejectedValue(error);
+    releases.prepare.mockRejectedValue(error);
 
     const res = await request(createApp()).post('/api/game-cache/install/not-cacheable').send({});
 

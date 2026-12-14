@@ -1313,6 +1313,8 @@ class RemoteGameService {
       try { this.host.setRemoteOutputLogHook?.((entry) => this._onRemoteGameOutput(entry)); } catch (_) {}
       const started = await this.host.start({
         gameId: payload.gameId,
+        version: payload.version,
+        packageSha256: payload.packageSha256,
         deviceMap: payload.deviceMap,
         params: payload.params,
         source: 'remote',

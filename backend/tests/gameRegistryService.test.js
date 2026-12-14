@@ -2,6 +2,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// Keep log flushing timers out of the request deadline assertions.
+jest.mock('../utils/logger', () => ({ warn: jest.fn() }));
+
 function restoreEnv(key, value) {
   if (value === undefined) delete process.env[key];
   else process.env[key] = value;
@@ -24,6 +27,8 @@ describe('gameRegistryService', () => {
   });
 
   afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
     restoreEnv('BACKEND_DATA_DIR', previousDataDir);
     restoreEnv('GAME_REGISTRY_URL', previousSource);
     global.fetch = previousFetch;
@@ -36,6 +41,10 @@ describe('gameRegistryService', () => {
       status: 200,
       json: async () => data,
     });
+  }
+
+  function registry(version = '1.0.0') {
+    return { games: [{ id: 'demo', version, path: 'games/demo/index.html' }] };
   }
 
   it('loads schema v2 registry entries without warning and preserves v2 fields', async () => {
@@ -135,5 +144,152 @@ describe('gameRegistryService', () => {
     expect(list.games).toEqual([]);
     expect(list.stale).toBe(true);
     expect(list.error).toMatch(/offline/);
+  });
+
+  it.each(['manifest', 'legacy'])('shares %s metadata between list and detail', async (format) => {
+    const metadata = {
+      runtime: 'host', core: 'game-core.js', howTo: 'Instructions',
+      models: [{ task: 'speech' }], permissions: ['microphone'],
+      test: true, category: 'practice', tags: ['demo'],
+    };
+    const entry = registry().games[0];
+    mockRegistry({ games: [format === 'manifest'
+      ? { ...entry, runtime: 'legacy', manifest: { ...metadata, id: 'other', source: 'local' } }
+      : { ...entry, ...metadata }] });
+    const service = require('../services/gameRegistryService');
+    const [game] = (await service.listForClient()).games;
+    expect(game).toMatchObject({ ...metadata, id: 'demo', source: 'remote' });
+    expect(game).not.toHaveProperty('i18n');
+    expect(await service.getGameById('demo')).toEqual({ ...game, external: true });
+  });
+
+  it('can force a detail refresh within the TTL and updates the list too', async () => {
+    mockRegistry(registry());
+    const service = require('../services/gameRegistryService');
+    await service.listForClient();
+    mockRegistry(registry('2.0.0'));
+    expect((await service.getGameById('demo')).version).toBe('1.0.0');
+    expect((await service.getGameById('demo', { force: true })).version).toBe('2.0.0');
+    expect((await service.listForClient()).games[0].version).toBe('2.0.0');
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('only falls back to the exact source URL, including after restart', async () => {
+    const original = process.env.GAME_REGISTRY_URL;
+    mockRegistry(registry());
+    const fresh = await require('../services/gameRegistryService').listForClient();
+    jest.resetModules();
+    global.fetch = jest.fn().mockRejectedValue(new Error('offline'));
+    const service = require('../services/gameRegistryService');
+    process.env.GAME_REGISTRY_URL = 'https://game.example.test/beta/registry.json';
+    expect(await service.listForClient()).toMatchObject({
+      source: process.env.GAME_REGISTRY_URL, games: [], stale: true, error: 'offline',
+    });
+    process.env.GAME_REGISTRY_URL = original;
+    expect(await service.listForClient()).toMatchObject({
+      source: original, games: fresh.games, fetchedAt: fresh.fetchedAt, stale: true,
+    });
+  });
+
+  it.each([
+    { data: registry() },
+    { source: 'https://game.example.test/registry.json', data: { games: {} } },
+  ])('ignores unscoped or invalid persisted data: %j', async (cache) => {
+    require('../utils/fileStorage').setItem('game-registry-cache', cache);
+    global.fetch = jest.fn().mockRejectedValue(new Error('offline'));
+    const service = require('../services/gameRegistryService');
+    expect(await service.listForClient()).toMatchObject({ games: [], stale: true, error: 'offline' });
+  });
+
+  it('keeps a successful refresh when the cache cannot be written', async () => {
+    mockRegistry(registry());
+    const service = require('../services/gameRegistryService');
+    jest.spyOn(require('../utils/fileStorage'), 'setItem').mockImplementation(() => {
+      throw new Error('disk full');
+    });
+    expect(await service.listForClient()).toMatchObject({ stale: false, games: [{ id: 'demo' }] });
+    expect(await service.getGameById('demo')).toMatchObject({ id: 'demo' });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses one timeout for headers and body and aborts even if json ignores the signal', async () => {
+    const service = require('../services/gameRegistryService');
+    jest.useFakeTimers();
+    const json = jest.fn(() => new Promise(() => {}));
+    global.fetch = jest.fn(() => new Promise((resolve) => {
+      setTimeout(() => resolve({ ok: true, json }), 4000);
+    }));
+    const pending = service.listForClient();
+    await jest.advanceTimersByTimeAsync(4999);
+    expect(json).toHaveBeenCalledTimes(1);
+    const { signal } = global.fetch.mock.calls[0][1];
+    expect(signal.aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(signal.aborted).toBe(true);
+    expect(await pending).toMatchObject({ stale: true, games: [], error: 'timeout' });
+  });
+
+  it('releases the timeout on success and HTTP failure', async () => {
+    const service = require('../services/gameRegistryService');
+    jest.useFakeTimers();
+    mockRegistry(registry());
+    await service.loadRegistry();
+    expect(jest.getTimerCount()).toBe(0);
+    global.fetch.mockResolvedValueOnce({ ok: false, status: 503 });
+    expect((await service.loadRegistry({ force: true })).stale).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('shares a pending non-forced fetch between list and detail', async () => {
+    mockRegistry(registry());
+    const service = require('../services/gameRegistryService');
+    const [list, detail] = await Promise.all([service.listForClient(), service.getGameById('demo')]);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(detail).toEqual({ ...list.games[0], external: true });
+  });
+
+  it('discards the old response if the environment source changes before any new request', async () => {
+    mockRegistry(registry());
+    const service = require('../services/gameRegistryService');
+    const pending = service.listForClient();
+    const source = 'https://other.example.test/registry.json';
+    process.env.GAME_REGISTRY_URL = source;
+    expect(await pending).toMatchObject({ source, stale: true, games: [] });
+    expect(require('../utils/fileStorage').getItem('game-registry-cache')).toBeNull();
+  });
+
+  it.each(['success', 'failure'])('ignores a late %s from the previous source', async (result) => {
+    delete process.env.GAME_REGISTRY_URL;
+    const service = require('../services/gameRegistryService');
+    service.setSource('https://old.example.test/registry.json');
+    let finishOld;
+    global.fetch = jest.fn(() => new Promise((resolve, reject) => {
+      finishOld = () => result === 'success'
+        ? resolve({ ok: true, json: async () => registry() })
+        : reject(new Error('old failure'));
+    }));
+    const old = service.loadRegistry();
+    const source = service.setSource('https://new.example.test/registry.json');
+    mockRegistry(registry('2.0.0'));
+    const current = await service.loadRegistry();
+    finishOld();
+    await old;
+    expect(await service.loadRegistry()).toEqual(current);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    const stored = JSON.parse(require('../utils/fileStorage').getItem('game-registry-cache'));
+    expect(stored).toMatchObject({ source, data: registry('2.0.0') });
+  });
+
+  it('does not let an earlier response overwrite a newer forced refresh of the same source', async () => {
+    const service = require('../services/gameRegistryService');
+    let finish;
+    global.fetch = jest.fn(() => new Promise((resolve) => { finish = resolve; }));
+    const old = service.loadRegistry();
+    mockRegistry(registry('2.0.0'));
+    await service.loadRegistry({ force: true });
+    finish({ ok: true, json: async () => registry() });
+    await old;
+    expect((await service.getGameById('demo')).version).toBe('2.0.0');
+    expect(JSON.parse(require('../utils/fileStorage').getItem('game-registry-cache')).data).toEqual(registry('2.0.0'));
   });
 });
