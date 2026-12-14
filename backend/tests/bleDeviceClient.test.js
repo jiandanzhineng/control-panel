@@ -546,7 +546,7 @@ describe('Electron BLE device OTA', () => {
 
   it('defines safe disconnect properties for every UnderSilicon type', () => {
     expect(Object.keys(SAFE_DISCONNECT_PROPERTIES).sort()).toEqual([
-      'CUNZHI01', 'DAN01', 'DIANJI', 'DZC01', 'HX01', 'OSR6', 'PJ01', 'QIYA', 'QTZ', 'RT01', 'TD01', 'ZIDONGSUO',
+      'CUNZHI01', 'DAN01', 'DIANJI', 'DZC01', 'HX01', 'OSR6', 'PJ01', 'QIYA', 'QTZ', 'RT01', 'SK02', 'TD01', 'ZIDONGSUO',
     ]);
     expect(SAFE_DISCONNECT_PROPERTIES.RT01).toEqual({ motor: 0, target_pressure: 0, deflate: 0 });
     expect(SAFE_DISCONNECT_PROPERTIES.HX01).toEqual({ report_delay_ms: 200 });

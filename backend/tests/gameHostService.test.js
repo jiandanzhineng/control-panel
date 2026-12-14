@@ -63,6 +63,7 @@ const CAPS = {
   DIANJI: ['shock'],
   LOCK: ['lock'],
   ZIDONGSUO: ['lock', 'buttonInput'],
+  SK02: ['lock'],
 };
 
 function createHost(devices, extra = {}) {
@@ -97,6 +98,26 @@ const baseDevices = () => fakeDevices([
 ]);
 
 describe('game host runtime', () => {
+  test('SK02 guard follows host steps, and cannot survive stop', () => {
+    const devices = baseDevices();
+    devices.rows.get('lock1').type = 'SK02';
+    const { host } = createHost(devices);
+    host.start({
+      gameId: 'surge-edging',
+      deviceMap: { sensor: ['s1'], motor: ['m1'], lock: ['lock1'] },
+      params: { duration: 10 },
+    });
+    const heartbeats = () => devices.calls.filter(c => c.action === 'gameAlive');
+    host.tick(9999);
+    expect(heartbeats()).toHaveLength(0);
+    host.tick(10000);
+    expect(heartbeats()).toHaveLength(1);
+    host.stop({ reason: 'user' });
+    host.tick(30000);
+    expect(heartbeats()).toHaveLength(1);
+    expect(devices.calls.filter(c => c.id === 'lock1').at(-1).input).toEqual({ open: true });
+  });
+
   test('only one session exists and a new game resets the previous devices', () => {
     const devices = baseDevices();
     const { host, time } = createHost(devices);

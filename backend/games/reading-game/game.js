@@ -115,7 +115,7 @@
       this.started = false
       this.title = t('朗读游戏')
       this.description = t('朗读屏幕上的文字，停下来或长时间不按原文读就会受到电击；支持反复朗读和逐级遮字的背诵玩法')
-      this.version = '1.1.8'
+      this.version = '1.1.10'
       this.author = '游戏设计师'
       this.random = typeof opts.random === 'function' ? opts.random : Math.random
       this.config = {
@@ -331,13 +331,14 @@
       const dev = this._lockDevice()
       if (!dev) return false
       try {
+        if (!value) this.deviceApi?.noteGameTick?.()
         const res = await dev.invoke('lock', 'setOpen', { open: value })
         if (res === false || (res && typeof res === 'object' && res.success === false)) {
           const msg = (res && (res.error || res.message)) || 'rejected'
           this.log(t('自动锁操作失败: {msg}', { msg }), 'warning')
           return false
         }
-        this.log(t(value ? '自动锁已解锁' : '自动锁已上锁'), 'info')
+        this.log(t(value ? '已请求解锁' : res?.gameGuard ? '已请求失联释放保护' : '已请求上锁'), 'info')
         return true
       } catch (error) {
         this.log(t('自动锁操作失败: {msg}', { msg: (error && error.message) || error }), 'warning')
@@ -960,6 +961,7 @@
     this.analyser.getByteFrequencyData(this.freqData)
     this.analyser.getFloatTimeDomainData(this.timeData)
     const measured = this._measureAudio()
+    this.deviceApi?.noteGameTick?.()
     this.state.audioLevel = measured.level
     if (this.state.phase === 'rest') {
       this._tickRest(now)

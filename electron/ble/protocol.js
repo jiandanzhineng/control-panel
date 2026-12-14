@@ -11,7 +11,7 @@ const BLE_UUIDS = Object.freeze({
 
 const UNDERSILICON_BLE_NAME_PREFIXES = Object.freeze([
   'TD01_', 'DIANJI_', 'QTZ_', 'ZIDONGSUO_', 'PJ01_', 'QIYA_',
-  'DZC01_', 'CUNZHI01_', 'RT01_', 'DAN01_', 'HX01_', 'OSR6_',
+  'DZC01_', 'CUNZHI01_', 'RT01_', 'DAN01_', 'HX01_', 'OSR6_', 'SK02_',
 ]);
 
 const BLE_OTA_COMMANDS = Object.freeze({ START: 0x01, FINISH: 0x02, SYNC: 0x03, ABORT: 0x04, LINK_INFO: 0x05 });

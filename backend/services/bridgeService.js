@@ -683,8 +683,15 @@ function invokeForSession(session, msg) {
     session.lastShockAt = Date.now();
     session.shockCount += 1;
   }
+  let gameGuard = false;
   for (const physId of physIds) {
-    ensureCapability(physId, msg.capability);
+    const device = ensureCapability(physId, msg.capability);
+    if (msg.capability === 'lock') {
+      if (msg.actionName === 'gameAlive' && device.type !== 'SK02') continue;
+      if (device.type === 'SK02' && msg.actionName === 'setOpen' && msg.params?.open === false) {
+        gameGuard = true;
+      }
+    }
     const safeParams = sanitizeCapabilityInput(msg.capability, msg.actionName, msg.params || {});
     if (virtualDeviceService.isVirtualDevice(physId)) {
       virtualDeviceService.interceptCommand(physId, { action: 'invoke', capability: msg.capability, actionName: msg.actionName, params: safeParams });
@@ -693,7 +700,7 @@ function invokeForSession(session, msg) {
     }
     scheduleShockAutoStop(session, physId, msg.capability, msg.actionName);
   }
-  return { ok: true };
+  return gameGuard ? { ok: true, gameGuard: true } : { ok: true };
 }
 
 function writePropsForSession(session, msg) {
@@ -838,6 +845,14 @@ function resetPhysicalDevice(session, logicalId, physId) {
     ...(Array.isArray(caps) ? caps : []),
   ]);
   const type = device?.type;
+  if (type === 'SK02') {
+    try {
+      deviceService.invokeDeviceCapability(physId, 'lock', 'setOpen', { open: true });
+    } catch (error) {
+      emitSystemLog(session, 'warn', `请求释放 SK02 失败: ${logicalId}`, { physId, error: error.message });
+    }
+    return;
+  }
   // 某些类型的两个能力共用同一停止帧；只发一次，避免重复写入或覆盖状态。
   const duplicateStop = (capability) => (
     (capability === 'estim' && (type === 'DGLAB' || type === 'YCY_EMS') && resetCaps.has('shock'))

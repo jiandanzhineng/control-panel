@@ -392,7 +392,7 @@
 
     _safetyAbort(reason) {
       this.stopSpeaking()
-      this._log('未捕获错误，已停电击并解锁: ' + reason, 'error')
+      this._log('未捕获错误，正在停止并请求解锁: ' + reason, 'error')
       this.stopShock()
       this.setLock(true)
     }
@@ -758,6 +758,7 @@
       this.state.pendingAdvance = false
       this.queue = new VC.QuizQueue(VC.planRemaining(plan))
       const minutes = clamp(this.config.totalTime, 0, 600)
+      this.pageExitHandled = false
       this.state.totalEndsAt = minutes > 0 ? now + minutes * 60000 : 0
       this._switchView('playing')
       this._startTick()
@@ -1117,7 +1118,7 @@
       this._renderStatus()
       this._maybeUpload(true)
       if (ended) this._toast(t('本次已结束，进度已保存'), 2500)
-      this._log(ended ? '结束（' + (reason || 'user') + '），已停电击并解锁' : '今日计划完成，已停电击并解锁', 'info')
+      this._log(ended ? '结束（' + (reason || 'user') + '），已请求停止并解锁' : '今日计划完成，已请求停止并解锁', 'info')
     }
 
     pause() {
@@ -1180,6 +1181,7 @@
       }
       this._renderQuestionBar(now)
       this._renderTimeLeft(now)
+      this.deviceApi?.noteGameTick?.()
       if (this.dirty) {
         const since = this.lastUploadAt || this.session.startedAt || now
         if (now - since >= 30000) this._maybeUpload()
@@ -1285,12 +1287,13 @@
       const dev = this._lockDevice()
       if (!dev) return false
       try {
+        if (!value) this.deviceApi?.noteGameTick?.()
         const result = await dev.invoke('lock', 'setOpen', { open: value })
         if (result === false || (result && typeof result === 'object' && result.success === false)) {
           this._log('自动锁操作失败: ' + ((result && (result.error || result.message)) || 'rejected'), 'warning')
           return false
         }
-        this._log(value ? '自动锁已解锁' : '自动锁已上锁', 'info')
+        this._log(value ? '已请求解锁' : result?.gameGuard ? '已请求失联释放保护' : '已请求上锁', 'info')
         return true
       } catch (error) {
         this._log('自动锁操作失败: ' + ((error && error.message) || error), 'warning')
@@ -1475,6 +1478,8 @@
     }
 
     _onPageHide() {
+      if (this.pageExitHandled) return
+      this.pageExitHandled = true
       this.stopSpeaking()
       this.stopShock()
       this.setLock(true)
