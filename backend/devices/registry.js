@@ -57,6 +57,25 @@ const registeredTypes = [
   }),
 
   new BaseDeviceType({
+    type: 'SK02',
+    name: 'SK02 失联释放',
+    capabilities: {
+      lock: {
+        actions: {
+          setOpen: (ctx, { open }) => {
+            if (open === true) return ctx.writeProps({ open: 1 });
+            if (open !== false) throw new Error('SK02 requires an explicit boolean');
+            // No fallback to open=0: legacy firmware has no physical timeout release.
+            return ctx.writeProps({ game_guard: 1 });
+          },
+          gameAlive: (ctx) => ctx.writeProps({ game_guard: 2 }),
+        },
+      },
+    },
+    close: (ctx) => ctx.writeProps({ open: 1 }),
+  }),
+
+  new BaseDeviceType({
     type: 'ZIDONGSUO',
     name: '自动锁',
     // buttonInput：锁体按键上报 key_clicked，作为玩法「设备按键开始」的触发源

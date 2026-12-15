@@ -44,6 +44,39 @@ describe('browser DeviceAPI capability values', () => {
     await expect(reads).resolves.toEqual([[], {}]);
   });
 
+  it('sends guard checks only for an acknowledged SK02 game in a live document', async () => {
+    const events = {};
+    const context = {
+      window: { addEventListener: (name, fn) => { (events[name] ??= []).push(fn); } },
+      document: { getElementById: () => null },
+      location: { protocol: 'http:', host: 'localhost:5278', search: '' },
+      WebSocket: FakeWebSocket, URLSearchParams, Promise, Map,
+      setTimeout: jest.fn(), clearTimeout: jest.fn(),
+    };
+    vm.runInNewContext(fs.readFileSync(bridgePath, 'utf8'), context);
+    const ws = FakeWebSocket.instances.at(-1);
+    ws.onopen();
+    reply(ws, ws.sent[0], { ready: true });
+    const device = context.window.DeviceAPI.device('lock');
+    const start = () => device.invoke('lock', 'setOpen', { open: false });
+    const legacy = start();
+    reply(ws, ws.sent.at(-1), { ok: true });
+    await legacy;
+    expect(context.setTimeout).not.toHaveBeenCalled();
+    const active = start();
+    reply(ws, ws.sent.at(-1), { ok: true, gameGuard: true });
+    await active;
+    const [tick, delay] = context.setTimeout.mock.calls.at(-1);
+    expect(delay).toBe(10000);
+    tick();
+    expect(ws.sent.at(-1).actionName).toBe('gameAlive');
+    events.pagehide.forEach(fn => fn());
+    reply(ws, ws.sent.at(-1), { ok: true });
+    await Promise.resolve();
+    expect(context.setTimeout).toHaveBeenCalledTimes(1);
+    FakeWebSocket.instances = [];
+  });
+
   it('reads values and dispatches value subscriptions', async () => {
     const context = {
       window: {},

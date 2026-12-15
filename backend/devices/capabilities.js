@@ -84,7 +84,7 @@ const lock = {
   test: {
     start: null,
     loop: [
-      (ctx) => ctx.writeProps({ open: 0 }),
+      (ctx) => ctx.cap('lock', 'setOpen', { open: false }),
       (ctx) => ctx.writeProps({ open: 1 }),
     ],
     stop: (ctx) => ctx.writeProps({ open: 1 }),

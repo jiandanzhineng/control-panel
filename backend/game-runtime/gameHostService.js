@@ -346,6 +346,15 @@ class GameHostService {
     }
     const result = session.runtime.tick(nowMs);
     const hasStopAll = this._applyResult(session, result, nowMs);
+    if (!result.snapshot?.ended && !hasStopAll && session.releaseGuards?.size &&
+        nowMs >= session.nextGuardAt) {
+      session.nextGuardAt = nowMs + 10000;
+      for (const id of session.releaseGuards) {
+        const dev = this.devices.getDeviceById(id);
+        if (dev?.type !== 'SK02' || dev.connected === false) session.releaseGuards.delete(id);
+        else this._invokeMapped(session, [id], 'lock', 'gameAlive', {});
+      }
+    }
     if (result.snapshot?.ended) {
       this._clearShockTimers(session);
       if (!hasStopAll) this._resetMappedDevices(session, result.snapshot.endReason || 'ended');
@@ -412,7 +421,10 @@ class GameHostService {
   _applyResult(session, result, nowMs) {
     if (!result) return false;
     const hasStopAll = (result.effects || []).some((effect) => effect?.type === 'device.stop-all');
-    this._executeEffects(session, result.effects || [], nowMs);
+    const effects = result.effects || [];
+    this._executeEffects(session, hasStopAll
+      ? effects.filter(e => e?.type !== 'device.lock')
+      : effects, nowMs);
     return hasStopAll;
   }
 
@@ -532,7 +544,16 @@ class GameHostService {
       }
       try {
         this._invoke(id, capability, action, input);
+        if (capability === 'lock' && action === 'setOpen' && this.devices.getDeviceById(id)?.type === 'SK02') {
+          session.releaseGuards ??= new Set();
+          if (input.open) session.releaseGuards.delete(id);
+          else {
+            session.releaseGuards.add(id);
+            session.nextGuardAt ??= this.now() + 10000;
+          }
+        }
       } catch (error) {
+        if (capability === 'lock') session.releaseGuards?.delete(id);
         this._recordError(session, error?.message || String(error));
       }
     }
@@ -643,6 +664,7 @@ class GameHostService {
   }
 
   _resetMappedDevices(session) {
+    session.releaseGuards?.clear();
     const ids = new Set();
     for (const list of Object.values(session.deviceMap || {})) {
       for (const id of list || []) ids.add(id);
