@@ -68,6 +68,7 @@
   <tr><td><code>QIYA</code></td><td>气压传感器（<a href="https://shop.undersilicon.cn/zh/products/kuoyue-sensor">商城</a>）</td><td data-cap-list><code>sphincterPressure</code>、<code>reporting</code></td></tr>
   <tr><td><code>DIANJI</code></td><td>电脉冲设备（<a href="https://docs.undersilicon.cn/docs/device/pulse-controller">文档</a>）</td><td data-cap-list><code>shock</code></td></tr>
   <tr><td><code>ZIDONGSUO</code></td><td>自动锁（<a href="https://docs.undersilicon.cn/docs/device/lock-controller">文档</a>）</td><td data-cap-list><code>lock</code>、<code>buttonInput</code></td></tr>
+  <tr><td><code>SK02</code></td><td>SK02 失联释放</td><td data-cap-list><code>lock</code></td></tr>
   <tr><td><code>QTZ</code></td><td>测距及脚踏传感器（<a href="https://shop.undersilicon.cn/zh/products/distance-sensor">商城</a> · <a href="https://docs.undersilicon.cn/docs/device/distance-sensor">文档</a>）</td><td data-cap-list><code>distance</code>、<code>buttonInput</code>、<code>reporting</code>、<code>tiptoePressure</code></td></tr>
   <tr><td><code>DZC01</code></td><td>电子秤（<a href="https://docs.undersilicon.cn/docs/device/electronic-scale">文档</a>）</td><td data-cap-list><code>weight</code>、<code>reporting</code></td></tr>
   <tr><td><code>CUNZHI01</code></td><td>寸止玩法设备（<a href="https://docs.undersilicon.cn/docs/device/cunzhi01">文档</a>）</td><td data-cap-list><code>sphincterPressure</code>、<code>tiptoePressure</code>、<code>strength</code>、<code>shock</code>、<code>reporting</code></td></tr>
@@ -93,7 +94,7 @@
   <tr><th>能力 key</th><th>名称</th><th>动作</th><th>事件</th><th>拥有设备</th></tr>
   <tr><td><code>strength</code></td><td>强度控制</td><td><code>set(value:0-255)</code>（设置强度）、<code>stop()</code>（停止）</td><td>—</td><td>PJ01, TD01, OSR6, CUNZHI01, YCY_TOY, YCY_CUP, SOSEXY_PID0004, GXP_XA9935</td></tr>
   <tr><td><code>shock</code></td><td>电击控制</td><td><code>start(voltage)</code>（开始）、<code>stop()</code>（停止）</td><td>—</td><td>DIANJI, CUNZHI01, DGLAB, YCY_EMS, SOSEXY_PID0004</td></tr>
-  <tr><td><code>lock</code></td><td>锁控制</td><td><code>setOpen(open:bool)</code>（设置锁状态）</td><td>—</td><td>ZIDONGSUO</td></tr>
+  <tr><td><code>lock</code></td><td>锁控制</td><td><code>setOpen(open:bool)</code>（设置锁状态）</td><td>—</td><td>ZIDONGSUO, SK02</td></tr>
   <tr><td><code>sphincterPressure</code></td><td>括约压力</td><td>—</td><td><code>pressureChange</code>（压力变化）</td><td>QIYA, CUNZHI01, RT01</td></tr>
   <tr><td><code>tiptoePressure</code></td><td>踮脚压力</td><td>—</td><td><code>pressureChange</code>（压力变化）</td><td>QTZ, CUNZHI01</td></tr>
   <tr><td><code>distance</code></td><td>距离</td><td><code>configure(lowBand, highBand, reportDelayMs)</code>（设置阈值和上报间隔）</td><td><code>enterLow</code>（进入近阈值带）、<code>enterHigh</code>（进入远阈值带）</td><td>QTZ</td></tr>
