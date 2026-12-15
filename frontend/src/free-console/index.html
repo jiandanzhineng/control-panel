@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="console.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<!-- Lucide 0.544.0
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2023 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2025.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+
+
+The MIT License (MIT) (for portions derived from Feather)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+ -->
+<symbol id="i-Cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+<symbol id="i-Activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
+<symbol id="i-Timer" viewBox="0 0 24 24"><line x1="10" x2="14" y1="2" y2="2"/><line x1="12" x2="15" y1="14" y2="11"/><circle cx="12" cy="14" r="8"/></symbol>
+<symbol id="i-Minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+<symbol id="i-Plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+<symbol id="i-CirclePlay" viewBox="0 0 24 24"><path d="M9 9.003a1 1 0 0 1 1.517-.859l4.997 2.997a1 1 0 0 1 0 1.718l-4.997 2.997A1 1 0 0 1 9 14.996z"/><circle cx="12" cy="12" r="10"/></symbol>
+<symbol id="i-LockOpen" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></symbol>
+<symbol id="i-Pause" viewBox="0 0 24 24"><rect x="14" y="3" width="5" height="18" rx="1"/><rect x="5" y="3" width="5" height="18" rx="1"/></symbol>
+<symbol id="i-Play" viewBox="0 0 24 24"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol>
+<symbol id="i-CircleStop" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
+<symbol id="i-HeartPulse" viewBox="0 0 24 24"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5"/><path d="M3.22 13H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27"/></symbol>
+<symbol id="i-Pin" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></symbol>
+<symbol id="i-PinOff" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/><path d="m2 2 20 20"/><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/></symbol>
+<symbol id="i-ArrowUp" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+<symbol id="i-ArrowDown" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+<symbol id="i-GripVertical" viewBox="0 0 24 24"><circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/></symbol>
+<symbol id="i-X" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+<symbol id="i-LayoutGrid" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></symbol>
+<symbol id="i-RotateCcw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+<symbol id="i-Check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol id="i-SlidersHorizontal" viewBox="0 0 24 24"><path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/></symbol>
+<symbol id="i-History" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+<symbol id="pic-pebble" viewBox="0 0 320 247">
+  <defs>
+    <linearGradient id="tail" x1=".15" y1=".9" x2=".73" y2=".1">
+      <stop stop-color="#4f4481"/><stop offset=".35" stop-color="#9488da"/><stop offset=".66" stop-color="#c7baff"/><stop offset="1" stop-color="#e2ddfc"/>
+    </linearGradient>
+    <radialGradient id="shell" cx=".37" cy=".26" r=".77">
+      <stop stop-color="#f6f6ff"/><stop offset=".27" stop-color="#dfdcff"/><stop offset=".55" stop-color="#bcb6f6"/><stop offset=".78" stop-color="#9189d2"/><stop offset=".93" stop-color="#7166aa"/><stop offset="1" stop-color="#a29edb"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".18" y2="1">
+      <stop stop-color="#ffffff" stop-opacity=".96"/><stop offset=".5" stop-color="#b6b2e6" stop-opacity="0"/><stop offset=".91" stop-color="#788ac3" stop-opacity="0"/><stop offset="1" stop-color="#d5ddff" stop-opacity=".88"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0" y1=".2" x2="1" y2=".76">
+      <stop stop-color="#887ebc"/><stop offset=".16" stop-color="#e8ddff"/><stop offset=".24" stop-color="#fff"/><stop offset=".38" stop-color="#cbc6ef"/><stop offset=".52" stop-color="#8f8aa9"/><stop offset=".71" stop-color="#f9f1ff"/><stop offset=".88" stop-color="#8277a1"/><stop offset="1" stop-color="#544975"/>
+    </linearGradient>
+    <linearGradient id="key" x2=".9" y2=".5">
+      <stop stop-color="#a49dd5"/><stop offset=".18" stop-color="#c6bfef"/><stop offset=".8" stop-color="#e9e5ff"/><stop offset="1" stop-color="#f2efff"/>
+    </linearGradient>
+    <filter id="soft"><feGaussianBlur stdDeviation="4"/></filter>
+    <filter id="glow"><feGaussianBlur stdDeviation="2"/></filter>
+    <path id="l" d="M172 79C198 63 231 12 277 27C310 38 283 82 244 89C218 94 191 84 181 89"/>
+    <path id="b" d="M76 210C43 199 26 165 36 132C48 90 119 52 169 61C202 67 213 98 197 129C177 171 127 226 76 210Z"/>
+  </defs>
+  <g fill="none" stroke-linecap="round" transform="translate(0 -3) rotate(-4 160 123)">
+    <use href="#l" stroke="#574b82" stroke-width="11" transform="translate(0 2)"/>
+    <use href="#l" stroke="url(#tail)" stroke-width="10.5"/>
+    <use href="#l" stroke="#edeaff" stroke-opacity=".6" stroke-width="2" transform="translate(-1 -3)"/>
+    <use href="#l" stroke="#8179b1" stroke-opacity=".48" stroke-width="2" transform="translate(0 4)"/>
+    <path d="M160 60Q172 55 184 59C205 67 211 89 204 102L194 119Z" fill="url(#metal)"/>
+    <path d="M171 61C190 63 202 82 201 103" stroke="#50486f" stroke-width="2.8"/>
+    <use href="#b" fill="url(#shell)"/>
+    <use href="#b" stroke="url(#rim)" stroke-width="1.7"/>
+    <path d="M40 147Q51 94 129 69" filter="url(#soft)" stroke="#fff" stroke-opacity=".45" stroke-width="6"/>
+    <path d="M45 178C74 240 141 209 186 146" stroke="#dafaff" stroke-opacity=".52" stroke-width="3.8" filter="url(#glow)"/>
+    <g transform="translate(153 93) rotate(50) scale(1 .8)">
+      <circle cy="1" r="17.4" fill="#e7e5ff"/>
+      <circle r="17.5" fill="#9993c9"/>
+      <circle cx=".7" cy=".5" r="16.1" fill="url(#key)"/>
+      <path d="M-4-5A7 7 0 1 0 4-5M0-8V0" stroke="#9c94c6" stroke-width="1.8"/>
+      <rect x="-5" y="27" width="10" height="3" rx="1.5" fill="#9890c2"/>
+      <rect x="-4" y="27.5" width="8" height="2.3" rx="1.1" fill="#fff"/>
+      <circle cy="28" r="4" filter="url(#glow)" fill="#fff"/>
+    </g>
+  </g>
+</symbol>
+<symbol id="pic-duo" viewBox="0 0 320 247">
+  <defs>
+    <linearGradient id="edge">
+      <stop stop-color="#67747f"/><stop offset=".035" stop-color="#313441"/><stop offset=".12" stop-color="#141820"/><stop offset=".82" stop-color="#1f232d"/><stop offset=".96" stop-color="#53626a"/><stop offset="1" stop-color="#252b37"/>
+    </linearGradient>
+    <linearGradient id="base" x2=".96" y2=".65">
+      <stop stop-color="#8498a3"/><stop offset=".15" stop-color="#56616d"/><stop offset=".55" stop-color="#313843"/><stop offset=".96" stop-color="#242632"/><stop offset="1" stop-color="#3a424e"/>
+    </linearGradient>
+    <linearGradient id="shine" x2="0" y2="1">
+      <stop stop-color="#d2d7e3"/><stop offset=".22" stop-color="#becdda"/><stop offset=".49" stop-color="#545968"/><stop offset=".74" stop-color="#22252e"/><stop offset="1" stop-color="#7f8c94"/>
+    </linearGradient>
+    <linearGradient id="screen" x2="1" y2=".72">
+      <stop stop-color="#758089"/><stop offset=".22" stop-color="#434a52"/><stop offset=".52" stop-color="#212630"/><stop offset="1" stop-color="#14141e"/>
+    </linearGradient>
+    <g id="dial">
+      <circle r="23" cy="1" fill="#13161f" stroke="#7b8594"/>
+      <circle r="21" cy="-3" fill="url(#edge)"/>
+      <circle r="20" cy="-6" fill="url(#base)" stroke="url(#shine)" stroke-width="2"/>
+      <path d="M0-21V-15" stroke="#ebffff" stroke-width="2.5" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <g transform="translate(170 130) rotate(29) skewX(-9) scale(1 .87)">
+    <rect x="-75" y="-111" width="150" height="221" rx="38" fill="url(#edge)" stroke="#606574"/>
+    <rect x="-80" y="-116" width="150" height="221" rx="38" fill="url(#edge)"/>
+    <rect x="-85" y="-123" width="151" height="223" rx="38" fill="url(#base)" stroke="url(#shine)" stroke-width="2.1"/>
+    <rect x="-79" y="-117" width="139" height="210" rx="32" fill="none" stroke="#c6d6de" stroke-opacity=".2"/>
+    <rect x="-69" y="-107" width="119" height="90" rx="25" fill="url(#screen)" stroke="#1b232c" stroke-width="2"/>
+    <path d="M-54-62H-37L-33-74L-26-48L-18-92L-9-36L-1-77L7-53L11-62H31" fill="none" stroke="#7efaed" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <use href="#dial" x="-39" y="23"/><use href="#dial" x="20" y="23"/>
+    <rect x="-19" y="65" width="18" height="3" rx="2" fill="#83f1f3"/>
+  </g>
+</symbol>
+<symbol id="pic-heart" viewBox="0 0 320 247">
+  <defs>
+    <linearGradient id="strap">
+      <stop stop-color="#2b2c34"/><stop offset=".18" stop-color="#525663"/><stop offset=".53" stop-color="#363742"/><stop offset=".9" stop-color="#696a76"/><stop offset="1" stop-color="#383842"/>
+    </linearGradient>
+    <linearGradient id="strap-highlight" x2=".1" y2="1">
+      <stop stop-color="#a8a9b2"/><stop offset=".36" stop-color="#565762"/><stop offset="1" stop-color="#171926"/>
+    </linearGradient>
+    <linearGradient id="face" x2=".85" y2=".9">
+      <stop stop-color="#888792"/><stop offset=".22" stop-color="#4d4b5a"/><stop offset=".6" stop-color="#262534"/><stop offset="1" stop-color="#151422"/>
+    </linearGradient>
+    <pattern id="thread" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0 0L2 2L0 4" fill="none" stroke="#ddd" stroke-opacity=".19"/></pattern>
+    <path id="front" d="M33 99C29 168 287 168 287 99V155C280 231 36 225 33 155Z"/>
+  </defs>
+  <g transform="rotate(-22 160 126)">
+    <path d="M33 155V99C35 23 284 26 287 99V155C270 85 45 82 33 155" fill="url(#face)" stroke="#6f737b" stroke-width="2"/>
+    <use href="#front" fill="url(#strap)" stroke="#878695" stroke-width="1.4"/>
+    <use href="#front" fill="url(#thread)"/>
+    <path d="M41 123V172M270 138V185" stroke="#181926" stroke-width="6"/>
+    <rect x="77" y="135" width="165" height="84" rx="42" fill="#171421" stroke="#555464"/>
+    <rect x="78" y="127" width="164" height="82" rx="41" fill="url(#strap-highlight)" stroke="#828893"/>
+    <rect x="81" y="127" width="158" height="75" rx="38" fill="url(#face)" stroke="#93929f"/>
+    <path d="M138 164H151L156 153L164 177L170 164H183" stroke="#fff" stroke-width="3.5" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="214" cy="164" r="3" fill="#ff727e"/>
+  </g>
+</symbol>
+</svg>
+<header id="top"></header>
+<div id="notice" role="status"></div>
+<main>
+  <nav id="devices"></nav>
+  <section id="content"></section>
+  <aside id="info"></aside>
+</main>
+<footer id="foot"></footer>
+<script src="model.js"></script>
+<script src="console.js"></script>
+</body>
+</html>

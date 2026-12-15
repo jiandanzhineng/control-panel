@@ -2,7 +2,14 @@ const VALID_TRANSPORTS = new Set(['mqtt', 'serial', 'ble', 'remote', 'brand', 'b
 const agentControl = require('./agentControlService');
 
 const devices = new Map();
+const beforeControlChange = new Set();
 let connectionSequence = 0;
+
+function notifyBeforeControlChange(deviceId) {
+  for (const handler of beforeControlChange) {
+    try { handler(deviceId); } catch (_) {}
+  }
+}
 
 function createError(code, message) {
   const error = new Error(message);
@@ -47,14 +54,19 @@ function registerConnection(deviceId, type, adapter, details = {}) {
   const device = getOrCreateDevice(deviceId);
   const existing = device.connections.get(type);
   const sessionId = details.sessionId ?? adapter.sessionId ?? details.metadata?.sessionId ?? null;
-  const isNewSession = Boolean(existing && sessionId != null && existing.sessionId !== sessionId);
+  const isNewSession = Boolean(existing && (sessionId != null ? existing.sessionId !== sessionId :
+    type !== 'mqtt' && type !== 'remote' && existing.adapter !== adapter));
+  if (isNewSession && device.controlConnection === type) notifyBeforeControlChange(deviceId);
   const isNewConnection = !existing || isNewSession;
   const baseMetadata = isNewSession ? {} : (existing?.metadata || {});
+  const connectionSeq = isNewConnection ? ++connectionSequence : existing.connectionSeq;
   const connection = {
     type,
     adapter,
     sessionId: sessionId ?? (isNewSession ? null : existing?.sessionId ?? null),
-    connectionSeq: isNewConnection ? ++connectionSequence : existing.connectionSeq,
+    connectionSeq,
+    // Control epochs may change without a new physical connection. OTA uses only link evidence.
+    linkConnectionSeq: isNewConnection ? connectionSeq : existing.linkConnectionSeq,
     connectedAt: isNewConnection ? now : (existing?.connectedAt || now),
     lastActivity: now,
     firmwareVersion: details.firmwareVersion ?? (isNewSession ? null : existing?.firmwareVersion ?? null),
@@ -93,6 +105,7 @@ function unregisterConnection(deviceId, type, matcher = null) {
   if (device.controlConnection === type) {
     const fallback = [...device.connections.values()]
       .sort((left, right) => left.connectedAt - right.connectedAt)[0];
+    if (fallback) fallback.connectionSeq = ++connectionSequence;
     device.controlConnection = fallback?.type || null;
   }
   if (device.connections.size === 0) devices.delete(deviceId);
@@ -105,8 +118,18 @@ function setControlConnection(deviceId, type) {
   if (!device?.connections.has(type)) {
     throw createError('CONNECTION_NOT_AVAILABLE', `${type} connection is not online`);
   }
-  device.controlConnection = type;
+  if (device.controlConnection !== type) {
+    // Listeners may dispatch a stop while the old control connection still owns writes.
+    notifyBeforeControlChange(deviceId);
+    device.connections.get(type).connectionSeq = ++connectionSequence;
+    device.controlConnection = type;
+  }
   return getDeviceConnections(deviceId);
+}
+
+function onBeforeControlChange(handler) {
+  beforeControlChange.add(handler);
+  return () => beforeControlChange.delete(handler);
 }
 
 function getControlConnection(deviceId) {
@@ -115,7 +138,7 @@ function getControlConnection(deviceId) {
   return device.connections.get(device.controlConnection) || null;
 }
 
-function send(deviceId, message = {}) {
+function send(deviceId, message = {}, { wait = false } = {}) {
   const connection = getControlConnection(deviceId);
   if (!connection) {
     throw createError('DEVICE_OFFLINE', `Device ${deviceId} has no active connection`);
@@ -135,7 +158,8 @@ function send(deviceId, message = {}) {
 
   // Never retry on another transport: the command may have executed before a
   // transport reported an error.
-  const result = connection.adapter.send(outbound);
+  const result = wait && typeof connection.adapter.sendAndWait === 'function'
+    ? connection.adapter.sendAndWait(outbound) : connection.adapter.send(outbound);
   connection.lastActivity = Date.now();
   return {
     ok: true,
@@ -195,6 +219,7 @@ module.exports = {
   touchConnection,
   unregisterConnection,
   setControlConnection,
+  onBeforeControlChange,
   getControlConnection,
   getConnectionRecord,
   getConnectionSequence,

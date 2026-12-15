@@ -78,6 +78,7 @@ router.post('/start', async (req, res) => {
     // 主控端远程模式：本机起 HostRuntime 前先在被控端登记占用（被拒则不启动，失败可见）
     await occupyRemoteHostPlay(body);
     await require('../services/localAppProcessService').stopAll();
+    await require('../services/consoleHandoff').prepare();
     try { bridgeService.exitCurrent(); } catch (_) {}
     res.status(201).json(gameHost.start({
       gameId: body.gameId,

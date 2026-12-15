@@ -11,6 +11,7 @@ const zh = {
   nav: {
     home: '首页',
     devices: '设备管理',
+    freeConsole: '自由控制台',
     plays: '游戏库',
     remote: '远程连接',
     browser: '游戏站',

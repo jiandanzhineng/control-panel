@@ -38,6 +38,26 @@ describe('device transport routing', () => {
     firmwareOtaService.recordOtaStatus.mockClear();
   });
 
+  it('isolates console reports by active control epoch including fallback and adapter replacement', () => {
+    const add = (kind, data = {}) => deviceService.connectTransportDevice({
+      id: 'multi', name: 'Test', type: 'CUNZHI01', connectionType: kind, data,
+    }, { kind, send() {} });
+    const read = () => deviceService.getConsoleProperties('multi');
+    add('ble', { safe: 1 });
+    add('serial', { safe: 0 });
+    expect(read()).toEqual({ safe: 1 });
+    deviceConnections.setControlConnection('multi', 'serial');
+    expect(read()).toEqual({});
+    deviceService.handleTransportProperty('multi', 'safe', 1, 'ble');
+    expect(read()).toEqual({});
+    deviceService.handleTransportMessage('multi', { method: 'update', key: 'safe', value: 1 }, 'serial');
+    expect(read()).toEqual({ safe: 1 });
+    add('serial');
+    expect(read()).toEqual({});
+    deviceConnections.unregisterConnection('multi', 'serial');
+    expect(read()).toEqual({});
+  });
+
   it('routes an existing device operation through its connected BLE transport', () => {
     const sent = [];
     deviceService.connectTransportDevice({

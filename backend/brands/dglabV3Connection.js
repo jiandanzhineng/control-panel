@@ -22,26 +22,28 @@ class DGLabV3Connection {
     return this;
   }
 
-  _write(bytes) {
+  async _write(bytes) {
     if (typeof this._transportSend !== 'function') throw new Error('郊狼 3.0 传输未就绪');
-    return this._transportSend({
+    const result = await this._transportSend({
       value: bytes,
       write: dglabV3.V3_UUIDS.write,
     });
+    if (result === false || result?.ok === false) throw new Error('郊狼 3.0 传输拒绝写入');
   }
 
   _tick() {
     const idle = this._ab.a === 0 && this._ab.b === 0;
     this._idleTicks = idle ? this._idleTicks + 1 : 0;
-    Promise.resolve(this._write(dglabV3.nextB0(this._ab))).catch(() => {});
     if (idle && this._idleTicks >= 3) this._stopLoop();
+    return this._write(dglabV3.nextB0(this._ab));
   }
 
   _ensureLoop() {
-    if (this._timer) return;
+    if (this._timer != null) return;
     this._idleTicks = 0;
-    this._timer = this._timers.setInterval(() => this._tick(), this._intervalMs);
-    this._tick();
+    this._timer = this._timers.setInterval(() => {
+      this._tick().catch(error => this._statusCb?.('error', { error: error?.message || String(error) }));
+    }, this._intervalMs);
   }
 
   _stopLoop() {
@@ -52,15 +54,17 @@ class DGLabV3Connection {
   async start() {
     await this._write(dglabV3.packBf());
     this._ensureLoop();
+    try { await this._tick(); } catch (error) {
+      this._stopLoop();
+      throw error;
+    }
     return this;
   }
 
   send(brandCommand) {
     this._ab = dglabV3.applyCommand(this._ab, brandCommand);
-    const running = !!this._timer;
     this._ensureLoop();
-    if (running) this._tick();
-    return Promise.resolve();
+    return this._tick();
   }
 
   disconnect() {

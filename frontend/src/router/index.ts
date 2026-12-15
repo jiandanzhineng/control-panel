@@ -25,6 +25,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/home' },
   { path: '/home', name: 'home', component: HomeView, meta: { titleKey: 'nav.home' } },
   { path: '/devices', name: 'devices', component: DevicesView, meta: { titleKey: 'nav.devices' } },
+  { path: '/free-console', name: 'free_console', component: () => import('../views/FreeConsoleView.vue'), meta: { titleKey: 'nav.freeConsole' } },
   // 品牌设备已并入设备管理页的「品牌设备」标签
   { path: '/brands', redirect: '/devices' },
   {

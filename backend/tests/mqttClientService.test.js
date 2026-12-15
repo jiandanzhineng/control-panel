@@ -89,6 +89,19 @@ describe('mqttClientService', () => {
     );
   });
 
+  it('publishAndWait waits for the MQTT callback and propagates callback failures', async () => {
+    initConnectedClient();
+    let done;
+    client.publish.mockImplementation((_topic, _payload, _options, callback) => { done = callback; });
+    const expected = expect(mqttClientService.publishAndWait('/drecv/dev02', { method: 'stop' }))
+      .rejects.toThrow('socket dropped');
+    done(new Error('socket dropped'));
+    await expected;
+    const confirmed = mqttClientService.publishAndWait('/drecv/dev02', { method: 'stop' });
+    done(null);
+    await expect(confirmed).resolves.toBeUndefined();
+  });
+
   it('records sync publish failures with full outbound context', () => {
     initConnectedClient();
     client.publish.mockImplementation(() => {

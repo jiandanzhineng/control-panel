@@ -150,6 +150,11 @@ function hasActiveOta(deviceId) {
   return getActiveOtaTransport(deviceId) !== null;
 }
 
+function hasAnyActiveOta() {
+  return bleJobs.size > 0 || pendingRebootConfirmations.size > 0
+    || [...activeRemoteOtas.keys()].some(isRemoteOtaActive);
+}
+
 function checkOtaAvailable(deviceId) {
   if (hasActiveOta(deviceId)) {
     throw createServiceError('OTA_ALREADY_IN_PROGRESS', '该设备正在进行固件升级', 409);
@@ -170,11 +175,13 @@ async function updateDeviceToLatest(device, options = {}) {
   }
   checkOtaAvailable(device.id);
   const manifest = await fetchLatestManifest();
+  await require('./consoleHandoff').prepare({ firmware: true });
   return updateDeviceToLatestFromManifest(device, manifest, options);
 }
 
 async function updateDevicesToLatest(devices = [], options = {}) {
   const manifest = await fetchLatestManifest();
+  await require('./consoleHandoff').prepare({ firmware: true });
   const results = devices.map((device) => {
     try {
       const result = updateDeviceToLatestFromManifest(device, manifest, options);
@@ -433,13 +440,15 @@ function clearPendingReboot(deviceId) {
   return existing;
 }
 
+const linkSeq = record => record?.linkConnectionSeq ?? record?.connectionSeq;
+
 function snapshotDeviceConnections(deviceId) {
   const map = new Map();
   for (const record of deviceConnections.listConnectionRecords(deviceId)) {
     map.set(record.type, {
       record,
       sessionId: record.sessionId ?? null,
-      connectionSeq: record.connectionSeq ?? 0,
+      connectionSeq: linkSeq(record) ?? 0,
     });
   }
   return map;
@@ -450,9 +459,9 @@ function isSameBleSession(target, { connectionType, sessionId, connection }) {
   if (target.previousSessionId != null && sessionId != null && sessionId === target.previousSessionId) return true;
   if (connection && target.previousConnection && connection === target.previousConnection) return true;
   if (
-    connection?.connectionSeq != null
+    linkSeq(connection) != null
     && target.previousConnectionSeq != null
-    && connection.connectionSeq === target.previousConnectionSeq
+    && linkSeq(connection) === target.previousConnectionSeq
   ) {
     return true;
   }
@@ -466,7 +475,7 @@ function isOldBleStillActive(target) {
 
 function beginFinishObserver(job) {
   const previousSessionId = job.connection?.sessionId ?? job.connection?.metadata?.sessionId ?? null;
-  const previousConnectionSeq = job.connection?.connectionSeq ?? null;
+  const previousConnectionSeq = linkSeq(job.connection) ?? null;
   const baselineConnectionSeq = deviceConnections.getConnectionSequence?.() ?? 0;
   const oldBleDisconnected = !deviceConnections.listConnectionRecords(job.id).includes(job.connection);
   const observer = {
@@ -510,13 +519,13 @@ function hasFreshRebootEvidence(pending, info, eventKind, reported) {
 
   if (connectionType === 'ble') {
     if (isSameBleSession(pending, info)) return false;
-    if (connection && Number.isFinite(connection.connectionSeq)) {
-      return connection.connectionSeq > pending.baselineConnectionSeq;
+    if (Number.isFinite(linkSeq(connection))) {
+      return linkSeq(connection) > pending.baselineConnectionSeq;
     }
     if (sessionId != null && sessionId !== pending.previousSessionId) return true;
     if (info.isNewConnection === true || info.freshSession === true || info.bootEvidence === true) return true;
-    if (effectiveConn && Number.isFinite(effectiveConn.connectionSeq)) {
-      return effectiveConn.connectionSeq > pending.baselineConnectionSeq;
+    if (Number.isFinite(linkSeq(effectiveConn))) {
+      return linkSeq(effectiveConn) > pending.baselineConnectionSeq;
     }
     return eventKind === 'connected' && !oldBleStillActive;
   }
@@ -529,7 +538,7 @@ function hasFreshRebootEvidence(pending, info, eventKind, reported) {
     return true;
   }
   const nonBleBaselineSeq = pending.postDisconnectConnectionSeq ?? pending.baselineConnectionSeq;
-  if (effectiveConn && Number.isFinite(effectiveConn.connectionSeq) && effectiveConn.connectionSeq > nonBleBaselineSeq) {
+  if (Number.isFinite(linkSeq(effectiveConn)) && linkSeq(effectiveConn) > nonBleBaselineSeq) {
     return true;
   }
   // Dual-mode devices (Wi-Fi/MQTT + BLE) reconnecting within DEVICE_OFFLINE_TIMEOUT reuse the
@@ -650,10 +659,10 @@ function enterAwaitingReboot(job, result = {}) {
       if (!record.firmwareVersion) continue;
       if (record.type === 'ble') {
         if (isSameBleSession(pending, { connectionType: 'ble', sessionId: record.sessionId, connection: record })) continue;
-        if (!Number.isFinite(record.connectionSeq) || record.connectionSeq <= pending.baselineConnectionSeq) continue;
+        if (!Number.isFinite(linkSeq(record)) || linkSeq(record) <= pending.baselineConnectionSeq) continue;
       } else {
         if (!pending.oldBleDisconnected || pending.postDisconnectConnectionSeq == null) continue;
-        if (!Number.isFinite(record.connectionSeq) || record.connectionSeq <= pending.postDisconnectConnectionSeq) continue;
+        if (!Number.isFinite(linkSeq(record)) || linkSeq(record) <= pending.postDisconnectConnectionSeq) continue;
       }
       settlePendingReboot(job.id, {
         connectionType: record.type,
@@ -1080,6 +1089,7 @@ module.exports = {
   setRebootConfirmTimeoutMs,
   resetForTests,
   hasActiveOta,
+  hasAnyActiveOta,
   getActiveOtaTransport,
   MAX_BLE_FIRMWARE_BYTES,
   DEFAULT_REBOOT_CONFIRM_TIMEOUT_MS,
