@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -207,6 +208,8 @@ func (a *App) deletePayoutRecord(ctx context.Context, id int64) error {
 // setGameOwner 指定 game_id 的归属作者。作者邮箱必须已经存在于 identities
 // （即该账号至少登录过一次投稿平台），否则无法定位到账号中心的用户 ID。
 func (a *App) setGameOwner(ctx context.Context, gameID, email, authorName, operator string) (assignedOwner, error) {
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
 	if gameID == "" {
 		return assignedOwner{}, errors.New("game id is required")
 	}
@@ -217,7 +220,7 @@ func (a *App) setGameOwner(ctx context.Context, gameID, email, authorName, opera
 	email = strings.TrimSpace(email)
 	var authorID, authorEmail, phoneMasked string
 	err := a.db.QueryRowContext(ctx, `SELECT id,COALESCE(email,''),phone_masked FROM identities WHERE id = ? OR email = ? ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1`, email, normalizeEmail(email), email).Scan(&authorID, &authorEmail, &phoneMasked)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || authorID == reviewActor {
 		return assignedOwner{}, errGameOwnerEmailMissing
 	}
 	if err != nil {
@@ -231,7 +234,11 @@ func (a *App) setGameOwner(ctx context.Context, gameID, email, authorName, opera
 		gameID, authorID, authorName, operator, now); err != nil {
 		return assignedOwner{}, err
 	}
-	return assignedOwner{GameID: gameID, AuthorID: authorID, AuthorName: authorName, Email: authorEmail, PhoneMasked: phoneMasked, SetBy: operator, SetAt: now}, nil
+	owner := assignedOwner{GameID: gameID, AuthorID: authorID, AuthorName: authorName, Email: authorEmail, PhoneMasked: phoneMasked, SetBy: operator, SetAt: now}
+	if err := a.rebuildRegistry(ctx); err != nil {
+		return owner, fmt.Errorf("归属已保存，但公开目录刷新失败；请重建 registry: %w", err)
+	}
+	return owner, nil
 }
 
 // errGameOwnerEmailMissing 表示指定归属时给的邮箱还没有在投稿平台登录过。

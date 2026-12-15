@@ -65,4 +65,16 @@ async function setItemAsync(key, value) {
   }
 }
 
-module.exports = { getItem, setItem, setItemAsync }
+function setItemAtomic(key, value) {
+  ensureDataDir()
+  const target = getFilePathForKey(key)
+  const temporaryPath = `${target}.${randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(temporaryPath, JSON.stringify(value), { flag: 'wx' })
+    fs.renameSync(temporaryPath, target)
+  } finally {
+    fs.rmSync(temporaryPath, { force: true })
+  }
+}
+
+module.exports = { getItem, setItem, setItemAsync, setItemAtomic }

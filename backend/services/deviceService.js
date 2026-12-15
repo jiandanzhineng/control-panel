@@ -15,6 +15,23 @@ const firmwareOtaService = require('./firmwareOtaService');
 const eventBus = require('./eventBus');
 
 const SAVE_DELAY_MS = 1000;
+// device.data 保留跨连接的历史值；游戏基线只能使用本次连接实际收到的字段。
+const reportedKeys = new WeakMap();
+// Device data is merged across links. Console writes must only rely on
+// telemetry actually received on the current control epoch.
+const controlReports = new WeakMap();
+function getConsoleProperties(deviceId) {
+  const device = getDeviceById(deviceId);
+  const report = controlReports.get(device);
+  const active = deviceConnections.getControlConnection(deviceId);
+  return active && report?.epoch === active.connectionSeq ? { ...report.data } : {};
+}
+function getReportedProperties(deviceId) {
+  const device = getDeviceById(deviceId);
+  if (!device?.connected) return {};
+  const keys = reportedKeys.get(device);
+  return keys ? Object.fromEntries(Array.from(keys, (key) => [key, device.data[key]])) : {};
+}
 let saveTimer = null;
 let savePending = false;
 let savePromise = null;
@@ -129,7 +146,7 @@ async function clearAllDevices() {
   emitDeviceListChange('cleared');
 }
 
-function updateDeviceData(deviceId, data) {
+function updateDeviceData(deviceId, data, source) {
   const device = getDeviceById(deviceId);
   if (!device) return;
 
@@ -138,6 +155,17 @@ function updateDeviceData(deviceId, data) {
   let changed = false;
 
   const incoming = data || {};
+  if (source) {
+    const active = deviceConnections.getControlConnection(deviceId);
+    if (active && active.type === source) {
+      let report = controlReports.get(device);
+      if (report?.epoch !== active.connectionSeq) {
+        report = { epoch: active.connectionSeq, data: Object.create(null) };
+        controlReports.set(device, report);
+      }
+      Object.assign(report.data, incoming);
+    }
+  }
   for (const [key, newVal] of Object.entries(incoming)) {
     const oldVal = prevData[key];
     if (!deepEqual(oldVal, newVal)) {
@@ -150,6 +178,11 @@ function updateDeviceData(deviceId, data) {
   device.data = { ...prevData, ...incoming };
   device.lastReport = Date.now();
   refreshDeviceRuntimeState(device);
+  if (device.connected) {
+    const keys = reportedKeys.get(device) || new Set();
+    for (const key of Object.keys(incoming)) keys.add(key);
+    reportedKeys.set(device, keys);
+  }
   scheduleSaveDevices();
 
   // 若有差异则触发回调
@@ -274,6 +307,7 @@ function refreshDeviceRuntimeState(device) {
   if (!device) return;
   const runtime = deviceConnections.getDeviceConnections(device.id);
   device.connected = runtime.connections.length > 0;
+  if (!device.connected) reportedKeys.delete(device);
   // Compatibility for current BLE/front-end callers; new code uses
   // controlConnection and connections from toApiDevice().
   device.connectionType = runtime.controlConnection;
@@ -422,6 +456,7 @@ async function handleDeviceMessage(message) {
     }, {
       kind: 'mqtt',
       send: (outbound) => mqttClient.publish(`/drecv/${deviceId}`, outbound),
+      sendAndWait: mqttClient.publishAndWait && ((outbound) => mqttClient.publishAndWait(`/drecv/${deviceId}`, outbound)),
     });
     handleTransportMessage(deviceId, payloadObj, 'mqtt');
   } catch (error) {
@@ -481,8 +516,9 @@ function sendDeviceMessage(id, message = {}) {
 }
 
 async function sendDeviceMessageAndWait(id, message = {}) {
-  const result = deviceConnections.send(id, message || {});
-  await Promise.resolve(result.result);
+  const result = deviceConnections.send(id, message || {}, { wait: true });
+  const outcome = await result.result;
+  if (outcome === false || outcome?.ok === false) throw new Error('设备传输拒绝写入');
   if (result.connectionType === 'mqtt') result.topic = `/drecv/${id}`;
   delete result.result;
   return result;
@@ -556,13 +592,18 @@ function connectTransportDevice(deviceData, transport) {
     device = getDeviceById(deviceData.id);
   }
 
+  const sessionId = deviceData.sessionId ?? transport.sessionId ?? deviceData.transportMetadata?.sessionId ?? null;
+  const previousRecord = deviceConnections.getConnectionRecord?.(device.id, kind) || null;
   deviceConnections.registerConnection(device.id, kind, transport, {
     firmwareVersion: deviceData.firmwareVersion,
+    sessionId,
     metadata: {
       ...(deviceData.transportMetadata || {}),
       ...(deviceData.portPath ? { portPath: deviceData.portPath } : {}),
       ...(deviceData.browserDeviceId ? { browserDeviceId: deviceData.browserDeviceId } : {}),
       ...(deviceData.legacyIdentity !== undefined ? { legacyIdentity: !!deviceData.legacyIdentity } : {}),
+      ...(deviceData.otaSupported !== undefined ? { otaSupported: !!deviceData.otaSupported } : {}),
+      ...(sessionId != null ? { sessionId } : {}),
     },
   });
   device.name = deviceData.name || device.name;
@@ -571,24 +612,42 @@ function connectTransportDevice(deviceData, transport) {
   }
   device.lastReport = Date.now();
   refreshDeviceRuntimeState(device);
-  updateDeviceData(device.id, deviceData.data || {});
+  const registeredConnection = deviceConnections.getConnectionRecord?.(device.id, kind) || null;
+  const isNewConnection = Boolean(
+    registeredConnection
+    && (!previousRecord || previousRecord.linkConnectionSeq !== registeredConnection.linkConnectionSeq),
+  );
+  if (device.type === 'SK02' && isNewConnection && device.data) {
+    delete device.data.game_guard;
+    delete device.data.lock_ttl;
+  }
+  updateDeviceData(device.id, deviceData.data || {}, kind);
+  firmwareOtaService.handleDeviceConnected?.(device.id, {
+    connectionType: kind,
+    sessionId,
+    firmwareVersion: deviceData.firmwareVersion ?? deviceData.data?.ver ?? null,
+    connection: registeredConnection,
+    isNewConnection,
+  });
   if (previousFingerprint !== deviceConnectionFingerprint(device.id)) {
     emitDeviceListChange('connected', device.id);
   }
   return toApiDevice(device);
 }
 
-function handleTransportProperty(deviceId, key, value, connectionType) {
+function handleTransportProperty(deviceId, key, value, connectionType, options = {}) {
   const device = getDeviceById(deviceId);
-  if (!device || !deviceConnections.hasConnection(deviceId, connectionType)) return false;
-  deviceConnections.touchConnection(deviceId, connectionType);
-  updateDeviceData(deviceId, { [key]: value });
+  const matcher = options && (options.sessionId != null || options.adapter) ? options : null;
+  if (!device || !deviceConnections.hasConnection(deviceId, connectionType, matcher)) return false;
+  if (!deviceConnections.touchConnection(deviceId, connectionType, matcher || {})) return false;
+  updateDeviceData(deviceId, { [key]: value }, connectionType);
   return true;
 }
 
-function handleTransportMessage(deviceId, payload, connectionType) {
+function handleTransportMessage(deviceId, payload, connectionType, options = {}) {
   const device = getDeviceById(deviceId);
-  if (!device || !deviceConnections.hasConnection(deviceId, connectionType)
+  const matcher = options && (options.sessionId != null || options.adapter) ? options : null;
+  if (!device || !deviceConnections.hasConnection(deviceId, connectionType, matcher)
       || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return false;
   }
@@ -601,16 +660,25 @@ function handleTransportMessage(deviceId, payload, connectionType) {
     const update = { ...payload };
     delete update.method;
     if (typeof update.key === 'string' && Object.prototype.hasOwnProperty.call(update, 'value')) {
-      updateDeviceData(deviceId, { [update.key]: update.value });
+      updateDeviceData(deviceId, { [update.key]: update.value }, connectionType);
     } else {
-      updateDeviceData(deviceId, update);
+      updateDeviceData(deviceId, update, connectionType);
     }
   } else if (payload.method === 'ota_status') {
-    firmwareOtaService.recordOtaStatus(deviceId, payload);
+    firmwareOtaService.recordOtaStatus(deviceId, payload, { sourceTransport: connectionType });
   }
   deviceConnections.touchConnection(deviceId, connectionType, {
+    ...(matcher || {}),
     firmwareVersion: payload.ver,
   });
+  if (payload.ver !== undefined && payload.ver !== null && payload.ver !== '') {
+    firmwareOtaService.handleDeviceVersionReport?.(deviceId, {
+      connectionType,
+      sessionId: options?.sessionId ?? null,
+      firmwareVersion: String(payload.ver),
+      connection: deviceConnections.getConnectionRecord?.(deviceId, connectionType) || null,
+    });
+  }
   device.lastReport = Date.now();
   refreshDeviceRuntimeState(device);
   scheduleSaveDevices();
@@ -619,10 +687,19 @@ function handleTransportMessage(deviceId, payload, connectionType) {
   return true;
 }
 
-function disconnectTransportDevice(deviceId, connectionType) {
+function disconnectTransportDevice(deviceId, connectionType, options = {}) {
   const device = getDeviceById(deviceId);
-  const removed = deviceConnections.unregisterConnection(deviceId, connectionType);
+  const matcher = options && (options.sessionId != null || options.adapter || typeof options.send === 'function')
+    ? options
+    : null;
+  const previousRecord = deviceConnections.getConnectionRecord?.(deviceId, connectionType) || null;
+  const removed = deviceConnections.unregisterConnection(deviceId, connectionType, matcher);
   if (!device || !removed) return false;
+  firmwareOtaService.handleDeviceDisconnected?.(deviceId, {
+    connectionType,
+    sessionId: previousRecord?.sessionId ?? options?.sessionId ?? null,
+    connection: previousRecord,
+  });
   refreshDeviceRuntimeState(device);
   device.lastReport = Date.now();
   saveDevices();
@@ -641,6 +718,12 @@ function setControlConnection(deviceId, connectionType) {
   if (!device) {
     const error = new Error('设备不存在');
     error.code = 'DEVICE_NOT_FOUND';
+    throw error;
+  }
+  const activeTransport = firmwareOtaService.getActiveOtaTransport?.(deviceId);
+  if (activeTransport && activeTransport !== connectionType) {
+    const error = new Error('该设备正在进行固件升级，无法切换控制通道');
+    error.code = 'OTA_ALREADY_IN_PROGRESS';
     throw error;
   }
   deviceConnections.setControlConnection(deviceId, connectionType);
@@ -708,6 +791,14 @@ function _interceptVirtualWrite(deviceId, message) {
   return true;
 }
 
+function requireGameGuard(device, message) {
+  if (device.type !== 'SK02' || !message.game_guard) return;
+  if (device.connected === false || ![0, 1].includes(device.data?.game_guard) ||
+      !Number.isInteger(device.data?.lock_ttl)) {
+    throw new Error('SK02 未上报失联释放能力，请检查设备固件');
+  }
+}
+
 function invokeDeviceCapability(deviceId, capabilityKey, actionName, input = {}) {
   const device = getDeviceById(deviceId);
   if (!device) {
@@ -717,6 +808,7 @@ function invokeDeviceCapability(deviceId, capabilityKey, actionName, input = {})
   }
   const deviceType = deviceRegistry.getDeviceType(device.type);
   deviceType.invokeCapability(deviceId, capabilityKey, actionName, input || {}, (id, message) => {
+    requireGameGuard(device, message);
     if (_interceptVirtualWrite(id, message)) return message;
     return sendDeviceMessage(id, message);
   });
@@ -733,6 +825,7 @@ async function invokeDeviceCapabilityAndWait(deviceId, capabilityKey, actionName
   const pending = [];
   const deviceType = deviceRegistry.getDeviceType(device.type);
   deviceType.invokeCapability(deviceId, capabilityKey, actionName, input || {}, (id, message) => {
+    requireGameGuard(device, message);
     if (_interceptVirtualWrite(id, message)) return message;
     pending.push(sendDeviceMessageAndWait(id, message));
     return message;
@@ -767,6 +860,16 @@ async function invokeDeviceCloseAndWait(deviceId) {
   return command;
 }
 
+const EXECUTION_STOP_CAPABILITIES = ['shock', 'strength', 'vibration', 'suction', 'motors', 'estim', 'pump'];
+
+function resolveExecutionStop(deviceType) {
+  const capabilities = EXECUTION_STOP_CAPABILITIES.filter((key) => deviceType.hasCapability(key));
+  return {
+    eligible: capabilities.length > 0 || Boolean(deviceType.executionStop),
+    capabilities,
+  };
+}
+
 function stopExecutionDevice(deviceId) {
   const device = getDeviceById(deviceId);
   if (!device) {
@@ -776,8 +879,8 @@ function stopExecutionDevice(deviceId) {
   }
 
   const deviceType = deviceRegistry.getDeviceType(device.type);
-  const capabilities = ['shock', 'strength', 'vibration', 'suction', 'motors', 'estim', 'pump'].filter((key) => deviceType.hasCapability(key));
-  if (capabilities.length === 0) {
+  const { eligible, capabilities } = resolveExecutionStop(deviceType);
+  if (!eligible) {
     return {
       deviceId,
       eligible: false,
@@ -813,8 +916,8 @@ async function stopExecutionDeviceAndWait(deviceId) {
   }
 
   const deviceType = deviceRegistry.getDeviceType(device.type);
-  const capabilities = ['shock', 'strength', 'vibration', 'suction', 'motors', 'estim', 'pump'].filter((key) => deviceType.hasCapability(key));
-  if (capabilities.length === 0) {
+  const { eligible, capabilities } = resolveExecutionStop(deviceType);
+  if (!eligible) {
     return {
       deviceId,
       eligible: false,
@@ -916,6 +1019,8 @@ module.exports = {
   getStateSnapshot,
   // Getter 对应
   getDeviceById,
+  getReportedProperties,
+  getConsoleProperties,
   connectedDevices,
   disconnectedDevices,
   // Actions 对应

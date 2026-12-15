@@ -25,9 +25,49 @@ const remoteSessionService = require('./services/remoteSessionService');
 const { remoteSessionFilter } = require('./middleware/remoteSessionFilter');
 const { agentRequestFilter } = require('./middleware/agentRequestFilter');
 const gameHostService = require('./game-runtime/gameHostService');
+const deviceConnections = require('./services/deviceConnectionService');
+const firmwareOta = require('./services/firmwareOtaService');
+const virtualDevices = require('./services/virtualDeviceService');
+const playCarrierBus = require('./services/playCarrierBus');
+const { createFreeConsole } = require('./services/freeConsoleService');
+const { installElectronFreeConsoleAccess } = require('./middleware/freeConsoleAccess');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+const freeConsole = createFreeConsole({
+  devices: deviceService, connections: deviceConnections, bridge: bridgeService,
+  isVirtual: virtualDevices.isVirtualDevice,
+  isPortBusy(target) {
+    const port = deviceConnections.getControlConnection(target.id)?.metadata?.portPath;
+    return target.connectionType === 'serial' && Boolean(port && serialConnectionService.isFirmwarePortLocked?.(port));
+  },
+  getLock() {
+    if (remoteSessionService.state || remoteGameService.session || remoteProjectionService.session) return 'remote-session';
+    if (gameHostService.session || bridgeService.getActiveSessions?.().length) return 'game-active';
+    if (serialConnectionService.hasFirmwarePortLocks?.() || firmwareOta.hasAnyActiveOta()) return 'firmware-update';
+    return null;
+  },
+  onStopFailure(target, error) {
+    logger.error('Free console stop unconfirmed', { deviceId: target.id, error: error?.message });
+  },
+});
+require('./services/consoleHandoff').bind(freeConsole);
+deviceConnections.onBeforeControlChange(freeConsole.beforeControlChange);
+deviceService.onDeviceListChange?.(freeConsole.sweep);
+playCarrierBus.onPlayCarrierChange(event => { if (event.action === 'start') freeConsole.sweep(); });
+eventBus.subscribe(event => {
+  if (event.type === 'session.mode' || event.type === 'client.route' || event.type === 'client.window') {
+    if ((event.type === 'client.route' && !/^\/free-console(?:[/?#]|$)/.test(event.path))
+      || (event.type === 'client.window' && (!event.visible || event.minimized))) freeConsole.suspend();
+    else freeConsole.sweep();
+  }
+});
+if (process.versions.electron && process.type === 'browser') {
+  installElectronFreeConsoleAccess(require('electron'));
+}
+// Own parser and trust gate: ordinary API CORS, grants and agent leases do not apply here.
+app.use('/api/free-console', require('./routes/freeConsole')(freeConsole));
 
 app.use(cors({
   origin(origin, callback) {
@@ -69,6 +109,7 @@ let backendShutdownPromise = null;
 
 function startRuntimeServices() {
   if (runtimeServicesStartPromise) return runtimeServicesStartPromise;
+  runtimeServicesStopPromise = null;
 
   runtimeServicesStartPromise = Promise.all([
     mqttService.start()
@@ -125,9 +166,7 @@ function stopRuntimeServices() {
     ]);
     runtimeServicesStartPromise = null;
     return { mqtt, mdns, serial };
-  })().finally(() => {
-    runtimeServicesStopPromise = null;
-  });
+  })();
 
   return runtimeServicesStopPromise;
 }
@@ -149,6 +188,7 @@ function shutdownBackend(reason = 'backend-shutdown', {
   if (backendShutdownPromise) return backendShutdownPromise;
 
   backendShutdownPromise = (async () => {
+    await freeConsole.shutdown();
     await deviceWatchdogService.shutdown(reason);
     await localAppProcessService.stopAll().catch(() => ({ ok: false }));
     await remoteSessionService.shutdown();
@@ -196,6 +236,9 @@ app.use('/bridge-api', requireInternalBridgeAccess, express.static(path.join(__d
 app.use('/games/proxy', require('./routes/gameProxy'));
 app.use('/games/cache', express.static(gameCacheService.getCacheRoot()));
 app.use('/games', express.static(gameService.getGameRoot()));
+if (!process.env.BACKEND_GAMES_DIR) {
+  app.use('/games/surge-edging', express.static(gameService.bundledRenderer));
+}
 
 // Routes
 // 主控端远程模式过滤：设备接口只返回本会话投影来的设备、本机专属接口 423（不在远程模式时直接放行）
@@ -250,6 +293,7 @@ bridgeService.init(server);
 // 「语音开始」WS 与 /bridge 共用同一 server：各自 noServer，在 upgrade 里按路径分发
 voiceTriggerWs.init(server);
 server.on('listening', () => {
+  freeConsole.enable();
   startRuntimeServices();
 });
 server.on('close', () => {
@@ -292,6 +336,10 @@ if (require.main === module) {
 module.exports = app;
 module.exports.server = server;
 module.exports.startRuntimeServices = startRuntimeServices;
-module.exports.stopRuntimeServices = stopRuntimeServices;
+// A close event may already be draining the console and watchdog. External
+// cleanup must join that sequence, not close the transports ahead of it.
+module.exports.stopRuntimeServices = () => backendShutdownPromise
+  ? backendShutdownPromise.then(() => runtimeServicesStopPromise)
+  : stopRuntimeServices();
 module.exports.shutdownBackend = shutdownBackend;
 module.exports.BRIDGE_INTERNAL_HEADER = BRIDGE_INTERNAL_HEADER;

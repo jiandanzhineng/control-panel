@@ -11,6 +11,18 @@ export const FRIENDLY_ERROR_KEYS: Record<string, string> = {
   CONTROL_EXPIRED: 'remoteSession.errors.expired',
   PLAY_PREEMPTED: 'remoteSession.errors.playPreempted',
   PLAY_OCCUPANCY_RELEASED: 'remoteSession.errors.occupancyReleased',
+  BLE_OTA_DEVICE_MISMATCH: 'firmware.deviceMismatch',
+  REMOTE_HOST_GAME: 'remoteHostRun.mustRunRemote',
+  GAME_RELEASE_CHANGED: 'playConfig.releaseChanged',
+  GAME_RELEASE_ROLLED_BACK: 'playConfig.releaseRolledBack',
+  GAME_RELEASE_BUSY: 'playConfig.releaseBusy',
+  GAME_RELEASE_CONFLICT: 'playConfig.releaseConflict',
+  GAME_PERMISSION_CONSENT_REQUIRED: 'playConfig.permissionConsent',
+  GAME_AUTO_UPDATE_NOT_ALLOWED: 'playConfig.autoUpdateNotAllowed',
+  GAME_CACHE_NOT_CACHEABLE: 'playConfig.packageNotOffered',
+  GAME_CACHE_UNAVAILABLE: 'playConfig.cacheUnavailable',
+  GAME_RUNTIME_INCOMPATIBLE: 'playConfig.runtimeIncompatible',
+  GAME_CORE_INVALID: 'playConfig.coreInvalid',
 }
 
 /** 读取错误对象上的后端错误码（空字符串视作没有） */

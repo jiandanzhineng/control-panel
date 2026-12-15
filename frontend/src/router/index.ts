@@ -8,6 +8,7 @@ const PlayConfigView = () => import('../views/PlayConfigView.vue');
 const GameCurrentView = () => import('../views/GameCurrentView.vue');
 const GameRuntimeView = () => import('../views/GameRuntimeView.vue');
 const RemoteGameWorkspaceView = () => import('../views/RemoteGameWorkspaceView.vue');
+const RemoteHostRuntimeView = () => import('../views/RemoteHostRuntimeView.vue');
 const RemoteSessionView = () => import('../views/RemoteSessionView.vue');
 const PluginRunView = () => import('../views/PluginRunView.vue');
 const BrowserView = () => import('../views/BrowserView.vue');
@@ -24,6 +25,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/home' },
   { path: '/home', name: 'home', component: HomeView, meta: { titleKey: 'nav.home' } },
   { path: '/devices', name: 'devices', component: DevicesView, meta: { titleKey: 'nav.devices' } },
+  { path: '/free-console', name: 'free_console', component: () => import('../views/FreeConsoleView.vue'), meta: { titleKey: 'nav.freeConsole' } },
   // 品牌设备已并入设备管理页的「品牌设备」标签
   { path: '/brands', redirect: '/devices' },
   {
@@ -49,6 +51,7 @@ const routes: RouteRecordRaw[] = [
   // 运行态（全屏覆盖层，靠「启动」进入、「停止」退出，不进侧边栏）
   { path: '/plays/game/current', name: 'game_current', component: GameCurrentView, meta: { titleKey: 'gameRun.title' } },
   { path: '/plays/game/runtime', name: 'game_runtime', component: GameRuntimeView, meta: { titleKey: 'gameRun.title' } },
+  { path: '/plays/game/remote-runtime', name: 'game_remote_runtime', component: RemoteHostRuntimeView, meta: { titleKey: 'gameRun.title' } },
   { path: '/remote-game', name: 'remote_game', component: RemoteGameWorkspaceView, meta: { titleKey: 'remoteGame.title' } },
   { path: '/remote', name: 'remote_session', component: RemoteSessionView, meta: { titleKey: 'nav.remote' } },
   { path: '/plays/plugin/:id/run', name: 'plugin_run', component: PluginRunView, meta: { titleKey: 'pluginRun.title' } },

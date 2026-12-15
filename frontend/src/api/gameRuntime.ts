@@ -1,5 +1,9 @@
+import type { ReleaseIdentity } from '../play/gameCatalog'
+
 export interface GameRuntimeSnapshot {
   version?: string
+  packageSha256?: string | null
+  release?: ReleaseIdentity
   gameId?: string
   title?: string
   running?: boolean
@@ -34,6 +38,8 @@ export interface GameRuntimeStatus {
   runtimeMode?: string | null
   sessionId?: string
   gameId?: string
+  gamePath?: string
+  release?: ReleaseIdentity
   snapshot?: GameRuntimeSnapshot | null
 }
 
@@ -57,6 +63,10 @@ export const getGameRuntimeStatus = () => request('/status') as Promise<GameRunt
 
 export const startGameRuntime = (body: {
   gameId: string
+  gamePath?: string
+  version?: string
+  packageSha256?: string
+  release?: ReleaseIdentity
   deviceMap?: Record<string, string[]>
   params?: Record<string, unknown>
 }) => request('/start', body)

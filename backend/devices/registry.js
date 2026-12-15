@@ -57,6 +57,25 @@ const registeredTypes = [
   }),
 
   new BaseDeviceType({
+    type: 'SK02',
+    name: 'SK02 失联释放',
+    capabilities: {
+      lock: {
+        actions: {
+          setOpen: (ctx, { open }) => {
+            if (open === true) return ctx.writeProps({ open: 1 });
+            if (open !== false) throw new Error('SK02 requires an explicit boolean');
+            // No fallback to open=0: legacy firmware has no physical timeout release.
+            return ctx.writeProps({ game_guard: 1 });
+          },
+          gameAlive: (ctx) => ctx.writeProps({ game_guard: 2 }),
+        },
+      },
+    },
+    close: (ctx) => ctx.writeProps({ open: 1 }),
+  }),
+
+  new BaseDeviceType({
     type: 'ZIDONGSUO',
     name: '自动锁',
     // buttonInput：锁体按键上报 key_clicked，作为玩法「设备按键开始」的触发源
@@ -135,6 +154,21 @@ const registeredTypes = [
         capability: 'attitude', action: 'endMagCalibration', input: {},
       },
     ],
+    close: (ctx) => ctx.writeProps({ report_delay_ms: 200 }),
+  }),
+
+  new BaseDeviceType({
+    type: 'RT01',
+    name: '负压气动控制器',
+    capabilities: ['sphincterPressure', 'buttonInput'],
+    executionStop: true,
+    close: (ctx) => ctx.writeProps({ motor: 0, target_pressure: 0, deflate: 0 }),
+  }),
+
+  new BaseDeviceType({
+    type: 'HX01',
+    name: '呼吸监测传感器',
+    capabilities: ['reporting', 'buttonInput'],
     close: (ctx) => ctx.writeProps({ report_delay_ms: 200 }),
   }),
 

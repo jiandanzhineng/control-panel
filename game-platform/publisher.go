@@ -51,12 +51,21 @@ func (a *App) publishSubmission(ctx context.Context, submission Submission, revi
 	if reviewer.Role != "admin" {
 		return RegistryEntry{}, errors.New("admin role required")
 	}
+	return a.publishChecked(ctx, submission, reviewer.ID, nil)
+}
+
+// The web and local review paths share ownership, serialization and the release transaction.
+func (a *App) publishChecked(ctx context.Context, submission Submission, reviewerID string, pin *reviewPin) (RegistryEntry, error) {
 	if submission.Status != "pending" {
 		return RegistryEntry{}, errors.New("only pending submissions can be published")
 	}
 	a.publishMu.Lock()
 	defer a.publishMu.Unlock()
 
+	current, err := a.submissionByID(ctx, submission.ID)
+	if err != nil || current != submission {
+		return RegistryEntry{}, errors.New("submission changed; inspect again")
+	}
 	source, err := a.submissionArchive(ctx, submission)
 	if err != nil {
 		return RegistryEntry{}, err
@@ -65,8 +74,14 @@ func (a *App) publishSubmission(ctx context.Context, submission Submission, revi
 	if err != nil {
 		return RegistryEntry{}, err
 	}
-	// 提前校验：早点告诉审核员这次发布注定会被拒，省掉下面已发布文件的无用写入。
-	if _, err := a.checkGameIDOwnership(ctx, a.db, submission.UserID, submission.AuthorIsAdmin, game.ID, game.Version); err != nil {
+	if pin != nil && !pin.matches(game, source) {
+		return RegistryEntry{}, errors.New("reviewed archive does not match game, version or SHA-256")
+	}
+	releaseID, err := randomID("rel_")
+	if err != nil {
+		return RegistryEntry{}, err
+	}
+	if err := a.recordApproval(ctx, submission, reviewerID, releaseID, game, sha256Hex(source)); err != nil {
 		return RegistryEntry{}, err
 	}
 	hashPrefix := game.PackageHash[:8]
@@ -102,10 +117,6 @@ func (a *App) publishSubmission(ctx context.Context, submission Submission, revi
 		PackageSize:    int64(len(game.Package)),
 		Cacheable:      true,
 	}
-	releaseID, err := randomID("rel_")
-	if err != nil {
-		return RegistryEntry{}, err
-	}
 	transaction, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return RegistryEntry{}, err
@@ -121,6 +132,20 @@ func (a *App) publishSubmission(ctx context.Context, submission Submission, revi
 	if submission.UserID != ownership.OwnerAuthorID && ownership.OwnerAuthorID != "" && ownership.OwnerAuthorName != "" {
 		entry.AuthorName = ownership.OwnerAuthorName
 	}
+	if submission.UserID == reviewActor {
+		if !ownership.Official {
+			return RegistryEntry{}, errors.New("official ownership changed")
+		}
+		entry.Source = "builtin"
+	}
+	official := a.isOfficialPublisher(submission.UserID, submission.AuthorIsAdmin)
+	if ownership.exists() {
+		official, err = a.registryOfficial(ctx, transaction, entry.ID, ownership)
+		if err != nil {
+			return RegistryEntry{}, err
+		}
+	}
+	entry.setRegistryMetadata(official && (submission.AuthorIsAdmin || submission.UserID == reviewActor), false, entry.Title)
 	entryJSON, err := json.Marshal(entry)
 	if err != nil {
 		return RegistryEntry{}, err
@@ -131,8 +156,12 @@ func (a *App) publishSubmission(ctx context.Context, submission Submission, revi
 	if _, err := transaction.ExecContext(ctx, `INSERT INTO releases(id, submission_id, game_id, version, entry_json, source_hash, status, created_at) VALUES(?, ?, ?, ?, ?, ?, 'active', ?)`, releaseID, submission.ID, entry.ID, entry.Version, string(entryJSON), entry.PackageSHA256, nowUnix()); err != nil {
 		return RegistryEntry{}, err
 	}
-	if _, err := transaction.ExecContext(ctx, `UPDATE submissions SET status = 'published', review_note = '', reviewed_by = ?, release_id = ?, updated_at = ? WHERE id = ?`, reviewer.ID, releaseID, nowUnix(), submission.ID); err != nil {
+	update, err := transaction.ExecContext(ctx, `UPDATE submissions SET status = 'published', review_note = '', reviewed_by = ?, release_id = ?, updated_at = MAX(updated_at+1, ?) WHERE id = ? AND status = 'pending' AND updated_at = ? AND author_id = ? AND author_name = ? AND title = ? AND description = ?`, reviewerID, releaseID, nowUnix(), submission.ID, submission.UpdatedAt, submission.UserID, submission.AuthorName, submission.Title, submission.Description)
+	if err != nil {
 		return RegistryEntry{}, err
+	}
+	if n, err := update.RowsAffected(); err != nil || n != 1 {
+		return RegistryEntry{}, errors.New("submission changed during publication")
 	}
 	if err := transaction.Commit(); err != nil {
 		return RegistryEntry{}, err
@@ -141,6 +170,34 @@ func (a *App) publishSubmission(ctx context.Context, submission Submission, revi
 		return RegistryEntry{}, fmt.Errorf("release recorded but registry update failed: %w", err)
 	}
 	return entry, nil
+}
+
+// Commit the exact authorization before the first public PUT. Keep the single SQLite
+// connection free during uploads; publishMu excludes reviews and ownership changes.
+func (a *App) recordApproval(ctx context.Context, s Submission, reviewerID, releaseID string, game *preparedGame, sourceHash string) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := scanSubmission(tx.QueryRowContext(ctx, submissionSelect+` WHERE s.id = ?`, s.ID))
+	if err != nil || current != s || current.Status != "pending" {
+		return errors.New("submission changed before approval")
+	}
+	owner, err := a.checkGameIDOwnership(ctx, tx, s.UserID, s.AuthorIsAdmin, game.ID, game.Version)
+	if err != nil {
+		return err
+	}
+	if s.UserID == reviewActor && !owner.Official {
+		return errors.New("official ownership changed")
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO publication_approvals
+		(release_id,submission_id,revision,reviewer,source_sha256,package_sha256,game_id,version,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`, releaseID, s.ID, reviewRevision(s), reviewerID, sourceHash, game.PackageHash, game.ID, game.Version, nowUnix())
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (a *App) downloadGitArchive(ctx context.Context, rawURL string) ([]byte, error) {
@@ -192,27 +249,55 @@ func (a *App) rebuildRegistry(ctx context.Context) error {
 }
 
 func (a *App) activeEntries(ctx context.Context) ([]RegistryEntry, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT r.entry_json, COALESCE(s.author_name, ''), COALESCE(s.status, '') FROM releases r LEFT JOIN submissions s ON s.id = r.submission_id WHERE r.status = 'active' ORDER BY r.game_id ASC`)
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT r.game_id, r.entry_json, COALESCE(s.author_name, ''), COALESCE(s.status, ''),
+		(r.submission_id IS NULL OR COALESCE(s.author_is_admin, 0) = 1 OR COALESCE(s.author_id, '') = ?)
+		FROM releases r LEFT JOIN submissions s ON s.id = r.submission_id WHERE r.status = 'active' ORDER BY r.game_id ASC`, reviewActor)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	entries := []RegistryEntry{}
 	for rows.Next() {
-		var raw, authorName, status string
-		if err := rows.Scan(&raw, &authorName, &status); err != nil {
+		var gameID, raw, authorName, status string
+		var eligible bool
+		if err := rows.Scan(&gameID, &raw, &authorName, &status, &eligible); err != nil {
 			return nil, err
 		}
-		var entry RegistryEntry
-		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		entry, rowTest, title, err := decodeRegistryEntry(raw)
+		if err != nil {
 			return nil, fmt.Errorf("stored registry entry is invalid: %w", err)
+		}
+		if entry.ID != gameID {
+			return nil, fmt.Errorf("stored registry entry ID does not match release game ID %q", gameID)
 		}
 		if entry.AuthorName == "" && status == "published" {
 			entry.AuthorName = strings.TrimSpace(authorName)
 		}
+		entry.setRegistryMetadata(eligible, rowTest, title)
 		entries = append(entries, entry)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Exhaust the result set before querying each game's historical ownership.
+	for i := range entries {
+		gameID := entries[i].ID
+		owner, err := loadGameIDOwnership(ctx, tx, gameID)
+		if err != nil {
+			return nil, err
+		}
+		officialOrigin, err := a.registryOfficial(ctx, tx, gameID, owner)
+		if err != nil {
+			return nil, err
+		}
+		entries[i].Official = (officialOrigin && entries[i].Official) || verifiedBundledRelease(entries[i], owner)
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
@@ -259,7 +344,10 @@ func (a *App) importExistingRegistry(ctx context.Context) (int, error) {
 	if err != nil || len(body) > 5*1024*1024 {
 		return 0, errors.New("existing registry is too large")
 	}
-	var document registryDocument
+	var document struct {
+		SchemaVersion int               `json:"schemaVersion"`
+		Games         []json.RawMessage `json:"games"`
+	}
 	if err := json.Unmarshal(body, &document); err != nil || document.SchemaVersion < 1 {
 		return 0, errors.New("existing registry is invalid")
 	}
@@ -269,10 +357,12 @@ func (a *App) importExistingRegistry(ctx context.Context) (int, error) {
 	}
 	defer transaction.Rollback()
 	count := 0
-	for _, entry := range document.Games {
-		if entry.ID == "" || entry.Version == "" || entry.Path == "" || len(entry.PackageSHA256) < 8 {
+	for _, raw := range document.Games {
+		entry, rowTest, title, err := decodeRegistryEntry(string(raw))
+		if err != nil || entry.ID == "" || entry.Version == "" || entry.Path == "" || len(entry.PackageSHA256) < 8 {
 			return 0, errors.New("existing registry contains invalid entry")
 		}
+		entry.setRegistryMetadata(false, rowTest, title)
 		body, err := json.Marshal(entry)
 		if err != nil {
 			return 0, err

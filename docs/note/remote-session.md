@@ -20,3 +20,10 @@
 6. SSE 帧数统计要在页面脚本前注入钩子（CDP `Page.addScriptToEvaluateOnNewDocument` 包一层 `EventSource`），否则 `RemoteGamePanel` 的流在注入前就建好了。分离式游戏实测：运行中 10s 13 条 patch、活动 3s 5 条、停止后 10s 2 条。
 7. 长跑/多脚本并发跑时先 `Stop-Process` 清掉上一轮同名脚本，否则两个采样进程互相 reset 会话（日志里 `elapsedSec` 回跳）。
 8. 会话建好后被控端 `GET /api/game-runtime/status` 才有 `source: remote`；主控端 `/api/games/status` 恒为本机状态，别用它判断分离式游戏在哪跑。
+
+## 主控端从游戏库启动分离式游戏（2026-12-10，PR #20）
+
+- 主控端远程模式下，配置页对被控端托管且版本一致的分离式游戏发 `game.start` 到被控端，运行页 `/plays/game/remote-runtime` 展示被控端快照；被控端未安装或版本不一致时提示，不退回本机。判定在 `frontend/src/remote/remoteHostLaunch.ts`，版本判据与手机端 `remote_game_version.dart` 一致。
+- 后端兜底：主控端远程模式下 `/api/games/:id/start` 拒绝本机起 HostRuntime，409 `REMOTE_HOST_GAME`。
+- 遗留：被控端 `game.start` 不核对版本；个别游戏清单版本与页面包版本不一致（如 `pressure-edging-v2`）。
+- 对外教程：`https://docs.undersilicon.cn/docs/start/remote-control/`（源 `project/ezs-docs/content/start/远程控制.md`）。

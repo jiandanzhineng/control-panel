@@ -63,6 +63,7 @@ const CAPS = {
   DIANJI: ['shock'],
   LOCK: ['lock'],
   ZIDONGSUO: ['lock', 'buttonInput'],
+  SK02: ['lock'],
 };
 
 function createHost(devices, extra = {}) {
@@ -97,6 +98,26 @@ const baseDevices = () => fakeDevices([
 ]);
 
 describe('game host runtime', () => {
+  test('SK02 guard follows host steps, and cannot survive stop', () => {
+    const devices = baseDevices();
+    devices.rows.get('lock1').type = 'SK02';
+    const { host } = createHost(devices);
+    host.start({
+      gameId: 'surge-edging',
+      deviceMap: { sensor: ['s1'], motor: ['m1'], lock: ['lock1'] },
+      params: { duration: 10 },
+    });
+    const heartbeats = () => devices.calls.filter(c => c.action === 'gameAlive');
+    host.tick(9999);
+    expect(heartbeats()).toHaveLength(0);
+    host.tick(10000);
+    expect(heartbeats()).toHaveLength(1);
+    host.stop({ reason: 'user' });
+    host.tick(30000);
+    expect(heartbeats()).toHaveLength(1);
+    expect(devices.calls.filter(c => c.id === 'lock1').at(-1).input).toEqual({ open: true });
+  });
+
   test('only one session exists and a new game resets the previous devices', () => {
     const devices = baseDevices();
     const { host, time } = createHost(devices);
@@ -214,8 +235,10 @@ describe('game host runtime', () => {
       params: { duration: 1 },
     });
     setNow(60000);
+    const endedId = host.getStatus().sessionId;
     const ended = host.tick(60000);
     expect(ended.snapshot.ended).toBe(true);
+    expect(ended.snapshot.gameSessionId).toBe(endedId);
     expect(ended.running).toBe(false);
     expect(devices.calls).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'm1', capability: 'strength', action: 'stop' }),
@@ -381,6 +404,72 @@ describe('host runtime device events (events:v2)', () => {
         expect.objectContaining({ type: 'device-property', role: 'tiptoeSensor', name: 'pressure1', value: 12, oldValue: null, seed: true }),
       ]));
       expect(seen.every((event) => event.seed === true)).toBe(true);
+    });
+  });
+
+  test('reconnect rebuilds unchanged sensor values once, as a baseline', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.data = { button0: 1, distance: 400, report_delay_ms: 5000 };
+      const { host } = startV2(devices);
+      const mark = seenNow(host).length;
+      qtz.connected = false;
+      host.tick(100);
+      devices.emit({ deviceId: 'qtz1', changes: { distance: { new: 99 } } });
+      host.tick(200);
+      qtz.connected = true;
+      host.tick(300);
+      host.tick(400);
+      expect(seenNow(host).slice(mark)).toEqual([
+        expect.objectContaining({ name: 'disconnected', deviceId: 'qtz1' }),
+        ...Object.entries(qtz.data).map(([name, value]) => ({
+          type: 'device-property', deviceId: 'qtz1', role: 'qtz', name, value, oldValue: null, seed: true,
+        })),
+      ]);
+    });
+  });
+
+  test('a connected tick before the first report does not reuse the previous button state', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      const { host } = startV2(devices);
+      qtz.connected = false;
+      host.tick(100);
+      const mark = seenNow(host).length;
+      devices.getReportedProperties = () => ({});
+      qtz.connected = true;
+      host.tick(200);
+      expect(seenNow(host)).toHaveLength(mark);
+      devices.getReportedProperties = () => ({ button0: 1 });
+      devices.emit({ deviceId: 'qtz1', changes: { button0: { old: 0, new: 1 } } });
+      host.tick(300);
+      expect(seenNow(host).slice(mark)).toEqual([
+        expect.objectContaining({ name: 'button0', value: 1, oldValue: null, seed: true }),
+      ]);
+    });
+  });
+
+  test('a first reconnect report before the tick seeds fresh and unchanged properties together', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.data.distance = 400;
+      const { host, setNow } = startV2(devices);
+      qtz.connected = false;
+      host.tick(100);
+      const mark = seenNow(host).length;
+      qtz.connected = true;
+      setNow(200);
+      devices.emit({ deviceId: 'qtz1', changes: { button0: { new: 1 } } });
+      host.tick(300);
+      devices.emit({ deviceId: 'qtz1', changes: { button0: { new: 0 } } });
+      expect(seenNow(host).slice(mark)).toEqual([
+        expect.objectContaining({ name: 'button0', value: 1, oldValue: null, seed: true }),
+        expect.objectContaining({ name: 'distance', value: 400, oldValue: null, seed: true }),
+        { type: 'device-property', deviceId: 'qtz1', role: 'qtz', name: 'button0', value: 0, oldValue: 1 },
+      ]);
     });
   });
 

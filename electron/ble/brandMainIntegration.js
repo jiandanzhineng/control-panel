@@ -214,9 +214,10 @@ function createBrandBleMainIntegration({ ipcMain, getDeviceService, getBrandServ
     });
   }
 
-  function attachWindow(window) {
+  function attachWindow(window, { hasDeviceScan = () => false } = {}) {
     const contents = window.webContents;
     contents.on('select-bluetooth-device', (event, devices, callback) => {
+      if (hasDeviceScan(contents.id)) return;
       event.preventDefault();
       let selection = selections.get(contents.id);
       if (!selection) {

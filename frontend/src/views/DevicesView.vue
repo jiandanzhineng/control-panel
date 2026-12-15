@@ -857,11 +857,22 @@
       <div class="firmware-panel" v-loading="firmwareLoading">
         <div class="section-title-row" style="margin-bottom: 12px;">
           <span>{{ t('devices.otaStatus') }}</span>
+          <el-tag v-if="firmwareTransportLabel" size="small" effect="plain">
+            {{ t(firmwareTransportLabel) }}
+          </el-tag>
           <el-tag :type="getOtaStatusTagType(otaStatus?.status)" size="small">
-            {{ getOtaStatusLabel(otaStatus?.status) }}
+            {{ getOtaStatusLabel(otaStatus?.stage || otaStatus?.status) }}
           </el-tag>
         </div>
 
+        <el-alert
+          v-if="legacyBleOta"
+          :title="t('firmware.legacyBleHint')"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="firmware-alert"
+        />
         <el-alert
           v-if="firmwareError"
           :title="firmwareError"
@@ -880,8 +891,8 @@
               {{ firmwareInfo?.latestVersion || '-' }}
             </el-descriptions-item>
             <el-descriptions-item :label="t('devices.firmwareSupport')">
-              <el-tag :type="firmwareInfo?.supported ? 'success' : 'info'" size="small">
-                {{ firmwareInfo?.supported ? t('devices.supported') : t('firmware.unsupported') }}
+              <el-tag :type="firmwareInfo?.supported && !legacyBleOta ? 'success' : 'info'" size="small">
+                {{ firmwareInfo?.supported && !legacyBleOta ? t('devices.supported') : t('firmware.unsupported') }}
               </el-tag>
             </el-descriptions-item>
             <el-descriptions-item :label="t('devices.firmwareFile')">
@@ -915,6 +926,15 @@
             class="firmware-update-button"
           >
             {{ firmwareActionText }}
+          </el-button>
+          <el-button
+            v-if="canAbortBleOta"
+            type="danger"
+            plain
+            :loading="firmwareAborting"
+            @click="abortFirmwareOta"
+          >
+            {{ t('firmware.cancelBle') }}
           </el-button>
         </template>
       </div>
@@ -965,6 +985,11 @@ import { track } from '../analytics'
 import { listDevices, getDeviceTypes, getDeviceTypeConfigs } from '../api/devices'
 import { friendlyMessage } from '../api/errorMessage'
 import { useRemoteSession } from '../composables/useRemoteSession'
+import {
+  canCancelBleOta, getBleDisconnectFeedback, getControlTransport, getOtaStatusMessageKey,
+  getOtaTransportLabelKey, isAwaitingRebootConfirmation, isLegacyBleOta, isOtaActive,
+  isOtaBusy, isOtaProgressTimedOut, isOtaStale,
+} from '../utils/firmwareOta'
 
 interface DeviceData { [key: string]: any }
 type TransportType = 'mqtt' | 'serial' | 'ble' | 'remote' | 'brand' | 'brandBle';
@@ -974,6 +999,7 @@ interface DeviceConnection {
   connectedAt?: string;
   lastActivity?: string;
   firmwareVersion?: string;
+  otaSupported?: boolean;
   portPath?: string;
   legacyIdentity?: boolean;
 }
@@ -1015,6 +1041,9 @@ interface FirmwareInfo {
 }
 
 interface OtaStatus {
+  stage?: string;
+  active?: boolean;
+  transport?: string | null;
   deviceId: string;
   status: string;
   progress: number | null;
@@ -1023,6 +1052,13 @@ interface OtaStatus {
   firmwareVersion: string | null;
   filename: string | null;
   url: string | null;
+  doneConfirmed?: boolean;
+  versionConfirmed?: boolean;
+  committed?: boolean;
+  confirmedVersion?: string;
+  reportedVersion?: string;
+  rebootDeadlineAt?: string | null;
+  code?: string;
 }
 
 const router = useRouter();
@@ -1086,11 +1122,16 @@ const monitorEventSource = ref<EventSource | null>(null);
 const firmwareInfo = ref<FirmwareInfo | null>(null);
 const firmwareLoading = ref(false);
 const firmwareUpdating = ref(false);
+const firmwareAborting = ref(false);
 const firmwareError = ref('');
 const otaStatus = ref<OtaStatus | null>(null);
 const otaStatusEventSource = ref<EventSource | null>(null);
 const otaStatusNow = ref(Date.now());
 const otaStatusTimer = ref<number | null>(null);
+let otaStatusRefresh: AbortController | null = null;
+let nextOtaStatusRefreshAt = 0;
+let firmwareInfoRequest = 0;
+let devicesViewUnmounted = false;
 
 // 监控弹窗相关
 const monitorModalVisible = ref(false);
@@ -1119,7 +1160,6 @@ let connectedDeviceIds = new Set<string>();
 const onlineDevices = computed(() => devices.value.filter(d => d.connected));
 const offlineDevices = computed(() => devices.value.filter(d => !d.connected));
 const offlineCollapseActive = ref<string[]>([]);
-const OTA_PROGRESS_TIMEOUT_MS = 20000;
 
 // 当前设备的操作配置
 const deviceOperations = computed(() => {
@@ -1151,35 +1191,52 @@ const otaProgressPercentage = computed(() => {
 });
 
 const showOtaProgress = computed(() => {
-  return ['requested', 'start', 'downloading', 'success', 'failed'].includes(otaStatus.value?.status || '');
+  return ['requested', 'start', 'downloading', 'awaiting_reboot', 'success', 'failed'].includes(otaStatus.value?.status || '');
 });
 
 const isFirmwareBusy = computed(() => {
-  return isActiveOtaStatus(otaStatus.value);
+  return isOtaActive(otaStatus.value, otaStatusNow.value);
 });
+const otaStale = computed(() => isOtaStale(otaStatus.value, otaStatusNow.value));
+const awaitingUpgradedVersion = computed(() => isAwaitingRebootConfirmation(
+  otaStatus.value,
+  !!selectedDevice.value?.connected,
+  firmwareInfo.value,
+  otaStatusNow.value,
+));
+
+const legacyBleOta = computed(() => isLegacyBleOta(selectedDevice.value));
+const firmwareTransportLabel = computed(() => getOtaTransportLabelKey(
+  (isOtaBusy(otaStatus.value?.status) ? otaStatus.value?.transport : getControlTransport(selectedDevice.value))
+    || otaStatus.value?.transport,
+));
+const canAbortBleOta = computed(() => canCancelBleOta(otaStatus.value));
 
 const canUpdateFirmware = computed(() => {
   return !!selectedDevice.value?.connected
-    && selectedDevice.value?.controlConnection !== 'ble'
+    && !legacyBleOta.value
     && !!firmwareInfo.value?.supported
     && !!firmwareInfo.value?.updateAvailable
     && !firmwareLoading.value
     && !firmwareUpdating.value
+    && !awaitingUpgradedVersion.value
     && !isFirmwareBusy.value;
 });
 
 const firmwareActionText = computed(() => {
   if (!selectedDevice.value?.connected) return t('devices.firmwareOffline');
-  if (selectedDevice.value?.controlConnection === 'ble') return t('devices.firmwareBleBlocked');
+  if (legacyBleOta.value) return t('firmware.legacyBleLabel');
   if (firmwareLoading.value) return t('devices.firmwareChecking');
   if (!firmwareInfo.value?.supported) return t('devices.firmwareNone');
   if (!firmwareInfo.value?.updateAvailable) return t('devices.firmwareLatest');
+  if (awaitingUpgradedVersion.value) return t('firmware.waitingForVersion');
   if (isFirmwareBusy.value) return t('devices.firmwareUpgrading');
   if (isTimedOutOtaStatus(otaStatus.value)) return t('devices.firmwareRestart');
   return t('devices.firmwareUpdateLatest');
 });
 
 const firmwareSummaryText = computed(() => {
+  if (otaStale.value) return t('firmware.syncingStatus');
   if (isTimedOutOtaStatus(otaStatus.value)) return t('firmware.timeout');
   if (!firmwareInfo.value) return t('devices.firmwareCheckingVersion');
   if (!firmwareInfo.value.supported) return t('firmware.noOta');
@@ -1188,7 +1245,10 @@ const firmwareSummaryText = computed(() => {
 });
 
 const firmwareStatusMessage = computed(() => {
+  if (otaStale.value) return t('firmware.syncingStatus');
   if (isTimedOutOtaStatus(otaStatus.value)) return t('firmware.timeout');
+  const codeKey = getOtaStatusMessageKey(otaStatus.value);
+  if (codeKey) return t(codeKey);
   return otaStatus.value?.msg || firmwareSummaryText.value;
 });
 
@@ -1207,11 +1267,15 @@ onMounted(async () => {
     if (provisionView.value === 'selecting') provisionCandidates.value = candidates;
   }) || null;
   await init();
+  if (devicesViewUnmounted) return;
   startAutoRefresh();
   startOtaStatusTimer();
 });
 
 onUnmounted(() => {
+  devicesViewUnmounted = true;
+  otaStatusRefresh?.abort();
+  firmwareInfoRequest++;
   if (bleBusy.value) window.bleApi?.cancelSelection().catch(() => {});
   if (provisionView.value === 'selecting') window.provisionApi?.cancelSelection().catch(() => {});
   disposeBleScanResults?.();
@@ -1443,6 +1507,10 @@ function startOtaStatusTimer() {
   stopOtaStatusTimer();
   otaStatusTimer.value = window.setInterval(() => {
     otaStatusNow.value = Date.now();
+    const id = selectedDeviceId.value;
+    if (id && otaStale.value && otaStatusNow.value >= nextOtaStatusRefreshAt) {
+      void refreshOtaStatus(id);
+    }
   }, 1000);
 }
 
@@ -1454,6 +1522,9 @@ function stopOtaStatusTimer() {
 }
 
 watch(selectedDeviceId, (deviceId) => {
+  otaStatusRefresh?.abort();
+  otaStatusRefresh = null;
+  nextOtaStatusRefreshAt = 0;
   showFirmwareDialog.value = false;
   closeOtaStatusConnection();
   firmwareInfo.value = null;
@@ -1465,6 +1536,22 @@ watch(selectedDeviceId, (deviceId) => {
     setupOtaStatusConnection(deviceId);
   }
 });
+
+const reportedFirmwareVersion = computed(() => {
+  const device = selectedDevice.value;
+  return device?.connections?.find((connection) => connection.type === getControlTransport(device))?.firmwareVersion
+    || device?.data?.ver;
+});
+
+watch(
+  [() => selectedDevice.value?.connected, reportedFirmwareVersion, () => otaStatus.value?.status],
+  ([connected, version, status], [wasConnected, previousVersion, previousStatus]) => {
+    if (selectedDeviceId.value && connected && status === 'success'
+        && (!wasConnected || version !== previousVersion || previousStatus !== 'success')) {
+      void loadFirmwareInfo(selectedDeviceId.value);
+    }
+  },
+);
 
 watch(batchDialogVisible, (open) => {
   if (open) refreshDevices().catch(() => {});
@@ -1607,9 +1694,16 @@ function closeBleDialog(done: () => void) {
 
 async function disconnectBleDevice(device: Device) {
   try {
-    await window.bleApi?.disconnect(device.id);
+    const result = await window.bleApi?.disconnect(device.id);
     await refreshDevices();
-    ElMessage.success(t('devices.bleSafeOff'));
+    const feedback = getBleDisconnectFeedback(result);
+    if (feedback === 'failed') {
+      ElMessage.error(t('devices.bleOffFailed'));
+    } else if (feedback === 'unconfirmed') {
+      ElMessage.warning(t('devices.bleOffUnconfirmed'));
+    } else {
+      ElMessage.success(t('devices.bleSafeOff'));
+    }
   } catch (error: any) {
     ElMessage.error(error?.message || t('devices.bleOffFailed'));
   }
@@ -1640,13 +1734,23 @@ async function clearAllDevices() {
       }
     );
     
-    await window.bleApi?.disconnectAll();
+    const bleDisconnectResult = await window.bleApi?.disconnectAll();
+    const bleFeedback = getBleDisconnectFeedback(bleDisconnectResult);
+    if (bleFeedback === 'failed') {
+      await refreshDevices();
+      ElMessage.error(t('devices.bleOffFailed'));
+      return;
+    }
     const res = await fetch('/api/devices/all', { method: 'DELETE' });
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.message || t('devices.clearFailed'));
     devices.value = [];
     selectedDeviceId.value = '';
-    ElMessage.success(t('devices.cleared'));
+    if (bleFeedback !== 'safe') {
+      ElMessage.warning(t('devices.bleOffUnconfirmed'));
+    } else {
+      ElMessage.success(t('devices.cleared'));
+    }
   } catch (error: any) {
     if (error !== 'cancel') {
       ElMessage.error(error?.message || t('devices.clearFailed'));
@@ -1667,13 +1771,25 @@ async function removeDevice(id: string) {
     );
     
     const device = devices.value.find((item) => item.id === id);
-    if (device && hasConnection(device, 'ble')) await window.bleApi?.disconnect(id);
+    const bleDisconnectResult = device && hasConnection(device, 'ble')
+      ? await window.bleApi?.disconnect(id)
+      : undefined;
+    const bleFeedback = bleDisconnectResult ? getBleDisconnectFeedback(bleDisconnectResult) : 'safe';
+    if (bleFeedback === 'failed') {
+      await refreshDevices();
+      ElMessage.error(t('devices.bleOffFailed'));
+      return;
+    }
     const res = await fetch(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.message || t('devices.deleteFailed'));
     devices.value = devices.value.filter(d => d.id !== id);
     if (selectedDeviceId.value === id) selectedDeviceId.value = '';
-    ElMessage.success(t('devices.deleted'));
+    if (bleFeedback !== 'safe') {
+      ElMessage.warning(t('devices.bleOffUnconfirmed'));
+    } else {
+      ElMessage.success(t('devices.deleted'));
+    }
   } catch (error: any) {
     if (error !== 'cancel') {
       ElMessage.error(error?.message || t('devices.deleteFailed'));
@@ -1825,23 +1941,45 @@ async function executeOperation(operation: any) {
 }
 
 async function loadFirmwareInfo(deviceId: string) {
+  const request = ++firmwareInfoRequest;
+  const isCurrent = () => request === firmwareInfoRequest && selectedDeviceId.value === deviceId;
   firmwareLoading.value = true;
   firmwareError.value = '';
   try {
     const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/firmware/latest`);
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.error?.message || data.message || t('devices.firmwareInfoFailed'));
-    if (selectedDeviceId.value === deviceId) {
+    if (isCurrent()) {
       firmwareInfo.value = data;
     }
   } catch (error: any) {
-    if (selectedDeviceId.value === deviceId) {
+    if (isCurrent()) {
       firmwareError.value = error?.message || t('devices.firmwareInfoFailed');
     }
   } finally {
-    if (selectedDeviceId.value === deviceId) {
+    if (isCurrent()) {
       firmwareLoading.value = false;
     }
+  }
+}
+
+async function refreshOtaStatus(deviceId: string) {
+  if (otaStatusRefresh) return;
+  const controller = new AbortController();
+  const previous = otaStatus.value;
+  otaStatusRefresh = controller;
+  nextOtaStatusRefreshAt = Date.now() + 3000;
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+  try {
+    const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/firmware/status`, { signal });
+    if (!res.ok) return;
+    const status: OtaStatus = await res.json();
+    if (!signal.aborted && selectedDeviceId.value === deviceId
+        && status.deviceId === deviceId && otaStatus.value === previous) otaStatus.value = status;
+  } catch (_) {
+    // Retry on the next tick while the last known BLE job is stale.
+  } finally {
+    if (otaStatusRefresh === controller) otaStatusRefresh = null;
   }
 }
 
@@ -1854,7 +1992,11 @@ function setupOtaStatusConnection(deviceId: string) {
       try {
         const data = JSON.parse(event.data);
         if (data.deviceId === selectedDeviceId.value) {
+          const previousStatus = otaStatus.value?.status;
           otaStatus.value = data;
+          if (previousStatus === 'awaiting_reboot' && (data.status === 'success' || data.status === 'failed')) {
+            void loadFirmwareInfo(deviceId);
+          }
         }
       } catch (error) {
         console.error('解析 OTA 状态失败:', error);
@@ -1886,7 +2028,8 @@ function closeOtaStatusConnection() {
 }
 
 async function updateFirmwareLatest() {
-  if (!selectedDevice.value || !firmwareInfo.value) return;
+  if (!selectedDevice.value || !firmwareInfo.value || !canUpdateFirmware.value) return;
+  const deviceId = selectedDevice.value.id;
 
   try {
     await ElMessageBox.confirm(
@@ -1902,8 +2045,10 @@ async function updateFirmwareLatest() {
       }
     );
 
+    if (selectedDevice.value?.id !== deviceId || !canUpdateFirmware.value) return;
     firmwareUpdating.value = true;
-    const res = await fetch(`/api/devices/${encodeURIComponent(selectedDevice.value.id)}/firmware/update-latest`, {
+    const previous = otaStatus.value;
+    const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/firmware/update-latest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({})
@@ -1911,7 +2056,8 @@ async function updateFirmwareLatest() {
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.error?.message || data.message || t('devices.otaFailed'));
 
-    if (data.status) otaStatus.value = data.status;
+    if (data.status && selectedDevice.value?.id === deviceId
+        && (otaStatus.value === previous || !otaStatus.value?.updatedAt)) otaStatus.value = data.status;
     ElMessage.success(t('devices.otaSent'));
   } catch (error: any) {
     if (error !== 'cancel' && error !== 'close') {
@@ -1919,6 +2065,23 @@ async function updateFirmwareLatest() {
     }
   } finally {
     firmwareUpdating.value = false;
+  }
+}
+
+async function abortFirmwareOta() {
+  const id = selectedDevice.value?.id;
+  if (!id || firmwareAborting.value || !canAbortBleOta.value) return;
+  firmwareAborting.value = true;
+  const previous = otaStatus.value;
+  try {
+    const res = await fetch(`/api/devices/${encodeURIComponent(id)}/firmware/abort`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error?.message || t('firmware.cancelFailed'));
+    if (selectedDevice.value?.id === id && data.status && otaStatus.value === previous) otaStatus.value = data.status;
+  } catch (error: any) {
+    ElMessage.error(error?.message || t('firmware.cancelFailed'));
+  } finally {
+    firmwareAborting.value = false;
   }
 }
 
@@ -1945,31 +2108,19 @@ function getOtaStatusLabel(status?: string) {
 function getOtaStatusTagType(status?: string): 'success' | 'warning' | 'danger' | 'info' | 'primary' {
   if (status === 'success') return 'success';
   if (status === 'failed') return 'danger';
-  if (status === 'requested' || status === 'start' || status === 'downloading') return 'warning';
+  if (status === 'requested' || status === 'start' || status === 'downloading' || status === 'awaiting_reboot') return 'warning';
   return 'info';
 }
 
 function getOtaProgressStatus(status?: string): 'success' | 'exception' | 'warning' | undefined {
   if (status === 'success') return 'success';
   if (status === 'failed') return 'exception';
-  if (status === 'requested' || status === 'start') return 'warning';
+  if (status === 'requested' || status === 'start' || status === 'awaiting_reboot') return 'warning';
   return undefined;
 }
 
-function isOtaProgressStatus(status?: string) {
-  return ['requested', 'start', 'downloading'].includes(status || '');
-}
-
 function isTimedOutOtaStatus(status: OtaStatus | null | undefined) {
-  if (!status || !isOtaProgressStatus(status.status)) return false;
-  if (!status.updatedAt) return true;
-  const updatedAt = new Date(status.updatedAt).getTime();
-  if (!Number.isFinite(updatedAt)) return true;
-  return otaStatusNow.value - updatedAt > OTA_PROGRESS_TIMEOUT_MS;
-}
-
-function isActiveOtaStatus(status: OtaStatus | null | undefined) {
-  return !!status && isOtaProgressStatus(status.status) && !isTimedOutOtaStatus(status);
+  return isOtaProgressTimedOut(status, otaStatusNow.value);
 }
 
 function getInputType(value: any): 'number' | 'checkbox' | 'text' {

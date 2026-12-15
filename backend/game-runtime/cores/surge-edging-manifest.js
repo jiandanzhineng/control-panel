@@ -1,4 +1,4 @@
-const VERSION = '1.4.4';
+const VERSION = '1.4.5';
 const TITLE = '气压突变寸止';
 const GAME_ID = 'surge-edging';
 

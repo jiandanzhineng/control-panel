@@ -47,6 +47,21 @@ describe('batchExecuteOperation', () => {
     expect(mqttClient.publish).toHaveBeenCalledWith('/drecv/lock-0', { method: 'update', open: 1 });
   });
 
+  it('requires fresh SK02 support on reconnect, without blocking release', () => {
+    const connect = () => addConnectedDevice({ id: 'sk', name: 'sk', type: 'SK02' });
+    const request = () => deviceService.invokeDeviceCapability('sk', 'lock', 'setOpen', { open: false });
+    connect();
+    expect(request).toThrow(/SK02/);
+    deviceService.updateDeviceData('sk', { lock_ttl: 0, game_guard: 0 });
+    request();
+    expect(mqttClient.publish).toHaveBeenLastCalledWith('/drecv/sk', { method: 'update', game_guard: 1 });
+    deviceService.disconnectTransportDevice('sk', 'mqtt');
+    connect();
+    expect(request).toThrow(/SK02/);
+    deviceService.invokeDeviceCapability('sk', 'lock', 'setOpen', { open: true });
+    expect(mqttClient.publish).toHaveBeenLastCalledWith('/drecv/sk', { method: 'update', open: 1 });
+  });
+
   it('skips offline devices and still controls online ones', () => {
     addConnectedDevice({ id: 'lock-on', name: 'on', type: 'ZIDONGSUO' });
     deviceService.addDevice({ id: 'lock-off', name: 'off', type: 'ZIDONGSUO' });

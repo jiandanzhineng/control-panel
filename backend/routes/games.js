@@ -6,6 +6,7 @@ const gameCacheService = require('../services/gameCacheService');
 const gameLaunchService = require('../services/gameLaunchService');
 const gameHost = require('../game-runtime/gameHostService');
 const gameCoreResolver = require('../game-runtime/gameCoreResolver');
+const releases = require('../services/gameReleaseService');
 
 // 抓取第三方游戏网页，解析内联 game-manifest，返回与本地游戏一致的结构
 // 必须在 /:id 之前注册，避免被参数路由捕获
@@ -69,31 +70,37 @@ router.get('/status', (req, res) => {
 
 router.post('/played', (req, res) => {
   try {
-    const saved = gameService.savePlayedGame(req.body || {});
+    const body = req.body || {};
+    const saved = body.release != null ? releases.savePlayed(body.id, body) : gameService.savePlayedGame(body);
     res.json(saved);
   } catch (e) {
     const status = e?.code === 'INVALID_PLAYED_GAME' ? 400 : 500;
-    sendError(res, e?.code || 'GAME_PLAYED_SAVE_FAILED', e?.message || String(e), status);
+    sendError(res, e?.code || 'GAME_PLAYED_SAVE_FAILED', e?.message || String(e), e.status || status);
   }
 });
 
+function getDetail(req) {
+  return req.query.release == null ? gameService.getGameById(req.params.id)
+    : releases.resolveLocal(req.params.id, req.query.release);
+}
+
 router.get('/:id', (req, res) => {
   try {
-    const g = gameService.getGameById(req.params.id);
+    const g = getDetail(req);
     if (!g) return sendError(res, 'GAME_NOT_FOUND', '游戏不存在', 404);
     res.json(g);
   } catch (e) {
-    sendError(res, 'GAME_DETAIL_FAILED', e?.message || String(e), 500);
+    sendError(res, e.code || 'GAME_DETAIL_FAILED', e?.message || String(e), e.status || 500);
   }
 });
 
 router.get('/:id/meta', (req, res) => {
   try {
-    const g = gameService.getGameById(req.params.id);
+    const g = getDetail(req);
     if (!g) return sendError(res, 'GAME_NOT_FOUND', '游戏不存在', 404);
     res.json({ devices: g.devices || [], params: g.params || [] });
   } catch (e) {
-    sendError(res, 'GAME_META_FAILED', e?.message || String(e), 500);
+    sendError(res, e.code || 'GAME_META_FAILED', e?.message || String(e), e.status || 500);
   }
 });
 
@@ -106,15 +113,18 @@ router.post('/:id/start', async (req, res) => {
       parameters,
       source,
       defer,
+      release: req.body?.release,
       gamePath: req.body?.gamePath || null,
+      version: req.body?.version || null,
+      packageSha256: req.body?.packageSha256 || null,
       externalUrl: req.body?.externalUrl || null,
       agentClientId: req.agentClientId || null,
     });
     res.json(result);
   } catch (e) {
     // 被控端本地玩法运行中（HOST_PLAY_ACTIVE）：409 让主控端界面把「启动被拒」显示清楚
-    const status = e?.code === 'HOST_PLAY_ACTIVE' ? 409 : (e?.code === 'GAME_NOT_FOUND' ? 404 : (e?.code === 'AGENT_GAME_NOT_REGISTERED' ? 403 : 500));
-    sendError(res, e?.code || 'GAME_START_FAILED', e?.message || String(e), status);
+    const status = (e?.code === 'HOST_PLAY_ACTIVE' || e?.code === 'REMOTE_HOST_GAME') ? 409 : (e?.code === 'GAME_NOT_FOUND' ? 404 : (e?.code === 'AGENT_GAME_NOT_REGISTERED' ? 403 : 500));
+    sendError(res, e?.code || 'GAME_START_FAILED', e?.message || String(e), e.status || status);
   }
 });
 
@@ -145,6 +155,9 @@ router.delete('/:id', (req, res) => {
     const removeFile = ['1', 'true'].includes(String(req.query.removeFile || '').toLowerCase());
     const game = gameService.getGameById(req.params.id);
     if (!game) return sendError(res, 'GAME_NOT_FOUND', '游戏不存在', 404);
+    if (removeFile && releases.isGameRunning(req.params.id)) {
+      return sendError(res, 'GAME_RELEASE_BUSY', '请先停止当前游戏再删除', 409);
+    }
     if (removeFile && (
       game.cached === true
       || String(game.gamePath || '').startsWith('/games/cache/')

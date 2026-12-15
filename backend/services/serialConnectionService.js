@@ -130,9 +130,14 @@ class SerialConnectionService extends EventEmitter {
     return normalized ? this.firmwareLocks.has(normalized) : false;
   }
 
+  hasFirmwarePortLocks() {
+    return this.firmwareLocks.size > 0;
+  }
+
   async acquireFirmwarePort(path, options = {}) {
     const normalized = typeof path === 'string' ? path.trim() : '';
     if (!normalized) throw serviceError('SERIAL_PATH_REQUIRED', 'Serial port path is required', 400);
+    await require('./consoleHandoff').prepare({ firmware: true });
     if (this.stopping) throw serviceError('SERIAL_SERVICE_STOPPING', 'Serial service is stopping', 409);
     if (this.firmwareLocks.has(normalized)) {
       throw serviceError('FIRMWARE_UPDATE_IN_PROGRESS', `串口 ${normalized} 已有固件更新任务`, 409);

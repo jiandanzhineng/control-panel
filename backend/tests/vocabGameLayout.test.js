@@ -574,7 +574,11 @@ test('游戏内改学习设置存云存档 settings，换词书会重建今日�
   assert.strictEqual(game.save.settings.questionTime, 30)
   assert.strictEqual(game.config.bank, 'ielts')
   assert.strictEqual(game.save.plans[key].bank, 'ielts')
-  assert.ok(game.save.plans[key].ids.some(id => id === 'india'))
+  // 换词书后没答过的四级新词移出，按当天随机顺序从雅思词库补足剩余名额（3 - 已答过的 1 = 2）。
+  const ieltsIds = ['india', 'juliet', 'kilo', 'lima']
+  const filled = game.save.plans[key].ids.filter(id => ieltsIds.indexOf(id) >= 0)
+  assert.strictEqual(filled.length, 2)
+  assert.strictEqual(game.save.plans[key].newIds.length, 3)
   assert.strictEqual(game.save.settings.u, 1000)
 })
 

@@ -182,6 +182,9 @@ func TestAdminCanUpdateOfficialGameID(t *testing.T) {
 	if len(entries) != 1 || entries[0].Version != "1.1.0" {
 		t.Fatalf("official game was not superseded: %#v", entries)
 	}
+	if got := registryEntryOf(t, app, "official-game"); got.Source != "community" || !got.Official || got.Test {
+		t.Fatalf("admin update lost official provenance: %#v", got)
+	}
 }
 
 func TestAdminCanUpdateCommunityGameWithoutTakingOwnership(t *testing.T) {
@@ -204,6 +207,9 @@ func TestAdminCanUpdateCommunityGameWithoutTakingOwnership(t *testing.T) {
 	}
 	if entry.ID != "surge-edging" || entry.Version != "1.5.0" {
 		t.Fatalf("unexpected entry: %#v", entry)
+	}
+	if got := registryEntryOf(t, app, entry.ID); got.Official {
+		t.Fatal("admin update promoted a community game")
 	}
 	// 归属仍是原作者，管理员发布不改变归属。
 	ownership, err := loadGameIDOwnership(ctx, app.db, "surge-edging")

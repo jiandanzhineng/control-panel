@@ -166,6 +166,7 @@ class RemoteProjectionService {
         limits: normalizedLimits,
         limitsExplicit,
       });
+      await require('./consoleHandoff').prepare();
       this.session = session;
       await this._connect(session);
       this._startOwnerTimers(session);
@@ -196,6 +197,7 @@ class RemoteProjectionService {
         controlTtlSec: DEFAULT_TTL_SEC,
         limits: DEFAULT_LIMITS,
       });
+      await require('./consoleHandoff').prepare();
       this.session = session;
       await this._connect(session);
       // 操作方默认无授权：不发设备清单请求，等房主显式授权（房主授权后主动推清单）。

@@ -65,6 +65,20 @@ describe('external device watchdog', () => {
       .not.toContain('report_delay_ms');
   });
 
+  it('stops RT01 motor, target_pressure and deflate when a lease expires', async () => {
+    addConnectedDevice({ id: 'rt01-1', name: 'RT01', type: 'RT01' });
+
+    watchdog.heartbeat({ clientId: 'xiaonian-client', ttlSeconds: 5 });
+    await jest.advanceTimersByTimeAsync(5000);
+
+    expect(mqttClient.publish).toHaveBeenCalledWith('/drecv/rt01-1', {
+      method: 'update',
+      motor: 0,
+      target_pressure: 0,
+      deflate: 0,
+    });
+  });
+
   it('ignores the old deadline after the same client refreshes its lease', async () => {
     addConnectedDevice({ id: 'motor-1', name: 'motor', type: 'TD01' });
     watchdog.heartbeat({ clientId: 'xiaonian-client', ttlSeconds: 5 });

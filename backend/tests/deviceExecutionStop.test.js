@@ -39,6 +39,7 @@ describe('execution device reset interface', () => {
     ['OSR6', { method: 'update', power: 0 }],
     ['DIANJI', { method: 'update', shock: 0, voltage: 0 }],
     ['CUNZHI01', { method: 'update', shock: 0, voltage: 0, power: 0 }],
+    ['RT01', { method: 'update', motor: 0, target_pressure: 0, deflate: 0 }],
   ])('publishes the registered reset for %s', (type, expected) => {
     const deviceId = `${type.toLowerCase()}-1`;
     addConnectedDevice({ id: deviceId, name: type, type });

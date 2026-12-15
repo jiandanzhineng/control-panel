@@ -22,9 +22,14 @@ import {
 } from '../src/play/library.ts'
 
 const local = (patch: Partial<LocalGame>): LocalGame => ({ id: 'g1', name: '本地游戏', source: 'builtin', ...patch })
+const registrySource = 'https://example.test/registry.json'
+const digest = (value = 'a') => value.repeat(64)
 const remote = (patch: Partial<RemoteGame>): RemoteGame => ({
-  id: 'g1', title: 'Remote game', source: 'remote', version: '1.0.0', ...patch,
+  id: 'g1', title: 'Remote game', source: 'remote', version: '1.0.0', official: true, cacheable: true,
+  release: { kind: 'registry', version: patch.version || '1.0.0', registrySource, packageSha256: patch.packageSha256 || digest() },
+  ...patch,
 })
+const merge = (left: LocalGame[], right: RemoteGame[], stale = false) => mergeGames(left, right, stale, true)
 
 test('compareVersions follows semver without extra deps', () => {
   assert.ok(compareVersions('1.0.1', '1.0.0') > 0)
@@ -38,12 +43,11 @@ test('compareVersions follows semver without extra deps', () => {
 })
 
 test('mergeGames keeps one card per id and prefers local when it is not older', () => {
-  const same = mergeGames(
+  const same = merge(
     [local({ version: '1.1.0', lastPlayed: 123, devices: [{ id: 'sensor' }] })],
     [remote({ version: '1.1.0', devices: [{ id: 'remote-only' }] })],
   )
   assert.equal(same.length, 1)
-  assert.equal(same[0].launch, 'local')
   assert.equal(same[0].updateAvailable, false)
   assert.equal(same[0].version, '1.1.0')
   assert.equal(same[0].remoteVersion, '1.1.0')
@@ -51,16 +55,26 @@ test('mergeGames keeps one card per id and prefers local when it is not older', 
   assert.deepEqual(same[0].devices.map((d) => d.id), ['sensor'])
 })
 
-test('mergeGames launches online when the registry version is newer', () => {
-  const [card] = mergeGames(
+test('stale updates cannot displace an installed release after a failed download', () => {
+  const installed = local({ version: '1.0.0', cached: true, source: 'saved', release: { kind: 'cache', version: '1.0.0', registrySource, packageSha256: digest() } })
+  for (const version of ['1.0.0', '1.1.0']) {
+    const [card] = merge([installed], [remote({ version, packageSha256: digest('b') })], true)
+    assert.equal(card.local?.version, '1.0.0')
+    assert.equal(card.updateAvailable, false)
+    assert.equal(card.cached, true)
+  }
+})
+
+test('a newer official release is offered without changing the current devices or version', () => {
+  const [card] = merge(
     [local({ version: '1.0.0', devices: [{ id: 'sensor' }] })],
     [remote({ version: '1.2.0', devices: [{ id: 'remote-role' }] })],
   )
   assert.equal(card.updateAvailable, true)
-  assert.equal(card.launch, 'remote')
   assert.equal(card.version, '1.0.0')
   assert.equal(card.remoteVersion, '1.2.0')
-  assert.deepEqual(card.devices.map((d) => d.id), ['remote-role'])
+  assert.deepEqual(card.devices.map((d) => d.id), ['sensor'])
+  assert.deepEqual(filterGames([card], 'updates'), [card])
 })
 
 test('mergeGames covers local-only, online-only and cache detection', () => {
@@ -71,15 +85,23 @@ test('mergeGames covers local-only, online-only and cache detection', () => {
   assert.equal(cards.length, 2)
   const saved = cards.find((c) => c.id === 'saved')!
   const online = cards.find((c) => c.id === 'online')!
-  assert.equal(saved.launch, 'local')
   assert.equal(saved.cached, true)
   assert.equal(saved.title, '本地游戏')
-  assert.equal(online.launch, 'remote')
   assert.equal(online.cached, false)
   assert.equal(online.packageSize, 12288)
   assert.equal(isCachedGame({ id: 'x', gamePath: '/games/cache/x/index.html' }), true)
   assert.equal(isCachedGame({ id: 'x', cached: true }), true)
   assert.equal(isCachedGame({ id: 'x' }), false)
+})
+
+test('same-version different digest is a conflict and never an update', () => {
+  const packageSha256 = digest()
+  const item = local({ source: 'saved', version: '1.0.0', cached: true, release: { kind: 'cache', version: '1.0.0', registrySource, packageSha256 } })
+  const [conflict] = merge([item], [remote({ packageSha256: digest('b') })])
+  assert.equal(conflict.releaseConflict, true)
+  assert.equal(conflict.updateAvailable, false)
+  assert.equal(conflict.cached, true)
+  assert.equal(merge([item], [remote({ packageSha256 })])[0].releaseConflict, false)
 })
 
 test('sortGames puts running first, then last played, local-unplayed, online', () => {
@@ -99,13 +121,13 @@ test('sortGames puts running first, then last played, local-unplayed, online', (
   assert.deepEqual(sortGames(cards, { locale: 'en' }).map((g) => g.id), ['a', 'b', 'c', 'd'])
 })
 
-test('filterGames splits by local/online and searches title and description', () => {
+test('filterGames splits by installed/updates and searches title and description', () => {
   const cards = mergeGames(
     [local({ id: 'a', name: 'Alpha', description: 'pressure training', lastPlayed: 500 }), local({ id: 'b', name: 'Bravo', description: 'x' })],
     [remote({ id: 'a', title: 'Alpha' }), remote({ id: 'c', title: 'Charlie', version: '2.0.0' })],
   )
   assert.deepEqual(filterGames(cards, 'local').map((g) => g.id).sort(), ['a', 'b'])
-  assert.deepEqual(filterGames(cards, 'online').map((g) => g.id).sort(), ['a', 'c'])
+  assert.deepEqual(filterGames(cards, 'updates'), [])
   assert.deepEqual(filterGames(cards, 'apps'), [])
   assert.deepEqual(filterGames(cards, 'all', 'pressure').map((g) => g.id), ['a'])
   assert.equal(matchesQuery({ title: 'Alpha', description: 'Desc' }, ' DESC '), true)
@@ -191,11 +213,32 @@ test('filterGames keeps test games only in the test filter', () => {
   )
   assert.deepEqual(filterGames(cards, 'all').map((g) => g.id), ['a'])
   assert.deepEqual(filterGames(cards, 'local').map((g) => g.id), ['a'])
-  assert.deepEqual(filterGames(cards, 'online').map((g) => g.id), ['a'])
+  assert.deepEqual(filterGames(cards, 'updates'), [])
   assert.deepEqual(filterGames(cards, 'test').map((g) => g.id).sort(), ['qa-runtime-20260905', 'zz-hr-probe'])
   assert.deepEqual(filterGames(cards, 'test', '心率').map((g) => g.id), ['zz-hr-probe'])
   assert.deepEqual(filterGames(cards, 'all', 'qa'), [])
   assert.equal(cards.length, 3)
+})
+
+test('default includes official and installed community games but not uninstalled community games', () => {
+  const installed = local({ id: 'community', source: 'saved', version: '1.0.0', release: { kind: 'cache', version: '1.0.0', registrySource, packageSha256: digest() } })
+  const external = local({ id: 'bookmark', source: 'saved', gamePath: '/games/proxy/bookmark', lastPlayed: 50 });
+  const cards = merge([installed, external], [remote({ id: 'community', official: false, version: '2.0.0' }), remote({ id: 'other', official: false }), remote({ id: 'official' }), remote({ id: 'test', test: true })]);
+  assert.deepEqual(filterGames(cards, 'all').map((g) => g.id), ['community', 'official']);
+  assert.deepEqual(filterGames(cards, 'updates').map((g) => g.id), ['community']);
+  assert.deepEqual(filterGames(cards, 'test').map((g) => g.id), ['test']);
+  assert.deepEqual(filterGames(cards, 'saved').map((g) => g.id), ['bookmark']);
+  assert.equal(mostRecentGame(cards), null);
+})
+
+test('incompatible and unrelated releases cannot update the local installation', () => {
+  const builtin = local({ version: '1.0.0' });
+  const [incompatible] = merge([builtin], [remote({ version: '2.0.0', compatible: false })]);
+  assert.equal(incompatible.incompatible, true);
+  assert.equal(incompatible.updateAvailable, false);
+  const [unrelated] = mergeGames([builtin], [remote({ version: '2.0.0' })]);
+  assert.equal(unrelated.remote, null);
+  assert.equal(unrelated.local, builtin);
 })
 
 test('mostRecentGame ignores test games', () => {

@@ -1,8 +1,7 @@
 // 游戏库合并 / 排序 / 筛选的纯逻辑（不依赖 Vue 与 i18n，便于 node 单测）。
-// 规则见 docs/plans/game-library-redesign.md「合并规则」。
+import { downloadable, releaseKey, type CatalogGame } from './gameCatalog.ts';
 
-export type LibraryFilter = 'all' | 'local' | 'online' | 'apps' | 'test';
-export type GameLaunch = 'local' | 'remote';
+export type LibraryFilter = 'all' | 'local' | 'updates' | 'saved' | 'apps' | 'test';
 
 export interface GameDevice {
   id?: string;
@@ -13,7 +12,7 @@ export interface GameDevice {
   [key: string]: unknown;
 }
 
-export interface LocalGame {
+export interface LocalGame extends CatalogGame {
   id: string;
   title?: string;
   name?: string;
@@ -27,11 +26,15 @@ export interface LocalGame {
   externalUrl?: string;
   origin?: string;
   localGamePath?: string;
+  packageSha256?: string;
+  previous?: LocalGame | null;
+  test?: boolean;
   [key: string]: unknown;
 }
 
 export interface RemoteGame extends LocalGame {
   source?: 'remote';
+  official?: boolean;
   packageSize?: number;
   cacheable?: boolean;
 }
@@ -46,9 +49,9 @@ export interface LibraryGame {
   devices: GameDevice[];
   local: LocalGame | null;
   remote: RemoteGame | null;
-  /** 从哪一侧启动：可更新时走在线（一点就是最新版） */
-  launch: GameLaunch;
   updateAvailable: boolean;
+  incompatible: boolean;
+  releaseConflict: boolean;
   lastPlayed: number | null;
   cached: boolean;
   packageSize: number;
@@ -135,10 +138,17 @@ function devicesOf(game: LocalGame | RemoteGame | null | undefined): GameDevice[
   return Array.isArray(game?.devices) ? game!.devices! : [];
 }
 
-/** 按 id 合并本机与在线游戏；一个 id 只出一张卡。 */
-export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): LibraryGame[] {
+export function sameGameSource(local: Pick<LocalGame, 'release' | 'source'>, remote: Pick<RemoteGame, 'release' | 'official'>, officialSource: boolean): boolean {
+  if (local.release?.kind === 'builtin' || local.source === 'builtin') return officialSource && remote.official === true;
+  return local.release?.kind === 'cache' && !!local.release.registrySource &&
+    local.release.registrySource === remote.release?.registrySource;
+}
+
+/** 本机与同源候选合并；陌生同 ID 的在线包不能影响本机卡片或选版。 */
+export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[], registryStale = false, officialSource = false): LibraryGame[] {
   const byId = new Map<string, LibraryGame>();
-  for (const remote of remoteGames || []) {
+  for (const entry of remoteGames || []) {
+    const remote = { ...entry, official: officialSource && entry?.official === true };
     const id = String(remote?.id || '');
     if (!id) continue;
     byId.set(id, {
@@ -150,8 +160,9 @@ export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): 
       devices: devicesOf(remote),
       local: null,
       remote,
-      launch: 'remote',
       updateAvailable: false,
+      incompatible: remote.compatible === false,
+      releaseConflict: false,
       lastPlayed: null,
       cached: isCachedGame(remote),
       packageSize: Number(remote.packageSize || 0),
@@ -160,7 +171,8 @@ export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): 
   for (const local of localGames || []) {
     const id = String(local?.id || '');
     if (!id) continue;
-    const existing = byId.get(id);
+    const candidate = byId.get(id);
+    const existing = candidate?.remote && sameGameSource(local, candidate.remote, officialSource) ? candidate : null;
     if (!existing) {
       byId.set(id, {
         id,
@@ -171,8 +183,9 @@ export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): 
         devices: devicesOf(local),
         local,
         remote: null,
-        launch: 'local',
         updateAvailable: false,
+        incompatible: false,
+        releaseConflict: false,
         lastPlayed: typeof local.lastPlayed === 'number' ? local.lastPlayed : null,
         cached: isCachedGame(local),
         packageSize: 0,
@@ -180,20 +193,20 @@ export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): 
       continue;
     }
     const localVersion = String(local.version || existing.version || '0.0.0');
-    const update = !!(local.version && existing.remoteVersion)
-      && compareVersions(existing.remoteVersion, localVersion) > 0;
-    const launch: GameLaunch = update ? 'remote' : 'local';
-    const localDevices = devicesOf(local);
-    const remoteDevices = devicesOf(existing.remote);
+    const remote = existing.remote!;
+    const newer = !!(local.version && existing.remoteVersion) && compareVersions(existing.remoteVersion, localVersion) > 0;
+    const conflict = local.release?.kind === 'cache' && !!remote.release &&
+      compareVersions(existing.remoteVersion, localVersion) === 0 && releaseKey(local.release) !== releaseKey(remote.release);
     byId.set(id, {
       ...existing,
       title: titleOf(local),
       description: String(local.description || existing.description || ''),
       version: localVersion,
-      devices: launch === 'remote' ? (remoteDevices.length ? remoteDevices : localDevices) : (localDevices.length ? localDevices : remoteDevices),
+      devices: devicesOf(local),
       local,
-      launch,
-      updateAvailable: update,
+      updateAvailable: !registryStale && newer && remote.compatible !== false && downloadable(remote),
+      incompatible: newer && remote.compatible === false,
+      releaseConflict: conflict,
       lastPlayed: typeof local.lastPlayed === 'number' ? local.lastPlayed : null,
       cached: isCachedGame(local),
     });
@@ -229,23 +242,28 @@ export function matchesQuery(value: { title?: string; description?: string }, qu
   return String(value.title || '').toLowerCase().includes(q) || String(value.description || '').toLowerCase().includes(q);
 }
 
-/** 筛选：测试游戏单独成组，不计入全部/本机/在线；本机 = 有本机副本；在线 = 在线库里有。 */
+/** 未安装社区游戏仅从游戏站进入；测试永远在单独分组。 */
 export function filterGames(games: LibraryGame[], filter: LibraryFilter, query = ''): LibraryGame[] {
   const list = games.filter((g) => matchesQuery(g, query));
   if (filter === 'test') return list.filter(isTestGame);
   if (filter === 'apps') return [];
   const normal = list.filter((g) => !isTestGame(g));
-  if (filter === 'local') return normal.filter((g) => g.local !== null);
-  // 「在线」= 在线库里有的游戏（含本机已装），与「本机」可重叠
-  if (filter === 'online') return normal.filter((g) => g.remote !== null);
-  return normal;
+  if (filter === 'local') return normal.filter(isInstalledGame);
+  if (filter === 'saved') return normal.filter((g) => !!g.local && !isInstalledGame(g));
+  if (filter === 'updates') return normal.filter((g) => g.updateAvailable);
+  return normal.filter((g) => isInstalledGame(g) || g.remote?.official === true);
+}
+
+export function isInstalledGame(game: LibraryGame): boolean {
+  return !!game.local && (!!game.local.release || game.local.source === 'builtin' || game.cached ||
+    (!!game.local.gamePath?.startsWith('/games/') && !game.local.gamePath.startsWith('/games/proxy/')));
 }
 
 /** 最近游玩：跳过测试游戏，「继续上次」永远不会指向它们。 */
 export function mostRecentGame(games: LibraryGame[]): LibraryGame | null {
   let best: LibraryGame | null = null;
   for (const game of games) {
-    if (!game.lastPlayed || isTestGame(game)) continue;
+    if (!game.lastPlayed || !isInstalledGame(game) || isTestGame(game)) continue;
     if (!best || game.lastPlayed > (best.lastPlayed || 0)) best = game;
   }
   return best;

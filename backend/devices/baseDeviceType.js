@@ -3,7 +3,7 @@ const { resolveValue } = require('./capabilityValue');
 const { getMonitorSpec } = require('./monitorSpec');
 
 class BaseDeviceType {
-  constructor({ type, name, capabilities = {}, operations = [], close = null }) {
+  constructor({ type, name, capabilities = {}, operations = [], close = null, executionStop = false }) {
     if (!type) throw new Error('Device type requires type');
     this.type = type;
     this.name = name || type;
@@ -11,6 +11,7 @@ class BaseDeviceType {
     this.capabilityKeys = [];
     this.operations = Array.isArray(operations) ? operations : [];
     this.closeOp = close || null;
+    this.executionStop = Boolean(executionStop);
 
     if (Array.isArray(capabilities)) {
       this.capabilityKeys = capabilities;

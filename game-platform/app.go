@@ -38,6 +38,9 @@ func newApp(config Config) (*App, error) {
 func (a *App) close() error { return a.db.Close() }
 
 func (a *App) syncIdentity(ctx context.Context, user User) error {
+	if user.ID == reviewActor {
+		return errors.New("reserved service identity")
+	}
 	user.Email = normalizeEmail(user.Email)
 	if user.ID == "" || (user.Email == "" && !user.PhoneVerified) {
 		return errors.New("mobile identity is incomplete")
@@ -200,6 +203,12 @@ func (a *App) reviewSubmission(ctx context.Context, submission Submission, revie
 	if reviewer.Role != "admin" {
 		return Submission{}, errors.New("admin role required")
 	}
+	return a.reviewPending(ctx, submission, reviewer.ID, status, note)
+}
+
+func (a *App) reviewPending(ctx context.Context, submission Submission, reviewerID, status, note string) (Submission, error) {
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
 	if status != "changes_requested" && status != "rejected" {
 		return Submission{}, errors.New("review status is invalid")
 	}
@@ -207,9 +216,12 @@ func (a *App) reviewSubmission(ctx context.Context, submission Submission, revie
 	if len(note) < 2 || len(note) > 2000 {
 		return Submission{}, errors.New("review note must be 2-2000 characters")
 	}
-	_, err := a.db.ExecContext(ctx, `UPDATE submissions SET status = ?, review_note = ?, reviewed_by = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'changes_requested')`, status, note, reviewer.ID, nowUnix(), submission.ID)
+	result, err := a.db.ExecContext(ctx, `UPDATE submissions SET status = ?, review_note = ?, reviewed_by = ?, updated_at = MAX(updated_at+1, ?) WHERE id = ? AND status IN ('pending', 'changes_requested') AND status = ? AND updated_at = ? AND author_id = ?`, status, note, reviewerID, nowUnix(), submission.ID, submission.Status, submission.UpdatedAt, submission.UserID)
 	if err != nil {
 		return Submission{}, err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return Submission{}, errors.New("submission changed; inspect again")
 	}
 	return a.submissionByID(ctx, submission.ID)
 }

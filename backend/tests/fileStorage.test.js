@@ -31,9 +31,25 @@ describe('atomic asynchronous file storage', () => {
 
   it('preserves the previous record if replacement fails', async () => {
     storage.setItem('devices', 'old');
-    jest.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('access denied'));
+    const rename = fs.promises.rename;
+    jest.spyOn(fs.promises, 'rename').mockImplementation((from, to) => {
+      if (to === path.join(directory, 'devices.json')) return Promise.reject(new Error('access denied'));
+      return rename(from, to);
+    });
     await expect(storage.setItemAsync('devices', 'new')).rejects.toThrow('access denied');
     expect(storage.getItem('devices')).toBe('old');
     expect(fs.readdirSync(directory)).toEqual(['devices.json']);
+  });
+
+  it('does not advance the selected release when atomic replacement fails', () => {
+    storage.setItemAtomic('game-release', { version: '1.0.0' });
+    const rename = fs.renameSync;
+    jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === path.join(directory, 'game-release.json')) throw new Error('access denied');
+      return rename(from, to);
+    });
+    expect(() => storage.setItemAtomic('game-release', { version: '2.0.0' })).toThrow('access denied');
+    expect(JSON.parse(storage.getItem('game-release'))).toEqual({ version: '1.0.0' });
+    expect(fs.readdirSync(directory)).toEqual(['game-release.json']);
   });
 });

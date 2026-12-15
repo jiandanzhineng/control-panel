@@ -132,7 +132,7 @@ function unsubscribe(topic) {
   });
 }
 
-function publish(topic, message, options = { qos: 0, retain: false }) {
+function publish(topic, message, options = { qos: 0, retain: false }, callback) {
   if (!state.client) {
     const error = new Error('MQTT client not initialized');
     error.code = 'MQTT_CLIENT_NOT_INITIALIZED';
@@ -160,6 +160,7 @@ function publish(topic, message, options = { qos: 0, retain: false }) {
       if (err) {
         logService.warn('mqttClient', `MQTT outbound failed (async) - ${auditContext}, error: ${err?.message || err}, connected: ${state.connected}, clientState: ${state.client?.connected}`);
       }
+      callback?.(err);
     });
     logService.info('mqttClient', `MQTT outbound queued - ${auditContext}`);
     
@@ -174,6 +175,12 @@ function publish(topic, message, options = { qos: 0, retain: false }) {
     logService.error('mqttClient', `MQTT outbound failed (sync) - ${auditContext}, error: ${syncError.message}, connected: ${state.connected}, clientConnected: ${state.client?.connected}`);
     throw syncError;
   }
+}
+
+function publishAndWait(topic, message, options) {
+  return new Promise((resolve, reject) => {
+    publish(topic, message, options, err => err ? reject(err) : resolve());
+  });
 }
 
 function startHeartbeat() {
@@ -233,6 +240,7 @@ module.exports = {
   subscribe,
   unsubscribe,
   publish,
+  publishAndWait,
   onMessage,
   status,
   disconnect,

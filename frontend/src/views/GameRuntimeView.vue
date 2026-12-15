@@ -65,7 +65,8 @@ import { DEFAULT_MIC_ID } from '../play/voiceStart'
 import { currentLocale } from '../i18n'
 import { localeTag } from '../i18n/locale'
 import { getGameRuntimeStatus, listHostGames, setGameRuntimeParams, startGameRuntime, stopGameRuntime, type GameRuntimeSnapshot } from '../api/gameRuntime'
-import { buildGameRuntimePageSrc, resolveGamePagePath } from '../play/gamePagePath'
+import { buildGameRuntimePageSrc, readInstalledGame, resolveGamePagePath } from '../play/gamePagePath'
+import { parseRelease, type ReleaseIdentity } from '../play/gameCatalog'
 import { createGameStateStream, type GameStateStreamHandle } from '../play/gameStateStreamClient'
 import { controlsEnabled, restoreFromStatus, shouldStopAfterStatusFailure, syncParamsDraft } from '../play/gameRuntimeSession'
 import { friendlyMessage } from '../api/errorMessage'
@@ -137,15 +138,17 @@ watch(view, (value) => {
   if (value.ended && props.navigateOnEnd && props.source === 'local') finish('ended')
 }, { immediate: true, deep: true })
 
-async function ensurePagePath(gameId: string) {
+async function ensurePagePath(gameId: string, sessionPath?: string, sessionRelease?: ReleaseIdentity) {
   if (props.source === 'remote') return
-  const fromQuery = String(route.query.gamePath || '')
-  if (fromQuery) { pagePath.value = fromQuery; return }
+  if (sessionPath?.startsWith('/games/') && !sessionPath.startsWith('/games/proxy/')) {
+    pagePath.value = sessionPath
+    return
+  }
   const id = String(gameId || route.query.id || '')
   if (!id || pagePath.value) return
   pageResolving.value = true
   try {
-    pagePath.value = await resolveGamePagePath(id)
+    pagePath.value = await resolveGamePagePath(id, sessionRelease || parseRelease(route.query.release), localSnapshot.value?.version)
     pageError.value = pagePath.value ? '' : t('gameRuntime.pageUnavailable')
   } catch (_) {
     pageError.value = t('gameRuntime.pageUnavailable')
@@ -158,7 +161,7 @@ function applyStatus(status: any) {
   localSnapshot.value = restoreFromStatus(status) as GameRuntimeSnapshot | null
   localConnection.value = 'live'; failures = 0
   const gameId = status?.gameId || status?.snapshot?.gameId || ''
-  if (gameId) void ensurePagePath(gameId)
+  if (gameId) void ensurePagePath(gameId, status?.gamePath, status?.release)
   if (status?.running) setActivePlay({ carrierType: 'game', id: gameId || 'surge-edging', title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
 }
 
@@ -174,7 +177,13 @@ async function beginDeferred() {
   const deviceMap = JSON.parse(String(route.query.deviceMap || '{}'))
   const params = JSON.parse(String(route.query.params || '{}'))
   try {
-    await startGameRuntime({ gameId: id, deviceMap, params })
+    await startGameRuntime({
+      gameId: id, deviceMap, params,
+      gamePath: String(route.query.gamePath || ''),
+      version: String(route.query.version || ''),
+      packageSha256: String(route.query.packageSha256 || ''),
+      release: parseRelease(route.query.release),
+    })
     if (unmounted) {
       await stopGameRuntime('cancelled_during_start').catch(() => {})
       return
@@ -247,30 +256,29 @@ function startVoiceWaiting() {
 
 onMounted(async () => {
   if (props.source !== 'local') return
-  if (String(route.query.startMode || '') === 'voice') {
-    const games = await listHostGames().catch(() => [])
-    const id = String(route.query.id || games[0]?.id || '')
-    const found: any = games.find((game: any) => game.id === id)
-    schema.value = found?.params || []
-    hostTitle.value = String(found?.title || '')
+  const mode = String(route.query.startMode || '')
+  if (mode === 'voice' || mode === 'button') {
+    try {
+      const found = await runtimeGameDetail(String(route.query.id || ''), parseRelease(route.query.release))
+      if (unmounted) return
+      schema.value = found?.params || []
+      hostTitle.value = String(found?.title || '')
+    } catch (error) {
+      pageError.value = friendlyMessage(error, t, t('gameRuntime.pageUnavailable'))
+      return
+    }
     waiting.value = true
-    startVoiceWaiting()
-    return
-  }
-  if (String(route.query.startMode || '') === 'button') {
-    const games = await listHostGames().catch(() => [])
-    const id = String(route.query.id || games[0]?.id || '')
-    const found: any = games.find((game: any) => game.id === id)
-    schema.value = found?.params || []
-    hostTitle.value = String(found?.title || '')
-    waiting.value = true
+    if (mode === 'voice') { startVoiceWaiting(); return }
     const trigger = String(route.query.startTriggerDeviceId || '')
     if (trigger) stopWait = listenDeviceButtonPress(trigger, () => { void beginDeferred() })
     return
   }
-  await poll(); const games = await listHostGames().catch(() => [])
-  const id = String(localSnapshot.value?.gameId || route.query.id || games[0]?.id || '')
-  schema.value = games.find((game: any) => game.id === id)?.params || []
+  const status = await getGameRuntimeStatus().catch(() => null)
+  if (status) applyStatus(status)
+  const id = String(localSnapshot.value?.gameId || route.query.id || '')
+  try { schema.value = (await runtimeGameDetail(id, status?.release || parseRelease(route.query.release)))?.params || [] }
+  catch { /* the session can still render its pinned page */ }
+  if (unmounted) return
   // 状态走推送（SSE snapshot+patch）；EventSource 不可用时客户端自动回落轮询
   stream = createGameStateStream({
     url: '/api/game-runtime/stream',
@@ -280,6 +288,16 @@ onMounted(async () => {
   })
   stream.start()
 })
+
+async function runtimeGameDetail(id: string, release?: ReleaseIdentity) {
+  if (!release) {
+    const games = await listHostGames().catch(() => [])
+    return games.find((game) => game.id === id || (!id && game.id))
+  }
+  const game = await readInstalledGame(id, release)
+  if (!game) throw new Error(t('gameRuntime.pageUnavailable'))
+  return game
+}
 
 onBeforeUnmount(() => { unmounted = true; stream?.stop(); stream = null; stopWait?.(); stopWait = null })
 </script>
@@ -303,5 +321,8 @@ onBeforeUnmount(() => { unmounted = true; stream?.stop(); stream = null; stopWai
 .params-panel { flex: 0 0 auto; background: #fff; border-top: 1px solid #e2e8f0; }
 .params-panel summary { display: flex; justify-content: space-between; gap: 12px; padding: 12px 20px; cursor: pointer; font-weight: 600; }
 .params-panel summary span { color: #64748b; font-size: .76rem; font-weight: 400; }
+/* The standalone carrier has a fixed Stop button in the lower right. */
+.runtime-view:not(.embedded) .params-panel summary { flex-wrap: wrap; align-items: center; row-gap: 4px; padding-right: 152px; }
 .params-panel :deep(.params-form) { padding: 0 20px 20px; }
+.runtime-view:not(.embedded) .params-panel :deep(.params-form) { padding-bottom: 64px; }
 </style>

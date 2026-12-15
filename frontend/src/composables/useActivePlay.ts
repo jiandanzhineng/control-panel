@@ -19,6 +19,8 @@ export interface ActivePlay {
   resume: RouteLocationRaw;
   /** 本机应用：返回时聚焦独立窗口，不走路由 */
   resumeWindow?: boolean;
+  /** 主控端远程：分离式游戏在被控端运行，停止要发 game.stop 而不是停本机 */
+  remoteHost?: boolean;
 }
 
 const activePlay = ref<ActivePlay | null>(null);

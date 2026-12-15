@@ -222,8 +222,8 @@ func (s *ossStore) execute(req *http.Request) (*http.Response, error) {
 		return response, nil
 	}
 	defer response.Body.Close()
-	detail, _ := io.ReadAll(io.LimitReader(response.Body, 8*1024))
-	return nil, fmt.Errorf("OSS %s %s failed: %s %s", req.Method, req.URL.Path, response.Status, strings.TrimSpace(string(detail)))
+	// OSS signature errors may echo request credentials. Never forward the XML to logs or clients.
+	return nil, fmt.Errorf("OSS %s failed: HTTP %d", req.Method, response.StatusCode)
 }
 
 func (s *ossStore) DirectUpload(key string, maxBytes int64, expiresAt time.Time) (UploadInstruction, error) {

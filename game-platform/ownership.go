@@ -140,6 +140,8 @@ func (a *App) listAssignedOwners(ctx context.Context) ([]assignedOwner, error) {
 // removeGameOwner 撤销某个 game_id 的手工指定归属：删掉 game_owners 那一行，
 // 归属回落到「最早的社区 release 作者 > 官方保留」的原判定。没有指定时返回 errGameOwnerGone。
 func (a *App) removeGameOwner(ctx context.Context, gameID string) error {
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
 	if strings.TrimSpace(gameID) == "" {
 		return errors.New("game id is required")
 	}
@@ -153,6 +155,9 @@ func (a *App) removeGameOwner(ctx context.Context, gameID string) error {
 	}
 	if changed == 0 {
 		return errGameOwnerGone
+	}
+	if err := a.rebuildRegistry(ctx); err != nil {
+		return fmt.Errorf("归属已撤销，但公开目录刷新失败；请重建 registry: %w", err)
 	}
 	return nil
 }
@@ -219,7 +224,7 @@ func (a *App) checkGameIDOwnership(ctx context.Context, q queryer, authorID stri
 func (a *App) gameIDStatus(ctx context.Context, q queryer, authorID string, authorIsAdmin bool, gameID, version string) string {
 	ownership, err := loadGameIDOwnership(ctx, q, gameID)
 	if err != nil {
-		return gameIDStatusNew
+		return gameIDStatusConflict
 	}
 	if authorIsAdmin && ownership.exists() {
 		if ownership.LatestVersion != "" {
@@ -339,7 +344,11 @@ func comparePrereleaseIdentifiers(left, right string) int {
 // submissionArchive 读取投稿源包：ZIP 取私有桶对象，Git 克隆公开仓库。
 func (a *App) submissionArchive(ctx context.Context, submission Submission) ([]byte, error) {
 	if submission.Kind == "zip" {
-		return a.store.Get(ctx, submission.ZipKey, a.config.MaxUploadBytes)
+		body, err := a.store.Get(ctx, submission.ZipKey, a.config.MaxUploadBytes)
+		if err == nil && submission.UserID == reviewActor && submission.ZipKey != a.config.SubmissionPrefix+"/"+submission.ID+"/"+sha256Hex(body)+".zip" {
+			return nil, errors.New("official archive changed since staging")
+		}
+		return body, err
 	}
 	return a.downloadGitArchive(ctx, submission.GitURL)
 }

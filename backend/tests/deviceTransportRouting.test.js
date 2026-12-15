@@ -20,11 +20,13 @@ jest.mock('../services/nicknameService', () => ({
 
 jest.mock('../services/firmwareOtaService', () => ({
   recordOtaStatus: jest.fn(),
+  getActiveOtaTransport: jest.fn(),
 }));
 
 const deviceService = require('../services/deviceService');
 const deviceConnections = require('../services/deviceConnectionService');
 const fileStorage = require('../utils/fileStorage');
+const firmwareOtaService = require('../services/firmwareOtaService');
 
 describe('device transport routing', () => {
   beforeEach(() => {
@@ -32,6 +34,28 @@ describe('device transport routing', () => {
     deviceService.clearRuntimeTransports();
     deviceService.stopOfflineCheck();
     fileStorage.getItem.mockReturnValue(null);
+    firmwareOtaService.getActiveOtaTransport.mockReset();
+    firmwareOtaService.recordOtaStatus.mockClear();
+  });
+
+  it('isolates console reports by active control epoch including fallback and adapter replacement', () => {
+    const add = (kind, data = {}) => deviceService.connectTransportDevice({
+      id: 'multi', name: 'Test', type: 'CUNZHI01', connectionType: kind, data,
+    }, { kind, send() {} });
+    const read = () => deviceService.getConsoleProperties('multi');
+    add('ble', { safe: 1 });
+    add('serial', { safe: 0 });
+    expect(read()).toEqual({ safe: 1 });
+    deviceConnections.setControlConnection('multi', 'serial');
+    expect(read()).toEqual({});
+    deviceService.handleTransportProperty('multi', 'safe', 1, 'ble');
+    expect(read()).toEqual({});
+    deviceService.handleTransportMessage('multi', { method: 'update', key: 'safe', value: 1 }, 'serial');
+    expect(read()).toEqual({ safe: 1 });
+    add('serial');
+    expect(read()).toEqual({});
+    deviceConnections.unregisterConnection('multi', 'serial');
+    expect(read()).toEqual({});
   });
 
   it('routes an existing device operation through its connected BLE transport', () => {
@@ -117,6 +141,19 @@ describe('device transport routing', () => {
       connected: false, connectionType: null, controlConnection: null, connections: [],
     });
     deviceService.stopOfflineCheck();
+  });
+
+  it('exposes only values reported since reconnect, including unchanged reports', () => {
+    const sensor = { id: 'qtz', type: 'QTZ', connectionType: 'ble' };
+    deviceService.connectTransportDevice({ ...sensor, data: { distance: 400, button0: 0 } }, { send() {} });
+    expect(deviceService.getReportedProperties(sensor.id)).toEqual({ distance: 400, button0: 0 });
+    deviceService.disconnectTransportDevice(sensor.id, 'ble');
+    deviceService.connectTransportDevice(sensor, { send() {} });
+    expect(deviceService.getReportedProperties(sensor.id)).toEqual({});
+    deviceService.handleTransportProperty(sensor.id, 'distance', 400, 'ble');
+    expect(deviceService.getReportedProperties(sensor.id)).toEqual({ distance: 400 });
+    deviceService.handleTransportProperty(sensor.id, 'button0', 1, 'ble');
+    expect(deviceService.getReportedProperties(sensor.id)).toEqual({ distance: 400, button0: 1 });
   });
 
   it('publishes BLE property changes and disconnect state through the device API', () => {
@@ -208,6 +245,23 @@ describe('device transport routing', () => {
     });
   });
 
+  it('blocks control-transport changes during OTA and labels status with the actual source', () => {
+    const id = 'aabbccddeeff';
+    for (const connectionType of ['ble', 'serial']) {
+      deviceService.connectTransportDevice({ id, type: 'TD01', connectionType }, { send() {} });
+    }
+    firmwareOtaService.getActiveOtaTransport.mockReturnValue('ble');
+    expect(() => deviceService.setControlConnection(id, 'serial')).toThrow(/固件升级/);
+    expect(deviceConnections.getControlConnection(id).type).toBe('ble');
+    expect(deviceService.setControlConnection(id, 'ble').controlConnection).toBe('ble');
+
+    const payload = { method: 'ota_status', status: 'downloading', progress: 1, transport: 'ble' };
+    deviceService.handleTransportMessage(id, payload, 'serial');
+    expect(firmwareOtaService.recordOtaStatus).toHaveBeenCalledWith(id, payload, { sourceTransport: 'serial' });
+    firmwareOtaService.getActiveOtaTransport.mockReturnValue(null);
+    expect(deviceService.setControlConnection(id, 'serial').controlConnection).toBe('serial');
+  });
+
   it('expires only MQTT while serial and BLE keep the physical device online', async () => {
     await deviceService.handleDeviceMessage({
       topic: '/dpub/aabbccddeeff',
@@ -265,5 +319,33 @@ describe('device transport routing', () => {
     // 投影收尾：同时删多台（不逐个 await），曾因 await 前取的下标过期删错、漏删 r2/r4/r6
     await Promise.all(ids.map((id) => deviceService.deleteDeviceById(id)));
     expect(deviceService.state.devices.map((device) => device.id)).toEqual(['local-1']);
+  });
+
+  it('prevents a stale BLE sessionId from evicting or mutating a newer BLE session', () => {
+    const id = 'aabbccddeeff';
+    const oldAdapter = { kind: 'ble', sessionId: 'ble-s1', send: jest.fn() };
+    const newAdapter = { kind: 'ble', sessionId: 'ble-s2', send: jest.fn() };
+
+    deviceService.connectTransportDevice({
+      id, name: 'RT01', type: 'RT01', connectionType: 'ble', sessionId: 'ble-s1', data: { motor: 0 },
+    }, oldAdapter);
+    deviceService.connectTransportDevice({
+      id, name: 'RT01', type: 'RT01', connectionType: 'ble', sessionId: 'ble-s2', data: { motor: 1 },
+    }, newAdapter);
+
+    expect(deviceService.handleTransportProperty(id, 'motor', 99, 'ble', { sessionId: 'ble-s1' })).toBe(false);
+    expect(deviceService.handleTransportMessage(id, { method: 'update', motor: 88 }, 'ble', { sessionId: 'ble-s1' })).toBe(false);
+    expect(deviceService.disconnectTransportDevice(id, 'ble', { sessionId: 'ble-s1', adapter: oldAdapter })).toBe(false);
+
+    expect(deviceService.getDeviceForApi(id)).toMatchObject({
+      connected: true,
+      controlConnection: 'ble',
+      data: { motor: 1 },
+    });
+
+    expect(deviceService.handleTransportProperty(id, 'motor', 5, 'ble', { sessionId: 'ble-s2' })).toBe(true);
+    expect(deviceService.getDeviceById(id).data.motor).toBe(5);
+    expect(deviceService.disconnectTransportDevice(id, 'ble', { sessionId: 'ble-s2', adapter: newAdapter })).toBe(true);
+    expect(deviceService.getDeviceForApi(id).connected).toBe(false);
   });
 });

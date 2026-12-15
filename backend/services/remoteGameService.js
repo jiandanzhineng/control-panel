@@ -508,6 +508,7 @@ class RemoteGameService {
       await this.api.activateRoom(token, room.id);
       const credential = await this.api.getMqttCredential(token, room.id);
       session = this._newSession({ role: 'owner', token, room, credential });
+      await require('./consoleHandoff').prepare();
       this.session = session;
       session.hostUnsub = this.host.subscribe?.((status) => {
         const ended = !!status?.snapshot?.ended || !!status?.ended;
@@ -555,6 +556,7 @@ class RemoteGameService {
     try {
       const credential = await this.api.getMqttCredential(token, room.id);
       session = this._newSession({ role: 'operator', token, room, credential });
+      await require('./consoleHandoff').prepare();
       this.session = session;
       await this._connect(session);
       this._scheduleCredentialRefresh(session);
@@ -1301,7 +1303,7 @@ class RemoteGameService {
     if (type === 'game.config.get') return this._hostStatus()?.snapshot?.params || {};
     if (type === 'game.config.set') return this.host.setParams(payload.params || payload);
     if (type === 'game.start') {
-      this._validateStart(payload);
+      const { release } = this._validateStart(payload);
       // 被控端本地玩法优先：本地在跑时拒绝主控端启动（ADR-0004，与页面式游戏的占用登记同一判据）
       if (this.hasLocalPlay()) throw this._error('HOST_PLAY_ACTIVE', '被控端正在运行本地玩法');
       if (this.beforeHostStart) await this.beforeHostStart();
@@ -1313,6 +1315,9 @@ class RemoteGameService {
       try { this.host.setRemoteOutputLogHook?.((entry) => this._onRemoteGameOutput(entry)); } catch (_) {}
       const started = await this.host.start({
         gameId: payload.gameId,
+        version: release?.version ?? payload.version,
+        packageSha256: release?.packageSha256 ?? payload.packageSha256,
+        ...(release && { release }),
         deviceMap: payload.deviceMap,
         params: payload.params,
         source: 'remote',
@@ -1551,8 +1556,24 @@ class RemoteGameService {
   }
 
   _validateStart(payload) {
-    const game = this.listGames().find((item) => item.id === payload.gameId && item.runtimeMode === 'host');
+    const game = payload.release == null
+      ? this.listGames().find((item) => item.id === payload.gameId && item.runtimeMode === 'host')
+      : require('./gameReleaseService').resolveLaunch(payload.gameId, payload);
     if (!game) throw this._error('GAME_NOT_HOSTED', '该游戏暂不支持远程启动');
+    // Mobile peers advertise flat version/hash fields. Bind even legacy id-only requests
+    // to the local row validated here, before the asynchronous handoff.
+    if (payload.release == null && (payload.version != null || payload.packageSha256)) {
+      const version = game.release?.version ?? game.version;
+      const digest = game.release?.packageSha256 ?? game.packageSha256;
+      if (!version || payload.version !== version ||
+          (payload.packageSha256 || digest) && (typeof payload.packageSha256 !== 'string' ||
+            !/^[a-f0-9]{64}$/i.test(payload.packageSha256) || payload.packageSha256.toLowerCase() !== digest?.toLowerCase())) {
+        throw this._error('GAME_RELEASE_CHANGED', '两端游戏版本或包摘要不一致，请先选择相同版本');
+      }
+    }
+    if (payload.release != null && !this.host.isHostGame(payload.gameId, game)) {
+      throw this._error('GAME_NOT_HOSTED', '所选版本不支持远程启动');
+    }
     const available = new Map(this._deviceList().map((device) => [device.id, device]));
     for (const role of game.devices || []) {
       const ids = payload.deviceMap?.[role.id] || [];
@@ -1567,6 +1588,7 @@ class RemoteGameService {
         }
       }
     }
+    return game;
   }
 
   _onOperatorEvent(session, envelope) {
@@ -1729,7 +1751,7 @@ class RemoteGameService {
       games: this.listGames(),
       devices: this._deviceList(),
       snapshot: hostStatus?.snapshot || null,
-      gameSessionId: hostStatus?.sessionId || null,
+      gameSessionId: hostStatus?.sessionId || hostStatus?.snapshot?.gameSessionId || null,
       operatorOnline: [...session.operatorsOnline.values()].some((item) => item.online),
       projectionInvite: session.projectionInvite || null,
     });
@@ -1748,7 +1770,7 @@ class RemoteGameService {
     this._resetGameStream(session);
     await this._publishEnvelope(session, 'events', 'game.snapshot', {
       ...snapshot,
-      gameSessionId: hostStatus?.sessionId || null,
+      gameSessionId: hostStatus?.sessionId || snapshot.gameSessionId || null,
       // 全量帧带上 rev：主控端据此把后续 game.patch 的 baseRev 对齐
       rev: this.gameStream.getRev(),
     });
@@ -1783,7 +1805,7 @@ class RemoteGameService {
     const hostStatus = status || this._hostStatus() || {};
     const snapshot = hostStatus.snapshot || null;
     if (!snapshot) return null;
-    return { ...snapshot, gameSessionId: hostStatus.sessionId || null };
+    return { ...snapshot, gameSessionId: hostStatus.sessionId || snapshot.gameSessionId || null };
   }
 
   // 全量推送前把 rev 归零：低频兼容快照与增量 patch 共用一条 rev 序列，

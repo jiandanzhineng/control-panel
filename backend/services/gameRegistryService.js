@@ -4,9 +4,7 @@
 //  - 源 URL：env GAME_REGISTRY_URL > fileStorage['game-registry-source'] > DEFAULT_SOURCE
 //  - 双层缓存：内存(TTL 60s) + fileStorage 持久(断网降级，标 stale:true)
 //  - 每条游戏的 gamePath 预解析成 /games/proxy/<proto>/<host><pathname>，复用 gameProxy 语义
-//  - 版本比对用 semver；远程为权威源，本地 backend/games 为离线兜底
-const fs = require('fs');
-const path = require('path');
+//  - 目录只提供候选，不改变本机已选版本。
 const semver = require('semver');
 const fileStorage = require('../utils/fileStorage');
 const logger = require('../utils/logger');
@@ -15,15 +13,23 @@ const { withPlayI18n } = require('../utils/playI18n');
 
 const SOURCE_KEY = 'game-registry-source';
 const CACHE_KEY = 'game-registry-cache';
+const OFFICIAL_CACHE_KEY = 'game-registry-official-cache';
 const CACHE_TTL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 5000;
 const KNOWN_SCHEMA_VERSION = 2;
+const PACKAGE_HISTORY_LIMIT = 128;
 
 // 默认源：play-registry 的 OSS/CDN 站点（同一产物也会部署到 GitHub Pages）。
 // 可被 env GAME_REGISTRY_URL 或 fileStorage['game-registry-source'] 覆盖。
 const DEFAULT_SOURCE = 'https://game.undersilicon.cn/registry.json';
+const CLIENT_VERSION = require('../package.json').version;
+const isOfficialSource = (source) => source === DEFAULT_SOURCE;
+const meetsClientVersion = (minimum) => minimum == null || minimum === '' ||
+  (!!semver.valid(minimum) && !!semver.valid(CLIENT_VERSION) && semver.gte(CLIENT_VERSION, minimum));
 
 let memCache = null; // { source, fetchedAt, data, stale, schemaWarning }
+let inFlight = null; // { source, promise }，只有当前请求可以更新两层缓存
+let officialInFlight = null;
 
 function getSource() {
   if (process.env.GAME_REGISTRY_URL) return process.env.GAME_REGISTRY_URL;
@@ -39,27 +45,85 @@ function setSource(url) {
   if (!/^https?:\/\//i.test(url)) throw new Error('源 URL 必须是 http(s)');
   fileStorage.setItem(SOURCE_KEY, JSON.stringify({ url, updatedAt: Date.now() }));
   memCache = null; // 换源立即失效缓存
+  inFlight = null;
   return getSource();
 }
 
-function readPersistentCache() {
-  const raw = fileStorage.getItem(CACHE_KEY);
+function readPersistentCache(source, key = CACHE_KEY) {
+  const raw = fileStorage.getItem(key);
   if (!raw) return null;
   try {
     const o = JSON.parse(raw);
-    return (o && o.data) ? o : null;
+    return o?.source === source && Array.isArray(o.data?.games) ? o : null;
   } catch (_) { return null; }
 }
 
-function writePersistentCache(source, data) {
-  fileStorage.setItem(CACHE_KEY, JSON.stringify({ source, fetchedAt: Date.now(), data }));
+function packageKey({ id, version, packageSha256 } = {}) {
+  if (typeof id !== 'string' || typeof version !== 'string' ||
+      typeof packageSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(packageSha256)) return null;
+  return JSON.stringify([id, version, packageSha256.toLowerCase()]);
 }
 
-function withTimeout(promise, ms) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
-  ]);
+const hasInventory = ({ files }) => files !== undefined && (!Array.isArray(files) || files.length > 0);
+const historyOf = (snapshot) => Array.isArray(snapshot?.packageHistory) ? snapshot.packageHistory : [];
+
+function rememberPackages(previous) {
+  const packages = new Map();
+  for (const row of [...(previous?.data.games || []), ...historyOf(previous)]) {
+    if (!row) continue;
+    const key = packageKey(row);
+    if (!key) continue;
+    const { id, version, packageSha256, packageUrl, files } = row;
+    const newer = packages.get(key);
+    if (!newer) {
+      packages.set(key, { id, version, packageSha256, packageUrl, files,
+        official: row.official, test: row.test ?? row.manifest?.test, minClientVersion: row.minClientVersion ?? row.manifest?.minClientVersion });
+    } else {
+      newer.packageUrl ||= packageUrl;
+      if (!hasInventory(newer) && hasInventory(row)) newer.files = files;
+    }
+  }
+  return [...packages.values()].slice(0, PACKAGE_HISTORY_LIMIT);
+}
+
+// Only called for an exact built-in id. Old catalogs predate `official` but not the source URL.
+function getBuiltinUpgradeEvidence(game) {
+  const key = packageKey(game);
+  if (!key) return null;
+  const snapshots = [memCache, readPersistentCache(DEFAULT_SOURCE), readPersistentCache(DEFAULT_SOURCE, OFFICIAL_CACHE_KEY)];
+  for (const snapshot of snapshots) {
+    if (snapshot?.source !== DEFAULT_SOURCE) continue;
+    const rows = [...snapshot.data.games, ...historyOf(snapshot)].filter((row) => row && packageKey(row) === key);
+    if (!rows.length) continue;
+    const [entry] = rows;
+    if (rows.some((row) => row.official !== undefined && row.official !== true)) return null;
+    return {
+      registrySource: DEFAULT_SOURCE, official: true, test: entry.test ?? entry.manifest?.test,
+      minClientVersion: entry.minClientVersion ?? entry.manifest?.minClientVersion,
+      files: rows.find(hasInventory)?.files, packageUrl: rows.find((row) => row.packageUrl)?.packageUrl,
+    };
+  }
+  return null;
+}
+
+// 已持久化的 registry 沿用离线目录的信任边界；不从解压目录读取清单、包 URL 或历史记录。
+function getCachedPackage(game) {
+  const key = packageKey(game);
+  if (!key) return null;
+  const source = getSource();
+  const snapshot = memCache?.source === source ? memCache : readPersistentCache(source);
+  const matches = [...(snapshot?.data.games || []), ...historyOf(snapshot)]
+    .filter((row) => row && packageKey(row) === key);
+  if (!matches.length) return null;
+  return {
+    id: game.id, version: game.version, packageSha256: game.packageSha256,
+    packageUrl: matches.find((row) => row.packageUrl)?.packageUrl,
+    files: matches.find(hasInventory)?.files,
+  };
+}
+
+function emptyRegistry(source, error) {
+  return { source, fetchedAt: 0, data: { games: [] }, stale: true, schemaWarning: null, error };
 }
 
 // entry.path(相对 registryUrl) → 面板 gameProxy 前缀路径 + 绝对外部 URL
@@ -77,137 +141,204 @@ function normalizeV2Fields(entry) {
   };
 }
 
-async function fetchFresh(source) {
-  const resp = await withTimeout(fetch(source, { redirect: 'follow' }), FETCH_TIMEOUT_MS);
+async function fetchRegistry(source, signal) {
+  const resp = await fetch(source, { redirect: isOfficialSource(source) ? 'error' : 'follow', signal });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const data = await resp.json();
   if (!data || !Array.isArray(data.games)) throw new Error('registry.json 缺少 games 数组');
   return data;
 }
 
-// 拉取（带缓存）。force=true 跳过内存 TTL。
-async function loadRegistry({ force = false } = {}) {
-  const source = getSource();
-
-  // 1) 内存缓存命中
-  if (!force && memCache && memCache.source === source && (Date.now() - memCache.fetchedAt) < CACHE_TTL_MS) {
-    return memCache;
-  }
-
-  // 2) 远程拉取
-  try {
-    const data = await fetchFresh(source);
-    const schemaWarning = (typeof data.schemaVersion === 'number' && data.schemaVersion > KNOWN_SCHEMA_VERSION)
-      ? `仓库 schemaVersion=${data.schemaVersion} 高于面板已知 ${KNOWN_SCHEMA_VERSION}，建议升级面板`
-      : null;
-    memCache = { source, fetchedAt: Date.now(), data, stale: false, schemaWarning };
-    writePersistentCache(source, data);
-    return memCache;
-  } catch (e) {
-    logger.warn('Game registry fetch failed, trying cache', { source, err: e?.message });
-    // 3) 降级持久缓存
-    const persisted = readPersistentCache();
-    if (persisted && persisted.data) {
-      memCache = {
-        source: persisted.source || source,
-        fetchedAt: persisted.fetchedAt || 0,
-        data: persisted.data,
-        stale: true,
-        schemaWarning: null,
-      };
-      return memCache;
-    }
-    // 4) 全无 → 返回空（前端据此只显示本地兜底）
-    memCache = { source, fetchedAt: 0, data: { games: [] }, stale: true, schemaWarning: null, error: e?.message || String(e) };
-    return memCache;
-  }
-}
-
-// registry.json 的 i18n 在 entry.manifest.i18n；旧条目可能直接放在顶层。
-function i18nSourceOf(entry) {
-  if (entry && entry.manifest && typeof entry.manifest === 'object' && entry.manifest.i18n) return entry.manifest;
-  return entry;
-}
-
-// 给前端用：列表，每条 gamePath 已预解析
-async function listForClient({ force = false } = {}) {
-  const reg = await loadRegistry({ force });
-  const games = (reg.data.games || []).map((g) => {
-    const resolved = resolveGamePath(g, reg.source);
-    return withPlayI18n({
-      id: g.id,
-      title: g.title || g.id,
-      description: g.description || '',
-      version: g.version || '0.0.0',
-      devices: g.devices || [],
-      params: g.params || [],
-      gamePath: resolved.gamePath,
-      externalUrl: resolved.externalUrl,
-      sha256: g.sha256,
-      size: g.size,
-      packageUrl: g.packageUrl || '',
-      packageSha256: g.packageSha256 || '',
-      packageSize: Number(g.packageSize || 0),
-      cacheable: !!(g.cacheable && g.packageUrl && g.packageSha256),
-      ...normalizeV2Fields(g),
-      source: 'remote',
-    }, i18nSourceOf(g));
+async function fetchFresh(source) {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('timeout'));
+      controller.abort();
+    }, FETCH_TIMEOUT_MS);
   });
+  try {
+    return await Promise.race([fetchRegistry(source, controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 拉取（带缓存）。force=true 跳过内存 TTL。
+async function loadRegistry({ force = false, retryStale = false } = {}) {
+  const source = getSource();
+  if (!force && memCache?.source === source && !(retryStale && memCache.stale)
+      && (Date.now() - memCache.fetchedAt) < CACHE_TTL_MS) {
+    return memCache;
+  }
+  if (inFlight?.source === source && (!force || inFlight.force)) return inFlight.promise;
+
+  const request = { source, force };
+  inFlight = request;
+  request.promise = refreshRegistry(request).finally(() => {
+    if (inFlight === request) inFlight = null;
+  });
+  return request.promise;
+}
+
+async function loadOfficial({ force = false } = {}) {
+  if (isOfficialSource(getSource())) return loadRegistry({ force, retryStale: true });
+  const cached = readPersistentCache(DEFAULT_SOURCE, OFFICIAL_CACHE_KEY);
+  if (!force && cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) return cached;
+  if (officialInFlight) return officialInFlight;
+  officialInFlight = (async () => {
+    try {
+      const data = await fetchFresh(DEFAULT_SOURCE);
+      const snapshot = { source: DEFAULT_SOURCE, data, fetchedAt: Date.now() };
+      try { fileStorage.setItem(OFFICIAL_CACHE_KEY, snapshot); } catch (_) { /* usable in this request */ }
+      return snapshot;
+    } catch (error) {
+      return cached ? { ...cached, stale: true, error: error.message } : emptyRegistry(DEFAULT_SOURCE, error.message);
+    }
+  })().finally(() => { officialInFlight = null; });
+  return officialInFlight;
+}
+
+async function refreshRegistry(request) {
+  const { source } = request;
+  let data;
+  let error;
+  try {
+    data = await fetchFresh(source);
+  } catch (e) {
+    error = e?.message || String(e);
+  }
+
+  // 也检查实际源，覆盖环境变量变更及 A → B → A 期间的迟到响应。
+  const current = getSource();
+  if (request !== inFlight || source !== current) {
+    return memCache?.source === current ? memCache : emptyRegistry(current, 'registry request superseded');
+  }
+
+  const cached = memCache?.source === source ? memCache : readPersistentCache(source);
+  let packageHistory = historyOf(cached);
+  let fetchedAt = Date.now();
+  if (!data) {
+    logger.warn('Game registry fetch failed, trying cache', { source, err: error });
+    if (!cached) return emptyRegistry(source, error);
+    data = cached.data;
+    fetchedAt = cached.fetchedAt || 0;
+  } else {
+    packageHistory = rememberPackages(cached);
+    try {
+      fileStorage.setItem(CACHE_KEY, JSON.stringify({ source, fetchedAt, data, packageHistory }));
+    } catch (e) {
+      logger.warn('Game registry cache write failed', { source, err: e?.message });
+    }
+  }
+  const schemaWarning = (typeof data.schemaVersion === 'number' && data.schemaVersion > KNOWN_SCHEMA_VERSION)
+    ? `仓库 schemaVersion=${data.schemaVersion} 高于面板已知 ${KNOWN_SCHEMA_VERSION}，建议升级面板`
+    : null;
+  memCache = { source, fetchedAt, data, packageHistory, stale: !!error, schemaWarning, error };
+  return memCache;
+}
+
+// 新版运行与展示元数据在 manifest 中；旧条目可能直接放在顶层。
+function gameForClient(entry, source, builtinIds) {
+  const manifest = entry.manifest || {};
+  const version = entry.version || manifest.version || '0.0.0';
+  const packageSha256 = typeof entry.packageSha256 === 'string' ? entry.packageSha256.toLowerCase() : '';
+  const official = isOfficialSource(source) && (typeof entry.official === 'boolean' ? entry.official
+    : entry.source === 'builtin' || builtinIds.has(entry.id.toLowerCase()));
+  const minClientVersion = entry.minClientVersion ?? manifest.minClientVersion;
+  return withPlayI18n({
+    id: entry.id,
+    title: entry.title || manifest.title || entry.id,
+    description: entry.description ?? manifest.description ?? '',
+    version,
+    devices: entry.devices ?? manifest.devices ?? [],
+    params: entry.params ?? manifest.params ?? [],
+    runtime: manifest.runtime ?? entry.runtime,
+    core: manifest.core ?? entry.core,
+    howTo: manifest.howTo ?? entry.howTo ?? '',
+    models: manifest.models ?? entry.models ?? [],
+    permissions: manifest.permissions ?? entry.permissions ?? [],
+    official,
+    test: typeof entry.test === 'boolean' ? entry.test : manifest.test === true,
+    releaseNotes: entry.releaseNotes ?? manifest.releaseNotes,
+    minClientVersion,
+    compatible: meetsClientVersion(minClientVersion),
+    category: manifest.category ?? entry.category ?? '',
+    tags: manifest.tags ?? entry.tags ?? [],
+    ...resolveGamePath(entry, source),
+    sha256: entry.sha256,
+    size: entry.size,
+    packageUrl: entry.packageUrl || '',
+    packageSha256,
+    packageSize: Number(entry.packageSize || 0),
+    cacheable: !!(entry.cacheable && entry.packageUrl && packageKey({ id: entry.id, version, packageSha256 })),
+    ...normalizeV2Fields(entry),
+    source: 'remote',
+    registrySource: source,
+    release: { kind: 'registry', version, packageSha256, registrySource: source },
+  }, manifest.i18n || entry.i18n);
+}
+
+function clientGames(reg) {
+  const builtinIds = new Map(gameService.scanHtmlGames().map((game) => [game.id.toLowerCase(), game.id]));
+  const counts = new Map();
+  for (const entry of reg.data.games) {
+    if (typeof entry?.id !== 'string') continue;
+    const key = entry.id.toLowerCase();
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return reg.data.games.flatMap((entry) => {
+    if (typeof entry?.id !== 'string' || !entry.id || typeof entry.path !== 'string' ||
+        counts.get(entry.id.toLowerCase()) !== 1) return [];
+    try {
+      const game = gameForClient(entry, reg.source, builtinIds);
+      const builtinId = builtinIds.get(game.id.toLowerCase());
+      return builtinId && (!game.official || game.id !== builtinId) ? [] : [game];
+    } catch (_) { return []; }
+  });
+}
+
+async function listForClient({ force = false, officialOnly = false } = {}) {
+  const reg = await (officialOnly ? loadOfficial({ force }) : loadRegistry({ force }));
   return {
     source: reg.source,
+    officialSource: isOfficialSource(reg.source),
+    clientVersion: CLIENT_VERSION,
     stale: !!reg.stale,
     fetchedAt: reg.fetchedAt,
     schemaWarning: reg.schemaWarning || null,
     error: reg.error || null,
-    games,
+    games: clientGames(reg),
   };
 }
 
-async function getGameById(id) {
-  const reg = await loadRegistry();
-  const entry = (reg.data.games || []).find((g) => g.id === id);
-  if (!entry) return null;
-  const resolved = resolveGamePath(entry, reg.source);
-  return withPlayI18n({
-    id: entry.id,
-    title: entry.title || entry.id,
-    description: entry.description || '',
-    version: entry.version || '0.0.0',
-    devices: entry.devices || [],
-    params: entry.params || [],
-    gamePath: resolved.gamePath,
-    externalUrl: resolved.externalUrl,
-    sha256: entry.sha256,
-    size: entry.size,
-    packageUrl: entry.packageUrl || '',
-    packageSha256: entry.packageSha256 || '',
-    packageSize: Number(entry.packageSize || 0),
-    cacheable: !!(entry.cacheable && entry.packageUrl && entry.packageSha256),
-    ...normalizeV2Fields(entry),
-    source: 'remote',
-    external: true, // 让 PlayConfigView 走"外部载体"确认框分支
-  }, i18nSourceOf(entry));
+async function getGameById(id, options = {}) {
+  // The website IPC sends only an id. Do not interpret it against a selected third-party catalog.
+  const reg = await (options.officialOnly ? loadOfficial(options) : loadRegistry(options));
+  if (options.freshOnly && reg.stale) return null;
+  const game = clientGames(reg).find((g) => g.id === id);
+  return game ? { ...game, external: true } : null;
 }
 
-// 本地兜底 vs registry 的版本差
+
+// Compatibility endpoint for legacy clients; compare versions only for the same source.
 async function checkUpdates() {
   const reg = await loadRegistry();
-  const remote = reg.data.games || [];
-  const local = gameService.listGames(); // [{id, version, ...}]
-  const localVer = (id) => {
-    const g = local.find((x) => x.id === id);
-    return (g && semver.valid(g.version)) ? g.version : null;
-  };
+  const remote = clientGames(reg);
+  const local = new Map(gameService.listGames().map((game) => [game.id, game]));
   const out = [];
   for (const r of remote) {
     const rv = semver.valid(r.version) ? r.version : null;
-    const lv = localVer(r.id);
+    const game = local.get(r.id);
+    const lv = semver.valid(game?.version);
+    const related = game?.source === 'builtin' ? r.official : game?.release?.registrySource === reg.source;
     out.push({
       id: r.id,
       remoteVersion: rv,
       localVersion: lv,
       isNew: !lv,                 // 本地没有 = 新增游戏
-      hasUpdate: !!(rv && lv && semver.gt(rv, lv)),
+      hasUpdate: !!(related && r.cacheable && r.compatible && rv && lv && semver.gt(rv, lv)),
     });
   }
   return { source: reg.source, stale: !!reg.stale, updates: out };
@@ -219,7 +350,11 @@ module.exports = {
   loadRegistry,
   listForClient,
   getGameById,
+  getCachedPackage,
+  getBuiltinUpgradeEvidence,
   checkUpdates,
   resolveGamePath, // 供测试
   DEFAULT_SOURCE,
+  isOfficialSource,
+  meetsClientVersion,
 };
