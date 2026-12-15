@@ -137,7 +137,7 @@ function devicesOf(game: LocalGame | RemoteGame | null | undefined): GameDevice[
 }
 
 /** 按 id 合并本机与在线游戏；一个 id 只出一张卡。 */
-export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): LibraryGame[] {
+export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[], registryStale = false): LibraryGame[] {
   const byId = new Map<string, LibraryGame>();
   for (const remote of remoteGames || []) {
     const id = String(remote?.id || '');
@@ -184,8 +184,9 @@ export function mergeGames(localGames: LocalGame[], remoteGames: RemoteGame[]): 
     const sameVersionReplacement = localVersion === existing.remoteVersion && isCachedGame(local)
       && !!existing.remote?.packageSha256
       && existing.remote.packageSha256.toLowerCase() !== local.packageSha256?.toLowerCase();
-    const update = sameVersionReplacement || (!!(local.version && existing.remoteVersion)
-      && compareVersions(existing.remoteVersion, localVersion) > 0);
+    const useInstalled = registryStale && (isCachedGame(local) || local.source === 'builtin');
+    const update = !useInstalled && (sameVersionReplacement || (!!(local.version && existing.remoteVersion)
+      && compareVersions(existing.remoteVersion, localVersion) > 0));
     const launch: GameLaunch = update ? 'remote' : 'local';
     const localDevices = devicesOf(local);
     const remoteDevices = devicesOf(existing.remote);

@@ -24,8 +24,9 @@ function preferLocal(local, remote) {
 }
 
 async function launchDetail(id) {
-  const remote = await registry.getGameById(id);
   const local = games.getGameById(id);
+  // 未下载成功的新版仍可能留在离线目录，不应挡住已安装的游戏。
+  const remote = await registry.getGameById(id, { freshOnly: !!local?.cached || local?.source === 'builtin' });
   return preferLocal(local, remote) ? local : remote;
 }
 

@@ -123,6 +123,19 @@ describe('device transport routing', () => {
     deviceService.stopOfflineCheck();
   });
 
+  it('exposes only values reported since reconnect, including unchanged reports', () => {
+    const sensor = { id: 'qtz', type: 'QTZ', connectionType: 'ble' };
+    deviceService.connectTransportDevice({ ...sensor, data: { distance: 400, button0: 0 } }, { send() {} });
+    expect(deviceService.getReportedProperties(sensor.id)).toEqual({ distance: 400, button0: 0 });
+    deviceService.disconnectTransportDevice(sensor.id, 'ble');
+    deviceService.connectTransportDevice(sensor, { send() {} });
+    expect(deviceService.getReportedProperties(sensor.id)).toEqual({});
+    deviceService.handleTransportProperty(sensor.id, 'distance', 400, 'ble');
+    expect(deviceService.getReportedProperties(sensor.id)).toEqual({ distance: 400 });
+    deviceService.handleTransportProperty(sensor.id, 'button0', 1, 'ble');
+    expect(deviceService.getReportedProperties(sensor.id)).toEqual({ distance: 400, button0: 1 });
+  });
+
   it('publishes BLE property changes and disconnect state through the device API', () => {
     const changes = [];
     deviceService.onDeviceDataChange((event) => changes.push(event));

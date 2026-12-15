@@ -193,6 +193,7 @@ async function getGameById(id, options = {}) {
   const reg = await loadRegistry(options);
   const entry = reg.data.games.find((g) => g.id === id);
   if (!entry) return null;
+  if (options.freshOnly && reg.stale) return null;
   return { ...gameForClient(entry, reg.source), external: true };
 }
 

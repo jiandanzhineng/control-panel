@@ -339,8 +339,13 @@ class GameHostService {
             }
             session.runtime.enqueue({ type: 'device-event', role, deviceId, name: 'disconnected', payload: {} });
           }
-        } else {
+        } else if (session.offlineDevices.has(deviceId)) {
+          // 连接可能先于属性上报，不能用上一次连接残留的按键状态建立基线。
+          const data = this.devices.getReportedProperties?.(deviceId) ?? dev.data ?? {};
+          const rows = Object.entries(data).map(([name, value]) => ({ role, deviceId, name, value }));
+          if (!rows.length) continue;
           session.offlineDevices.delete(deviceId);
+          this._pushDeviceProperties(session, rows, { seed: true, flush: false });
         }
       }
     }
@@ -769,6 +774,18 @@ class GameHostService {
     if (session.eventsMode === 'v2') {
       const role = session.roles.get(deviceId);
       if (!role) return; // 未映射设备：不转发任何事件
+      const dev = this.devices.getDeviceById?.(deviceId);
+      if (!dev || dev.connected === false) return;
+      if (session.offlineDevices?.delete(deviceId)) {
+        // 若属性回调先于定时 tick，合并最新变化，只给核心一份初始值。
+        const data = this.devices.getReportedProperties?.(deviceId) ?? { ...dev.data, ...event.nextData };
+        for (const [name, change] of Object.entries(changes)) {
+          if (change?.new !== undefined) data[name] = change.new;
+        }
+        const rows = Object.entries(data).map(([name, value]) => ({ role, deviceId, name, value }));
+        this._pushDeviceProperties(session, rows, { seed: true });
+        return;
+      }
       const rows = [];
       for (const [name, change] of Object.entries(changes)) {
         rows.push({ role, deviceId, name, value: change ? change.new : undefined });
@@ -807,7 +824,7 @@ class GameHostService {
   }
 
   // 属性事件只在值变化时入队；整批一次 tick（事件到达即同步 step，不等 80ms 定时器）
-  _pushDeviceProperties(session, rows, { seed = false } = {}) {
+  _pushDeviceProperties(session, rows, { seed = false, flush = true } = {}) {
     let queued = 0;
     for (const row of rows || []) {
       if (!row || row.value === undefined) continue;
@@ -827,7 +844,7 @@ class GameHostService {
       });
       queued += 1;
     }
-    if (queued) this.tick(this.now());
+    if (queued && flush) this.tick(this.now());
   }
 
   _notify() {

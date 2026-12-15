@@ -51,6 +51,16 @@ test('mergeGames keeps one card per id and prefers local when it is not older', 
   assert.deepEqual(same[0].devices.map((d) => d.id), ['sensor'])
 })
 
+test('stale updates cannot displace an installed release after a failed download', () => {
+  const installed = local({ version: '1.0.0', cached: true, source: 'saved', packageSha256: 'ok' })
+  for (const version of ['1.0.0', '1.1.0']) {
+    const [card] = mergeGames([installed], [remote({ version, packageSha256: 'bad' })], true)
+    assert.equal(card.launch, 'local')
+    assert.equal(card.updateAvailable, false)
+    assert.equal(card.cached, true)
+  }
+})
+
 test('mergeGames launches online when the registry version is newer', () => {
   const [card] = mergeGames(
     [local({ version: '1.0.0', devices: [{ id: 'sensor' }] })],

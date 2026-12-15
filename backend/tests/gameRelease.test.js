@@ -134,6 +134,21 @@ test('503, stale configuration and deferred launch cannot silently switch versio
   expect(games.getGameById(id).version).toBe('1.1.0');
 });
 
+test('after a failed upgrade an offline restart can prepare the installed version without a download', async () => {
+  const first = (await prepare().expect(200)).body;
+  entry = pack('1.1.0');
+  await refresh();
+  failure = true;
+  await prepare().expect(503);
+  const offline = global.fetch = jest.fn(async () => ({ ok: false, status: 503 }));
+  expect((await refresh()).body.stale).toBe(true);
+  const result = (await request(app).get(`/registry/${id}?launch=1`).expect(200)).body;
+  expect(result.version).toBe('1.0.0');
+  await prepare(first).expect(200);
+  await prepare({ version: '1.1.0' }).expect(409);
+  expect(offline.mock.calls.every(([url]) => url === process.env.GAME_REGISTRY_URL)).toBe(true);
+});
+
 test('missing assets and entire cache repair before a repeat launch', async () => {
   entry = pack('1.0.0', { hosted: false });
   await request(app).post(`/cache/install/${id}`).send({}).expect(200);
