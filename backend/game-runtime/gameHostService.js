@@ -14,24 +14,29 @@ const TICK_MS = 80;
 const STREAM_WINDOW_MS = 50;
 // 事件模式：未声明 = legacy（内置核心，只收 sensor 事件）；'v2' = 通用设备事件（见契约第 3 节）
 const EVENTS_MODE_V2 = 'v2';
+
+function snapshotForRelease(snapshot, release) {
+  if (!release) return snapshot;
+  return { ...snapshot, release, version: release.version, packageSha256: release.packageSha256 || null };
+}
 const STOP_CAPABILITIES = ['shock', 'strength', 'motors', 'estim', 'pump', 'lock', 'reporting'];
 // 远程会话下核心设备意图的持有方上限：与设备投影/远程手动输出同一份默认值（远程会话模式方案 §5）
 const DEFAULT_REMOTE_LIMITS = remoteOutputGuard.DEFAULT_REMOTE_LIMITS;
 
-function isHostGame(gameId) {
-  return coreResolver.isHostGame(String(gameId || ''));
+function isHostGame(gameId, game) {
+  return coreResolver.isHostGame(String(gameId || ''), game);
 }
 
-function createCore(gameId, params, random) {
-  return coreResolver.createCore(String(gameId || ''), { params, random });
+function createCore(gameId, params, random, game) {
+  return coreResolver.createCore(String(gameId || ''), { params, random, game });
 }
 
 // hidden 参数只用于工程实现，配置页不显示：启动/改参时一律回落到 manifest 默认值，
 // 避免设备或旧页面把保存过的值带进来。未声明 default 的 hidden 参数保持原值。
-function forceHiddenDefaults(gameId, params) {
+function forceHiddenDefaults(gameId, params, pinnedSpecs) {
   const input = (params && typeof params === 'object' && !Array.isArray(params)) ? { ...params } : {};
-  let specs = [];
-  try {
+  let specs = pinnedSpecs;
+  if (!specs) try {
     const row = coreResolver.listHostGames().find((game) => String(game.id) === String(gameId));
     specs = Array.isArray(row?.params) ? row.params : [];
   } catch (_) {
@@ -48,11 +53,11 @@ function forceHiddenDefaults(gameId, params) {
 // 核心是否要求通用设备事件：manifest.events === 'v2'。
 // 缺省（含两个内置核心与所有既有包）走 legacy 通道，行为与接线前逐字一致。
 // 每局只解析一次，切换版本后重新读包。
-function eventsModeForCore(gameId) {
+function eventsModeForCore(gameId, game) {
   const id = String(gameId || '');
   let mode = 'legacy';
   try {
-    const pkg = coreResolver.resolveGamePackage?.(id);
+    const pkg = coreResolver.resolveGamePackage?.(id, game);
     if (String(pkg?.manifest?.events || '') === EVENTS_MODE_V2) mode = EVENTS_MODE_V2;
   } catch (_) {
     mode = 'legacy';
@@ -60,14 +65,14 @@ function eventsModeForCore(gameId) {
   return mode;
 }
 
-function normalizeDeviceMap(input, gameId = '') {
+function normalizeDeviceMap(input, gameId = '', game) {
   const out = {};
   if (!input || typeof input !== 'object') return out;
   const maxByRole = new Map();
   if (gameId) {
     try {
-      const pkg = coreResolver.resolveGamePackage?.(String(gameId));
-      for (const dev of Array.isArray(pkg?.manifest?.devices) ? pkg.manifest.devices : []) {
+      const specs = game?.devices || coreResolver.resolveGamePackage?.(String(gameId), game)?.manifest?.devices;
+      for (const dev of Array.isArray(specs) ? specs : []) {
         const max = Number(dev?.maxDevices);
         if (dev?.id && Number.isFinite(max) && max > 0) {
           maxByRole.set(String(dev.id), Math.floor(max));
@@ -164,8 +169,8 @@ class GameHostService {
     this.devices.onDeviceRawMessage?.((event) => this._onDeviceRawMessage(event));
   }
 
-  isHostGame(gameId) {
-    return isHostGame(gameId);
+  isHostGame(gameId, game) {
+    return isHostGame(gameId, game);
   }
 
   /** 远程输出当前生效的上限：持有方改完设置，下一条核心意图就用新值（读不到按默认收紧）。 */
@@ -205,37 +210,57 @@ class GameHostService {
       sessionId: session.sessionId,
       gameId: session.gameId,
       gamePath: session.gamePath,
+      release: session.release,
       deviceMap: session.deviceMap,
       source: session.source,
-      snapshot,
+      snapshot: snapshotForRelease(snapshot, session.release),
       errors: session.errors.slice(),
     };
   }
 
-  start({ gameId, deviceMap, params, source = 'local', agentClientId = null, version, gamePath, packageSha256 } = {}) {
-    const game = require('../services/gameService').getGameById(gameId);
-    if (game?.cached || gamePath || version || packageSha256) {
-      require('../services/gameReleaseService').assertInstalled(game, { version, gamePath, packageSha256 });
+  start({ gameId, deviceMap, params, source = 'local', agentClientId = null, version, gamePath, packageSha256, release } = {}) {
+    let game;
+    try {
+      game = require('../services/gameReleaseService').resolveLaunch(gameId, { version, gamePath, packageSha256, release });
+    } catch (error) {
+      if (source === 'remote' && error.code === 'GAME_CACHE_REPAIR_REQUIRED') {
+        error.message = '请先在被控端联网打开本机游戏以修复旧缓存，再从主控端重新开始。';
+      }
+      throw error;
     }
-    if (!isHostGame(gameId)) {
+    if (!isHostGame(gameId, game)) {
       const error = new Error('该游戏尚未接入 HostRuntime');
       error.code = 'GAME_NOT_HOSTED';
       throw error;
     }
-    require('../services/consoleHandoff').assertReleased();
+    const normalized = normalizeDeviceMap(deviceMap, gameId, game);
+    require('../services/consoleHandoff').assertReleased(normalized);
+    const nowMs = this.now();
+    const paramSpecs = game?.params || coreResolver.listHostGames().find((row) => row.id === gameId)?.params || [];
+    let runtime, started;
+    try {
+      const core = createCore(String(gameId), forceHiddenDefaults(gameId, params, paramSpecs), this.random, game);
+      runtime = new GameCoreRuntime(core);
+      started = core.start(nowMs);
+      if (game?.cached && (!started || typeof started !== 'object' || typeof started.then === 'function' ||
+          (started.effects != null && !Array.isArray(started.effects)) || !runtime.snapshot())) {
+        throw Object.assign(new Error('游戏核心初始化结果无效'), { code: 'GAME_CORE_INVALID' });
+      }
+    } catch (error) {
+      throw require('../services/gameReleaseService').recoverFailedCore(game, error);
+    }
+    // Do not publish a session or apply any effects until the core has actually initialized.
     if (this.session) this.stop({ reason: 'replaced' });
     this.endedSnapshot = null;
-    const nowMs = this.now();
-    const core = createCore(String(gameId), forceHiddenDefaults(gameId, params), this.random);
-    const runtime = new GameCoreRuntime(core);
-    const normalized = normalizeDeviceMap(deviceMap, gameId);
     const session = {
       sessionId: randomUUID(),
       gameId: String(gameId),
       gamePath: game?.gamePath,
+      release: game?.release,
+      paramSpecs,
       deviceMap: normalized,
       roles: roleIndex(normalized),
-      eventsMode: eventsModeForCore(gameId),
+      eventsMode: eventsModeForCore(gameId, game),
       source: source || 'local',
       runtime,
       errors: [],
@@ -249,7 +274,6 @@ class GameHostService {
       agentClientId: typeof agentClientId === 'string' && agentClientId ? agentClientId : null,
     };
     this.session = session;
-    const started = core.start(nowMs);
     this._applyResult(session, started, nowMs);
     session.tickTimer = this.setRepeating(() => {
       if (this.session === session) this.tick(this.now());
@@ -262,8 +286,9 @@ class GameHostService {
       sessionId: session.sessionId,
       gameId: session.gameId,
       deviceMap: session.deviceMap,
-      snapshot: runtime.snapshot(),
+      snapshot: this.getStatus().snapshot,
       runtimeMode: 'host',
+      release: session.release,
     };
   }
 
@@ -301,7 +326,8 @@ class GameHostService {
     if (!hasStopAll) this._resetMappedDevices(session, reason);
     this._clearRemoteWatchdog(session);
     this._clearTick(session);
-    this.endedSnapshot = result.snapshot || session.runtime.snapshot();
+    this.endedSnapshot = { ...snapshotForRelease(result.snapshot || session.runtime.snapshot(), session.release),
+      gameSessionId: session.sessionId };
     this.session = null;
     this._notify();
     // 结束快照不能等窗口合并：直接发一次全量，订阅者立刻看到 ended
@@ -311,7 +337,7 @@ class GameHostService {
   }
 
   setParams(params) {
-    return this._withSession((session) => session.runtime.core.setParams(forceHiddenDefaults(session.gameId, params)));
+    return this._withSession((session) => session.runtime.core.setParams(forceHiddenDefaults(session.gameId, params, session.paramSpecs)));
   }
 
   action(action, payload) {
@@ -366,7 +392,7 @@ class GameHostService {
       if (!hasStopAll) this._resetMappedDevices(session, result.snapshot.endReason || 'ended');
       this._clearRemoteWatchdog(session);
       this._clearTick(session);
-      this.endedSnapshot = result.snapshot;
+      this.endedSnapshot = { ...snapshotForRelease(result.snapshot, session.release), gameSessionId: session.sessionId };
       this.session = null;
       playCarrierBus.emitPlayCarrierExit({ kind: 'host', reason: 'ended', source: session.source });
     }

@@ -50,7 +50,7 @@ router.get('/:id', async (req, res) => {
     if (!g) return sendError(res, 'REGISTRY_GAME_NOT_FOUND', '远程仓库无此游戏', 404);
     res.json(g);
   } catch (e) {
-    sendError(res, 'REGISTRY_DETAIL_FAILED', e?.message || String(e), 502);
+    sendError(res, e?.code || 'REGISTRY_DETAIL_FAILED', e?.message || String(e), e?.status || 502);
   }
 });
 

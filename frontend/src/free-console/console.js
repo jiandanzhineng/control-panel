@@ -9,6 +9,7 @@
   let english = false, mobile = false, mixed = true, selected = '', draft = null
   let prefs = { order: [], devices: {} }, locked = true, error = '', session = ''
   let devices = new Map(), layout = '', port, requestId = 0, seq = 0, generation = 0, reason = ''
+  let unresolved = []
   const pending = new Map(), runs = new Map(), logs = []
   const t = (zh, en) => english ? en : zh
   const fields = {
@@ -230,8 +231,10 @@
       if (reply.locked && !locked) runs.clear()
       locked = !!reply.locked
       reason = reply.reason || ''
+      unresolved = reply.unresolved || []
+      if (unresolved.length && error.endsWith(unconfirmed())) error = ''
       reopenRequired = !!reply.reopenRequired
-      const signature = JSON.stringify([locked, reason, reopenRequired, ...[...devices.values()].map(d =>
+      const signature = JSON.stringify([locked, reason, unresolved, reopenRequired, ...[...devices.values()].map(d =>
         [d.id, d.type, d.name, d.epoch, d.connected, d.connectionType, M.fields(d)])])
       if (!devices.has(selected)) selected = devices.keys().next().value || ''
       if (signature !== layout) {
@@ -269,6 +272,7 @@
     if ([...runs.values()].some(active)) error = unconfirmed()
     else if (failed) error = t('设备服务连接中断', 'Device service unavailable')
     session = layout = reason = ''
+    unresolved = []
     reopenRequired = false
     syncing = false
     locked = true
@@ -299,7 +303,7 @@
     const r = state(d)
     if (!d.connected) return t('离线', 'Offline')
     if (r.stopping) return t('正在停止', 'Stopping')
-    if (r.uncertain) return t('停止未确认', 'Check device')
+    if (r.uncertain || unresolved.some(item => item.id === d.id)) return t('停止未确认', 'Check device')
     if (r.running) return t('运行中', 'Running')
     if (r.paused) return t('已暂停', 'Paused')
     if (locked) return t('只读', 'Read only')
@@ -384,10 +388,11 @@
   function panel(d) {
     const p = profile(d), r = state(d)
     const visible = p.order.filter(k => !p.hidden.includes(k))
-    const disabled = locked || !d.connected || r.uncertain || r.stopping
+    const needsStop = unresolved.some(item => item.id === d.id)
+    const disabled = locked || !d.connected || r.uncertain || r.stopping || needsStop
     if (mixed && !visible.length && !active(r) && !r.paused && !canStop(d) && M.fields(d).reads.length) return ''
     const hidden = hiddenLevels(d)
-    if (mixed && !visible.length && !active(r) && !r.paused && !hidden.length && p.order.length) return ''
+    if (mixed && !visible.length && !needsStop && !active(r) && !r.paused && !hidden.length && p.order.length) return ''
     const toggle = r.running ? t('暂停', 'Pause') : r.paused ? t('继续', 'Resume') : t('开始', 'Start')
     const duration = Math.min(r.duration, limited(r) ? 10 : 900)
     return `<article ${deviceAttr(d)}>
@@ -448,7 +453,10 @@
   }
   function notice() {
     const reopen = reopenRequired || reason === 'reopen-required'
-    const warning = reason === 'stop-unconfirmed' ? unconfirmed() :
+    const warning = unresolved.length ? unresolved.map(d => `${nameOf(d)} · ${d.connected
+      ? t('停止未确认，请再次点击停止', 'Stop unconfirmed. Press Stop again.')
+      : t('停止未确认，请重连设备后点击停止', 'Stop unconfirmed. Reconnect the device and press Stop.')}`).join('；') :
+      reason === 'stop-unconfirmed' ? unconfirmed() :
       reopen ? t('控制会话已结束', 'Session ended') :
       locked && session ? t('游戏、远程或升级占用中，当前只读', 'Read only during play, remote sessions or updates') : ''
     const msg = error || warning

@@ -315,7 +315,9 @@ describe('BLE OTA client', () => {
       gatt.client.controlCharacteristic.writeValueWithResponse = (bytes) => bytes[0] === CMD.ABORT
         ? gatt.writes.push(CMD.ABORT) : send(bytes);
       const run = gatt.client.run(payload(1));
-      const assertion = expect(run).rejects.toMatchObject({ code: 'BLE_OTA_ABORTED' });
+      const assertion = expect(run).rejects.toMatchObject({
+        code: outcome === 'ack' ? 'BLE_OTA_ABORTED' : 'BLE_OTA_ABORT_UNCONFIRMED',
+      });
       await started;
       const abort = gatt.client.abort({ timeoutMs: 30 });
       await jest.advanceTimersByTimeAsync(29);
@@ -324,7 +326,9 @@ describe('BLE OTA client', () => {
       if (outcome === 'ack') gatt.ack(0, 0xfe);
       else if (outcome === 'disconnect') gatt.disconnect();
       else await jest.advanceTimersByTimeAsync(1);
-      await expect(abort).resolves.toEqual({ aborted: true });
+      await expect(abort).resolves.toMatchObject(outcome === 'ack'
+        ? { aborted: true }
+        : { aborted: false, code: 'BLE_OTA_ABORT_UNCONFIRMED' });
       await assertion;
       expect(gatt.listeners.size).toBe(0);
       expect(jest.getTimerCount()).toBe(0);

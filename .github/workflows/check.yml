@@ -29,5 +29,7 @@ jobs:
         run: npm ci --prefix backend
       - name: Install frontend dependencies
         run: npm ci --prefix frontend
+      - name: Verify game bundling policy
+        run: python -B scripts/test_bundle_official_games.py
       - name: Test and build desktop
         run: npm run check

@@ -1,5 +1,6 @@
 import { isHostRuntime } from './gameRuntimeSession.ts'
 import { checkCachePath, releaseError } from './gameRelease.ts'
+import type { ReleaseIdentity } from './gameCatalog.ts'
 
 export { isHostRuntime }
 
@@ -8,7 +9,7 @@ export async function requestGameStart(
   deviceMapping: Record<string, unknown>,
   parameters: Record<string, unknown>,
   defer = false,
-  extra: { gamePath?: string; externalUrl?: string; version?: string; packageSha256?: string } = {},
+  extra: { gamePath?: string; externalUrl?: string; version?: string; packageSha256?: string; release?: ReleaseIdentity } = {},
 ) {
   const response = await fetch(`/api/games/${encodeURIComponent(id)}/start`, {
     method: 'POST',

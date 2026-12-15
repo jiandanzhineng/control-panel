@@ -1,6 +1,7 @@
 const { createFreeConsole } = require('../services/freeConsoleService');
 const connections = require('../services/deviceConnectionService');
 const registry = require('../devices/registry');
+const handoff = require('../services/consoleHandoff');
 
 let consoleService, devices, rows, lock, read, time, session, onStopFailure, unsub;
 
@@ -46,9 +47,68 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  handoff.bind(null);
   unsub();
   await consoleService.shutdown();
   jest.useRealTimers();
+});
+
+test('an offline unconfirmed stop fences that id but not an unrelated local game', async () => {
+  handoff.bind(consoleService);
+  add('A', 'TD01', 'ble', {}, 'Living room');
+  add('B', 'TD01');
+  sync();
+  await consoleService.send(payload('A', 1, { power: 5 }));
+  connections.unregisterConnection('A', 'ble');
+  rows.delete('A');
+  consoleService.sweep();
+  await jest.advanceTimersByTimeAsync(0);
+  expect(sync().unresolved).toEqual([{ id: 'A', name: 'Living room', connected: false }]);
+  await consoleService.close({ session });
+  ({ session } = await consoleService.open({}));
+  sync();
+  await consoleService.send(payload('B', 2, null, 1, 'stop'));
+  await expect(handoff.prepare({ deviceMap: { motor: ['B'] } })).resolves.toBeUndefined();
+  expect(() => handoff.assertReleased({ motor: ['B'] })).not.toThrow();
+  expect(() => handoff.assertReleased({ motor: ['A', 'B'] })).toThrow();
+  expect(() => handoff.assertReleased()).toThrow();
+  expect(() => handoff.assertReleased({ motor: [null] })).toThrow();
+  add('A', 'TD01');
+  ({ session } = await consoleService.open({}));
+  expect(sync().unresolved[0].connected).toBe(true);
+  await expect(consoleService.send(payload('A', 3, { power: 5 }))).rejects.toMatchObject({ status: 423 });
+  await consoleService.send(payload('A', 4, null, 1, 'stop'));
+  expect(sync().unresolved).toBeUndefined();
+  expect(() => handoff.assertReleased()).not.toThrow();
+});
+
+test('a late stop timeout on an old link cannot undo a newer explicit stop', async () => {
+  add('A', 'TD01', 'ble');
+  connections.registerConnection('A', 'serial', { send() {} });
+  sync();
+  await consoleService.send(payload('A', 1, { power: 5 }));
+  devices.invokeDeviceCapabilityAndWait.mockReturnValueOnce(deferred().promise);
+  connections.setControlConnection('A', 'serial');
+  sync();
+  await consoleService.send(payload('A', 2, null, 1, 'stop'));
+  await jest.advanceTimersByTimeAsync(2500);
+  expect(sync().unresolved).toBeUndefined();
+  expect(consoleService.ownsOutputs()).toBe(false);
+  await expect(consoleService.send(payload('A', 3, { power: 5 }))).resolves.toEqual({ ok: true });
+});
+
+test('a scoped handoff cannot bypass a write that has not settled', async () => {
+  handoff.bind(consoleService);
+  add('A', 'TD01');
+  sync();
+  const delayed = deferred();
+  devices.invokeDeviceCapabilityAndWait.mockReturnValueOnce(delayed.promise);
+  const sent = expect(consoleService.send(payload('A', 1, { power: 5 }))).rejects.toMatchObject({ status: 502 });
+  await expect(handoff.prepare({ deviceMap: { motor: ['B'] } })).rejects.toMatchObject({ code: 'FREE_CONSOLE_BUSY' });
+  delayed.resolve({ ok: true });
+  await sent;
+  await jest.advanceTimersByTimeAsync(0);
+  expect(() => handoff.assertReleased()).not.toThrow();
 });
 
 test('sync uses nickname and authoritative epoch, hides projections and declares only real actions', () => {

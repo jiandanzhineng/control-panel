@@ -32,7 +32,10 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
   const pending = new Map();
   const stops = new Map();
   const stopFailures = new Map();
-  const ownsOutputs = () => outputs.size + stops.size + pending.size + stopFailures.size > 0;
+  // Never hand off while work is in flight. Once drained, a game with a
+  // known device map only needs to fence the affected physical devices.
+  const ownsOutputs = ids => outputs.size + stops.size + pending.size > 0 ||
+    (ids ? ids.some(id => stopFailures.has(id)) : stopFailures.size > 0);
   const consoleProperties = id => devices.getConsoleProperties
     ? devices.getConsoleProperties(id) ?? {} : devices.getReportedProperties?.(id);
 
@@ -68,7 +71,7 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
   const keyOf = target => JSON.stringify([target.id, target.epoch]);
   const hasUnsettledWrite = id => [...pending.values()].some(op => op.id === id && op.writing);
   const rememberFailure = (target, error) => {
-    stopFailures.set(target.id, target.epoch);
+    stopFailures.set(target.id, { epoch: target.epoch, name: target.name });
     try { onStopFailure(target, error); } catch (_) {}
   };
 
@@ -85,14 +88,14 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
       // A stop sent before SET settles cannot fence a late transport write.
       if (operation.writing && (explicit || run?.levels.size)) {
         operation.restop = { run, explicit };
-        stopFailures.set(target.id, target.epoch);
+        stopFailures.set(target.id, { epoch: target.epoch, name: target.name });
       }
     }
     if (!explicit && !run?.levels.size) {
       if (run) outputs.delete(target.id);
       return Promise.resolve();
     }
-    const stop = { explicit };
+    const stop = { explicit, id: target.id };
     let task;
     try {
       if (!matches(target) || isPortBusy(target)) throw stale();
@@ -104,7 +107,13 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
         if (stops.get(key) !== stop) throw new Error(STOP_UNCONFIRMED);
         if (!results.every(r => r.status === 'fulfilled' && r.value === true)) throw new Error(STOP_UNCONFIRMED);
         if (hasUnsettledWrite(target.id)) throw new Error('前一条设备写入尚未确认完成');
-        if (explicit || stopFailures.get(target.id) === target.epoch) stopFailures.delete(target.id);
+        if (explicit && !matches(target)) throw stale();
+        if (explicit) {
+          for (const old of stops.values()) {
+            if (old !== stop && old.id === target.id) old.superseded = true;
+          }
+        }
+        if (explicit || stopFailures.get(target.id)?.epoch === target.epoch) stopFailures.delete(target.id);
       });
     } catch (error) { task = Promise.reject(error); }
     // Dispatch compensation immediately, even if the first stop is still in flight.
@@ -114,7 +123,7 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
       task = Promise.allSettled([existing.task, latest]).then(() => latest);
     }
     stop.task = task.catch(error => {
-      if (stops.get(key) === stop) rememberFailure(target, error);
+      if (stops.get(key) === stop && !stop.superseded) rememberFailure(target, error);
       throw failure(error.status === 504 ? 504 : 502, 'FREE_CONSOLE_STOP_UNCONFIRMED', '停止未确认，请检查设备');
     }).finally(() => {
       if (stops.get(key) !== stop) return;
@@ -202,10 +211,14 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
     active.wasWritable ||= !lock;
     active.seen = new Map(lock || active.barrier ? [] : list.filter(d => d.connected).map(d => [d.id, `${d.epoch}/${d.type}`]));
     const reason = lock || (stopFailures.size ? STOP_UNCONFIRMED : active.barrier ? 'reopen-required' : null);
+    const unresolved = lock ? [] : [...stopFailures].map(([id, info]) => ({
+      id, name: info.name, connected: list.some(d => d.id === id && d.connected),
+    }));
     return { devices: list.map(target => {
       const { bridge: _bridge, directBrand: _direct, splitChannels: _split, protectedOutput: _safe, ...d } = target;
       return { ...d, capabilities: publicCapabilities(target), writableLevels: writableFields(target) };
-    }), locked: Boolean(lock || active.barrier), reopenRequired: active.barrier, ...(reason ? { reason } : {}) };
+    }), locked: Boolean(lock || active.barrier), reopenRequired: active.barrier,
+    ...(unresolved.length ? { unresolved } : {}), ...(reason ? { reason } : {}) };
   }
 
   function guard(active, target) {

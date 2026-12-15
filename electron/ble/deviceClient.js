@@ -765,7 +765,7 @@ class BleDeviceClient {
     if (this.activeOtaClient) {
       const client = this.activeOtaClient;
       const res = await client.abort();
-      if (res?.aborted === true && client.gattWedged && this.connected) {
+      if ((res?.aborted || res?.code === 'BLE_OTA_ABORT_UNCONFIRMED') && client.gattWedged && this.connected) {
         this.tripGattCircuitBreaker(this.connectionGeneration);
       }
       return { ok: true, ...res };

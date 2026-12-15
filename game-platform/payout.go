@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -233,7 +234,11 @@ func (a *App) setGameOwner(ctx context.Context, gameID, email, authorName, opera
 		gameID, authorID, authorName, operator, now); err != nil {
 		return assignedOwner{}, err
 	}
-	return assignedOwner{GameID: gameID, AuthorID: authorID, AuthorName: authorName, Email: authorEmail, PhoneMasked: phoneMasked, SetBy: operator, SetAt: now}, nil
+	owner := assignedOwner{GameID: gameID, AuthorID: authorID, AuthorName: authorName, Email: authorEmail, PhoneMasked: phoneMasked, SetBy: operator, SetAt: now}
+	if err := a.rebuildRegistry(ctx); err != nil {
+		return owner, fmt.Errorf("归属已保存，但公开目录刷新失败；请重建 registry: %w", err)
+	}
+	return owner, nil
 }
 
 // errGameOwnerEmailMissing 表示指定归属时给的邮箱还没有在投稿平台登录过。
