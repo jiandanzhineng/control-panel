@@ -62,7 +62,7 @@ function packageUrlFor(entry) {
   try {
     const url = /^https?:\/\//i.test(entry.packageUrl)
       ? new URL(entry.packageUrl)
-      : new URL(entry.packageUrl, gameRegistryService.getSource());
+      : new URL(entry.packageUrl, entry.registrySource || gameRegistryService.getSource());
     if (url.protocol === 'http:' || url.protocol === 'https:') return url.toString();
   } catch (_) {
     // Invalid URL.
@@ -90,6 +90,7 @@ function readMatchingMeta(entry) {
     const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (meta.id !== entry.id || meta.version !== entry.version || !isSha256(meta.packageSha256)
       || meta.packageSha256.toLowerCase() !== entry.packageSha256.toLowerCase()) return null;
+    if (entry.registrySource !== undefined && (meta.registrySource ?? null) !== entry.registrySource) return null;
     return { dir, meta };
   } catch (_) {
     return null;
@@ -124,8 +125,44 @@ function migrateLegacyCache(entry) {
 }
 
 // 同步、只读、离线；仅返回实际通过校验的 index.html 中的原始 manifest。
-function verifiedCache(id, version, packageSha256) {
-  return readVerifiedCache({ id, version, packageSha256 }, false);
+function verifiedCache(id, version, packageSha256, registrySource) {
+  return readVerifiedCache({ id, version, packageSha256, registrySource }, false);
+}
+
+function assertCacheIdentity(entry) {
+  const target = gameCacheDir(entry.id, entry.version);
+  const metaPath = path.join(target, META_FILE);
+  if (!fs.lstatSync(metaPath, { throwIfNoEntry: false })?.isFile()) return;
+  let meta;
+  try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch (_) { return; }
+  if ((isSha256(meta.packageSha256) && meta.packageSha256.toLowerCase() !== entry.packageSha256.toLowerCase()) ||
+      (meta.registrySource && meta.registrySource !== entry.registrySource)) {
+    throw cacheError('GAME_RELEASE_CONFLICT', '本机已有同版本但摘要或来源不同的游戏包', 409);
+  }
+}
+
+function adoptLegacyCache(entry, beforeCommit) {
+  const cached = readMatchingMeta({ ...entry, registrySource: null });
+  if (!cached || cached.meta.registrySource || !Array.isArray(entry.files) || !entry.files.length) return false;
+  let verified;
+  try { verified = verifyDirectory(cached.dir, entry, cached.meta.files); } catch (_) { return false; }
+  beforeCommit?.(verified.manifest, cached.dir);
+  writeMeta(cached.dir, { ...cached.meta, files: verified.files, registrySource: entry.registrySource, packageUrl: packageUrlFor(entry) });
+  return true;
+}
+
+function verifyBuiltinUpgrade(entry, validate) {
+  // A crash can leave the cache source stamped, but the selection not yet persisted.
+  const cached = readMatchingMeta(entry) || readMatchingMeta({ ...entry, registrySource: null });
+  if (!cached) return null;
+  const { dir, meta } = cached;
+  // Without registry files, only accept the old ZIP-derived inventory and the matching official
+  // package location. The saved URL alone is never evidence and is never fetched here.
+  if (entry.files === undefined && (!meta.files || !entry.packageUrl || meta.packageUrl !== packageUrlFor(entry))) return null;
+  const { manifest, files } = verifyDirectory(dir, entry, meta.files);
+  validate(manifest, dir);
+  if (!meta.registrySource || !meta.files) writeMeta(dir, { ...meta, files, registrySource: entry.registrySource });
+  return manifest;
 }
 
 function statusForEntry(entry, installed) {
@@ -216,6 +253,7 @@ async function installPackage(entry, beforeCommit, redirect) {
       id: entry.id,
       version: entry.version,
       packageSha256: entry.packageSha256,
+      registrySource: entry.registrySource,
       packageUrl,
       installedAt: Date.now(),
       files,
@@ -236,21 +274,28 @@ async function installGame(id) {
   return installEntry(entry);
 }
 
-async function installEntry(entry, beforeCommit, { redirect = 'follow' } = {}) {
+async function installEntry(entry, beforeCommit, { redirect = 'follow', immutable = false } = {}) {
   if (!isCacheable(entry)) {
     throw cacheError('GAME_CACHE_NOT_CACHEABLE', '该游戏未提供完整缓存包', 400);
   }
   const dir = gameCacheDir(entry.id, entry.version);
-  const key = entry.packageSha256.toLowerCase();
-  const pending = installs.get(dir);
+  if (immutable) assertCacheIdentity(entry);
+  const key = JSON.stringify([entry.packageSha256.toLowerCase(), entry.registrySource]);
+  const lock = process.platform === 'win32' ? dir.toLowerCase() : dir;
+  const pending = installs.get(lock);
   if (pending) {
     if (pending.key !== key) throw cacheError('GAME_RELEASE_CHANGED', '游戏包已变化，请重新打开配置', 409);
     return pending.job;
   }
-  if (readVerifiedCache(entry, true)) return statusForEntry(entry, true);
+  const manifest = readVerifiedCache(entry, true);
+  if (manifest) {
+    beforeCommit?.(manifest, dir);
+    return statusForEntry(entry, true);
+  }
+  if (immutable && adoptLegacyCache(entry, beforeCommit)) return statusForEntry(entry, true);
 
-  const job = installPackage(entry, beforeCommit, redirect).finally(() => installs.delete(dir));
-  installs.set(dir, { key, job });
+  const job = installPackage(entry, beforeCommit, redirect).finally(() => installs.delete(lock));
+  installs.set(lock, { key, job });
   return job;
 }
 
@@ -298,6 +343,7 @@ module.exports = {
   installGame,
   installEntry,
   migrateLegacyCache,
+  verifyBuiltinUpgrade,
   needsLegacyRepair,
   repairLegacyCache,
   repairRequired,

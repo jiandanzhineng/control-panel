@@ -117,7 +117,7 @@
           :authorized="!!status.authorized"
           :connection="connection"
           :snapshot="status.snapshot || null"
-          :params-schema="selectedGame?.params || []"
+          :params-schema="runningParamsSchema"
           :page-path="operatorPagePath"
           @params="saveParams"
         />
@@ -139,7 +139,11 @@ import PlayParamsForm from './PlayParamsForm.vue'
 import RemoteDevicePanel from './RemoteDevicePanel.vue'
 import GameRuntimeView from '../views/GameRuntimeView.vue'
 import { stopGameRuntime } from '../api/gameRuntime'
-import { resolveGamePagePath } from '../play/gamePagePath'
+import { readRemoteGame } from '../play/gamePagePath'
+import { releaseKey } from '../play/gameCatalog'
+import { remoteReleaseKey, remoteStartFields, sessionRemoteRelease, type RemoteRelease } from '../remote/remoteHostLaunch'
+import { friendlyMessage } from '../api/errorMessage'
+import { compatibleParameters } from '../play/compatibleParameters'
 import { createGameStateStream, type GameStateStreamHandle } from '../play/gameStateStreamClient'
 import {
   authorizeRemoteGame,
@@ -170,12 +174,14 @@ const deviceMap = reactive<Record<string, string[]>>({})
 const params = reactive<Record<string, any>>({})
 let timer: ReturnType<typeof setInterval> | null = null
 let stream: GameStateStreamHandle | null = null
-let configuredGameId = ''
+let configuredGameKey = ''
 const connection = ref<'live' | 'reconnecting'>('live')
 
 const hostGames = computed(() => (status.value.games || []).filter((game) => game.runtimeMode === 'host'))
 const selectedGame = computed(() => hostGames.value.find((game) => game.id === gameId.value))
+const selectedConfigKey = computed(() => configKey(gameId.value, selectedGame.value))
 const operatorPagePath = ref('')
+const runningParamsSchema = ref<any[]>([])
 let resolvingPageFor = ''
 let pagePathFor = ''
 
@@ -236,7 +242,10 @@ const blocking = computed(() => {
   return items
 })
 
-function configKey(id: string) { return `gameConfig:remote:${id}` }
+function configKey(id: string, game?: RemoteRelease) {
+  const key = game?.release ? releaseKey(game.release) : game && remoteReleaseKey(game)
+  return `gameConfig:remoteRoom:${JSON.stringify([id, key])}`
+}
 
 function resetParams() {
   for (const key of Object.keys(params)) delete params[key]
@@ -248,10 +257,10 @@ function configureGame(id: string) {
   resetParams()
   const game = hostGames.value.find((item) => item.id === id)
   if (!game) return
-  configuredGameId = id
+  configuredGameKey = configKey(id, game)
   localStorage.setItem('remoteGame:selectedGame', id)
   let saved: any = null
-  try { saved = JSON.parse(localStorage.getItem(configKey(id)) || 'null') } catch (_) {}
+  try { saved = JSON.parse(localStorage.getItem(configuredGameKey) || 'null') } catch (_) {}
   for (const role of game.devices || []) {
     const options = availableDevices(role)
     const prior = saved?.deviceMap?.[role.id]
@@ -259,19 +268,18 @@ function configureGame(id: string) {
       ? prior.filter((deviceId: string) => options.some((device) => device.id === deviceId))
       : (options[0] ? [options[0].id] : [])
   }
-  for (const spec of game.params || []) {
-    // hidden 参数不读取保存值，保持 resetParams 写入的 manifest 默认值。
-    if (spec?.hidden !== true && saved?.params?.[spec.key] !== undefined) params[spec.key] = saved.params[spec.key]
-  }
+  Object.assign(params, compatibleParameters(game.params?.filter((spec) => spec?.hidden !== true), saved?.params));
 }
 
-watch(gameId, (id) => { configureGame(id) })
+watch(selectedConfigKey, (key) => {
+  if (key !== configuredGameKey && !status.value.snapshot?.running) configureGame(gameId.value)
+})
 
 function applyStatus(next: any) {
   status.value = next || { active: false }
   if (status.value.snapshot?.running && status.value.snapshot.gameId) gameId.value = status.value.snapshot.gameId
   if (!hostGames.value.some((game) => game.id === gameId.value)) gameId.value = hostGames.value[0]?.id || ''
-  if (gameId.value && configuredGameId !== gameId.value) configureGame(gameId.value)
+  if (gameId.value && !status.value.snapshot?.running && configuredGameKey !== selectedConfigKey.value) configureGame(gameId.value)
 }
 
 // 状态来自 SSE（先全量后增量）；失败由流客户端自己回落轮询，这里只负责兜错
@@ -354,11 +362,18 @@ async function startGame() {
   if (blocking.value.length || busy.value) return
   busy.value = true
   try {
-    await sendRemoteGameCommand('game.start', { gameId: gameId.value, gameName: selectedGame.value?.title || undefined, deviceMap: { ...deviceMap }, params: withHiddenDefaults(selectedGame.value?.params, params) })
-    localStorage.setItem(configKey(gameId.value), JSON.stringify({ deviceMap, params }))
+    const game = selectedGame.value
+    const id = gameId.value
+    const key = selectedConfigKey.value
+    const local = game && await readRemoteGame(id, game)
+    if (!game || !local?.release) throw new Error(t('gameCatalog.remoteLocalMissing'))
+    if (key !== selectedConfigKey.value || !controls.value.start || blocking.value.length) return
+    await sendRemoteGameCommand('game.start', { gameId: id, gameName: game.title, ...remoteStartFields(local.release, game),
+      deviceMap: { ...deviceMap }, params: withHiddenDefaults(game.params, params) })
+    localStorage.setItem(key, JSON.stringify({ deviceMap, params }))
     error.value = ''
     await refresh()
-  } catch (e: any) { error.value = e?.message || t('remoteGame.commandFailed') }
+  } catch (e) { error.value = friendlyMessage(e, t, t('remoteGame.commandFailed')) }
   finally { busy.value = false }
 }
 
@@ -385,22 +400,20 @@ async function stopRunningGame() {
   finally { busy.value = false }
 }
 
-// 远程主控侧：游戏页面也在本机 iframe 加载（与设备端同一套原始 UI），需要本机有游戏包。
-// 注册表游戏首次要下载安装，可能几秒；同一 gameId 只允许一个解析在飞（否则并发安装会互相覆盖），
-// 失败时自动重试再报错（F5：首次启动不出 iframe）。
-async function ensureOperatorPage(id: string) {
-  if (!id) return
-  if (resolvingPageFor === id) return
-  if (operatorPagePath.value && pagePathFor === id) return
-  resolvingPageFor = id
+// 远程主控画面只查询本机相同发行包，不后台安装。
+async function ensureOperatorPage(id: string, remote: RemoteRelease, target: string) {
+  if (resolvingPageFor === target || (operatorPagePath.value && pagePathFor === target)) return
+  resolvingPageFor = target
   let attempt = 0
   while (attempt < 3) {
     attempt += 1
     try {
-      const path = await resolveGamePagePath(id)
-      if (path) {
-        operatorPagePath.value = path
-        pagePathFor = id
+      const local = await readRemoteGame(id, remote)
+      if (resolvingPageFor !== target) return
+      if (local) {
+        runningParamsSchema.value = Array.isArray(local.params) ? local.params : []
+        operatorPagePath.value = local.gamePath
+        pagePathFor = target
         error.value = ''
         resolvingPageFor = ''
         return
@@ -408,21 +421,37 @@ async function ensureOperatorPage(id: string) {
     } catch (_) { /* 继续重试 */ }
     if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 800 * attempt))
   }
+  if (resolvingPageFor !== target) return
   operatorPagePath.value = ''
+  runningParamsSchema.value = []
   pagePathFor = ''
   resolvingPageFor = ''
   error.value = t('gameRuntime.pageUnavailable')
 }
 
-watch(() => [status.value.role, status.value.snapshot?.gameId, status.value.snapshot?.running], () => {
+const operatorRelease = computed(() => sessionRemoteRelease(status.value.snapshot?.gameId || '', status.value))
+const operatorRenderKey = computed(() => operatorRelease.value
+  ? JSON.stringify([status.value.gameSessionId, status.value.snapshot?.gameId, remoteReleaseKey(operatorRelease.value)]) : '')
+watch([() => status.value.role, () => status.value.snapshot?.gameId, () => status.value.snapshot?.running, operatorRenderKey], () => {
   const id = status.value.snapshot?.gameId || ''
   if (status.value.role !== 'operator' || !status.value.snapshot?.running || !id) {
     operatorPagePath.value = ''
+    runningParamsSchema.value = []
     resolvingPageFor = ''
     pagePathFor = ''
     return
   }
-  void ensureOperatorPage(id)
+  const remote = operatorRelease.value
+  if (pagePathFor !== operatorRenderKey.value) {
+    operatorPagePath.value = ''
+    runningParamsSchema.value = []
+  }
+  if (!remote) {
+    resolvingPageFor = ''
+    error.value = t('gameCatalog.remoteLocalMissing')
+    return
+  }
+  void ensureOperatorPage(id, remote, operatorRenderKey.value)
 })
 
 async function sendDeviceCommand(type: string, payload: Record<string, unknown>) {

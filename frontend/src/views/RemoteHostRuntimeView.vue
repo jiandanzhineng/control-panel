@@ -31,7 +31,9 @@ import { clearActivePlay, useActivePlay } from '../composables/useActivePlay'
 import { getRemoteGameStatus, sendRemoteGameCommand } from '../api/remoteGame'
 import { createGameStateStream } from '../play/gameStateStreamClient'
 import { classifyRemoteHostFrame, remoteHostStopPayload, type RemoteHostRunStatus, type RemoteHostRunTarget } from '../remote/remoteHostRun'
-import { resolveGamePagePath } from '../play/gamePagePath'
+import { readRemoteGame } from '../play/gamePagePath'
+import { parseRelease } from '../play/gameCatalog'
+import { matchesRemoteRelease, sessionRemoteRelease } from '../remote/remoteHostLaunch'
 import { errorCode, friendlyMessage } from '../api/errorMessage'
 
 const { t } = useI18n()
@@ -47,7 +49,7 @@ const error = ref('')
 const pagePath = ref('')
 let loadingPageFor: RemoteHostRunTarget | null = null
 const gameId = computed(() => status.value?.snapshot?.gameId || target.value?.gameId || '')
-const paramsSchema = computed(() => status.value?.games?.find((game) => game.id === gameId.value)?.params || [])
+const paramsSchema = ref<any[]>([])
 const waitingMessage = computed(() => {
   if (!target.value?.gameSessionId) return 'remoteHostRun.sessionIdMissing'
   if (reconnecting.value) return 'gameRuntime.reconnecting'
@@ -86,12 +88,24 @@ watch([() => !!status.value, gameId, target], async () => {
   loadingPageFor = run
   // 画面用本机安装的同一游戏包（与被控端同版本，启动前已校验）
   try {
+    const requested = parseRelease(route.query.release)
+    const remote = sessionRemoteRelease(id, status.value) || (requested && { release: requested })
+    if (!remote || (requested && !matchesRemoteRelease(requested, remote))) {
+      error.value = t('playConfig.releaseChanged')
+      return
+    }
     for (let attempt = 1; attempt <= 3 && isCurrent(run); attempt += 1) {
-      const path = await resolveGamePagePath(id).catch(() => '')
+      const local = await readRemoteGame(id, remote, requested).catch(() => null)
       if (!isCurrent(run)) return
-      if (path) { pagePath.value = path; return }
+      if (local) {
+        paramsSchema.value = local.params || []
+        pagePath.value = local.gamePath
+        return
+      }
       if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 800 * attempt))
     }
+    if (isCurrent(run)) error.value = t('gameRuntime.pageUnavailable')
+  } catch {
     if (isCurrent(run)) error.value = t('gameRuntime.pageUnavailable')
   } finally {
     if (loadingPageFor === run) loadingPageFor = null
@@ -138,6 +152,7 @@ onMounted(() => {
     status.value = null
     reconnecting.value = delayed.value = stopping.value = false
     error.value = pagePath.value = ''
+    paramsSchema.value = []
     if (!gameSessionId) return
 
     let matchedStartMs: number | undefined

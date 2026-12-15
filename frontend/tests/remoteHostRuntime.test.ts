@@ -7,11 +7,14 @@ import * as vue from 'vue'
 import ts from 'typescript'
 import * as runtime from '../src/remote/remoteHostRun.ts'
 import * as errorMessage from '../src/api/errorMessage.ts'
+import * as gameCatalog from '../src/play/gameCatalog.ts'
+import * as remoteLaunch from '../src/remote/remoteHostLaunch.ts'
 import type { GameStateStreamOptions } from '../src/play/gameStateStreamClient.ts'
 
 const name = 'game_remote_runtime'
 const gameId = 'example-game'
-const running = { active: true, authorized: true, gameSessionId: 'a', snapshot: { gameId, running: true, startedAtMs: 10 } }
+const release = { kind: 'builtin', version: '1.0.0' } as const
+const running = { active: true, authorized: true, gameSessionId: 'a', snapshot: { gameId, running: true, startedAtMs: 10, release } }
 const ended = { active: true, gameSessionId: 'a', snapshot: { gameId, running: false, ended: true, startedAtMs: 10 } }
 
 // 执行实际 SFC 的 setup 和渲染函数；只替换 I/O 与子组件，不依赖 DOM。
@@ -25,11 +28,12 @@ const { outputText } = ts.transpileModule(compileScript(descriptor, { id: 'remot
 function mount() {
   const card = (gameSessionId: string) => ({ id: gameId, remoteHost: true, resume: { name, query: { id: gameId, gameSessionId } } })
   const activePlay = vue.ref<ReturnType<typeof card> | null>(card('a'))
-  const route = vue.reactive({ name, query: { id: gameId, gameSessionId: 'a' } })
+  const route = vue.reactive({ name, query: { id: gameId, gameSessionId: 'a', release: JSON.stringify(release) } })
   const pushes: string[] = []
   const streams: Array<GameStateStreamOptions & { stopped: boolean }> = []
   const send = test.mock.fn(async (_type: string, _payload: unknown): Promise<unknown> => ({ ok: true }))
   const poll = test.mock.fn(async (): Promise<unknown> => null)
+  const pageLookup = test.mock.fn(async (_id: string, _remote: remoteLaunch.RemoteRelease, _release?: gameCatalog.ReleaseIdentity) => ({ gamePath: '/games/example/index.html', params: [] }))
   const shell = { name: 'Shell' }
   const game = { name: 'Game' }
   let onMounted = () => {}
@@ -43,7 +47,9 @@ function mount() {
     '../api/remoteGame': { getRemoteGameStatus: poll, sendRemoteGameCommand: send },
     '../api/errorMessage': errorMessage,
     '../remote/remoteHostRun': runtime,
-    '../play/gamePagePath': { resolveGamePagePath: async () => '/games/example/index.html' },
+    '../play/gameCatalog': gameCatalog,
+    '../remote/remoteHostLaunch': remoteLaunch,
+    '../play/gamePagePath': { readRemoteGame: pageLookup },
     '../play/gameStateStreamClient': { createGameStateStream: (options: GameStateStreamOptions) => {
       const stream = { ...options, stopped: false }
       streams.push(stream)
@@ -63,8 +69,27 @@ function mount() {
   })!
   const root = () => (render as unknown as (ctx: object, cache: unknown[]) => vue.VNode)({}, [])
   const content = () => (root().children as { default: () => Array<{ children: vue.VNode[] }> }).default()[0]!.children
-  return { card, activePlay, route, pushes, streams, send, poll, root, content, game, unmount: () => scope.stop() }
+  return { card, activePlay, route, pushes, streams, send, poll, pageLookup, root, content, game, unmount: () => scope.stop() }
 }
+
+test('the runtime loads only the selected local build; a different remote release cannot switch the iframe', async (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  view.streams[0]!.onState({ ...running, snapshot: { ...running.snapshot, release: { ...release, version: '2.0.0' } } })
+  await vue.nextTick()
+  assert.equal(view.pageLookup.mock.callCount(), 0)
+  assert.equal(view.content()[0]?.props?.title, 'playConfig.releaseChanged')
+})
+
+test('mobile snapshot without release uses same-game row and preserves the local route pin', async (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  const row = { id: gameId, runtimeMode: 'host', version: release.version, source: 'builtin' }
+  view.streams[0]!.onState({ ...running, games: [row], snapshot: { gameId, running: true, startedAtMs: 10 } })
+  await vue.nextTick()
+  assert.equal(view.pageLookup.mock.callCount(), 1)
+  assert.deepEqual(Array.from(view.pageLookup.mock.calls[0]!.arguments), [gameId, row, release])
+})
 
 test('first-frame delay past 2s and 15s keeps the run card and a session-bound stop', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

@@ -60,7 +60,7 @@ async function releaseRemoteHostPlay() {
 function handleError(res, error) {
   const code = error?.code || 'GAME_RUNTIME_ERROR';
   // 被控端本地玩法运行中：409，主控端界面据此显示「被控端正在运行本地玩法」
-  const status = code === 'HOST_PLAY_ACTIVE' ? 409 : 400;
+  const status = error?.status || (code === 'HOST_PLAY_ACTIVE' ? 409 : 400);
   return sendError(res, code, error?.message || '游戏运行失败', status);
 }
 
@@ -75,6 +75,7 @@ router.get('/games', (req, res) => {
 router.post('/start', async (req, res) => {
   try {
     const body = req.body || {};
+    require('../services/gameReleaseService').resolveLaunch(body.gameId, body);
     // 主控端远程模式：本机起 HostRuntime 前先在被控端登记占用（被拒则不启动，失败可见）
     await occupyRemoteHostPlay(body);
     await require('../services/localAppProcessService').stopAll();
@@ -85,6 +86,7 @@ router.post('/start', async (req, res) => {
       gamePath: body.gamePath,
       version: body.version,
       packageSha256: body.packageSha256,
+      release: body.release,
       deviceMap: body.deviceMap,
       params: body.params,
       source: body.source || 'local',

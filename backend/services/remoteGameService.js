@@ -1303,7 +1303,7 @@ class RemoteGameService {
     if (type === 'game.config.get') return this._hostStatus()?.snapshot?.params || {};
     if (type === 'game.config.set') return this.host.setParams(payload.params || payload);
     if (type === 'game.start') {
-      this._validateStart(payload);
+      const { release } = this._validateStart(payload);
       // 被控端本地玩法优先：本地在跑时拒绝主控端启动（ADR-0004，与页面式游戏的占用登记同一判据）
       if (this.hasLocalPlay()) throw this._error('HOST_PLAY_ACTIVE', '被控端正在运行本地玩法');
       if (this.beforeHostStart) await this.beforeHostStart();
@@ -1315,8 +1315,9 @@ class RemoteGameService {
       try { this.host.setRemoteOutputLogHook?.((entry) => this._onRemoteGameOutput(entry)); } catch (_) {}
       const started = await this.host.start({
         gameId: payload.gameId,
-        version: payload.version,
-        packageSha256: payload.packageSha256,
+        version: release?.version ?? payload.version,
+        packageSha256: release?.packageSha256 ?? payload.packageSha256,
+        ...(release && { release }),
         deviceMap: payload.deviceMap,
         params: payload.params,
         source: 'remote',
@@ -1555,8 +1556,24 @@ class RemoteGameService {
   }
 
   _validateStart(payload) {
-    const game = this.listGames().find((item) => item.id === payload.gameId && item.runtimeMode === 'host');
+    const game = payload.release == null
+      ? this.listGames().find((item) => item.id === payload.gameId && item.runtimeMode === 'host')
+      : require('./gameReleaseService').resolveLaunch(payload.gameId, payload);
     if (!game) throw this._error('GAME_NOT_HOSTED', '该游戏暂不支持远程启动');
+    // Mobile peers advertise flat version/hash fields. Bind even legacy id-only requests
+    // to the local row validated here, before the asynchronous handoff.
+    if (payload.release == null && (payload.version != null || payload.packageSha256)) {
+      const version = game.release?.version ?? game.version;
+      const digest = game.release?.packageSha256 ?? game.packageSha256;
+      if (!version || payload.version !== version ||
+          (payload.packageSha256 || digest) && (typeof payload.packageSha256 !== 'string' ||
+            !/^[a-f0-9]{64}$/i.test(payload.packageSha256) || payload.packageSha256.toLowerCase() !== digest?.toLowerCase())) {
+        throw this._error('GAME_RELEASE_CHANGED', '两端游戏版本或包摘要不一致，请先选择相同版本');
+      }
+    }
+    if (payload.release != null && !this.host.isHostGame(payload.gameId, game)) {
+      throw this._error('GAME_NOT_HOSTED', '所选版本不支持远程启动');
+    }
     const available = new Map(this._deviceList().map((device) => [device.id, device]));
     for (const role of game.devices || []) {
       const ids = payload.deviceMap?.[role.id] || [];
@@ -1571,6 +1588,7 @@ class RemoteGameService {
         }
       }
     }
+    return game;
   }
 
   _onOperatorEvent(session, envelope) {

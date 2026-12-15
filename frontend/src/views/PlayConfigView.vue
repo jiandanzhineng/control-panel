@@ -52,7 +52,7 @@
         <div class="loading-status">
           <div v-if="loadingAll" class="loading-info">
             <el-icon class="is-loading"><Loading /></el-icon>
-            <span>{{ t('common.loading') }}</span>
+            <span>{{ t(preparingGame ? 'playConfig.preparingGame' : 'common.loading') }}</span>
           </div>
           <el-alert
             v-if="error"
@@ -374,10 +374,6 @@
 
       <div class="action-section">
         <div class="error-display">
-          <div v-if="preparingGame" class="loading-info" role="status">
-            <el-icon class="is-loading"><Loading /></el-icon>
-            <span>{{ t('playConfig.preparingGame') }}</span>
-          </div>
           <el-alert
             v-if="startError"
             :title="startError"
@@ -592,7 +588,12 @@ import { trackPlayStart } from '../playAnalytics';
 import { mappedDeviceCount, mappedDeviceMacs, mappedDeviceTypes, mappedRoles } from '../playSession';
 import { setActivePlay } from '../composables/useActivePlay';
 import { isHostRuntime, requestGameStart } from '../play/launchGame';
-import { gameMetadataUrl, needsGamePreparation, releaseError, selectGameRelease, type GameMetadata, type GameRelease } from '../play/gameRelease';
+import { gameMetadataUrl, needsGamePreparation, releaseError, type GameMetadata, type GameRelease } from '../play/gameRelease';
+import { assertLocalRelease, getGameSelection, isSkippedRelease, OFFICIAL_REGISTRY, parseRelease, pinnedGameUrl, releaseKey, skipRelease, type CatalogGame, type GameSelection, type ReleaseIdentity } from '../play/gameCatalog';
+import { chooseGameRelease } from '../composables/chooseGameRelease';
+import { refreshCatalog, useGameCatalog } from '../composables/useGameCatalog';
+import { sameGameSource } from '../play/library';
+import { compatibleParameters, type ParamSignature } from '../play/compatibleParameters';
 import { listenDeviceButtonPress } from '../composables/useButtonStart';
 import {
   DEFAULT_MIC_ID,
@@ -606,12 +607,12 @@ import { useRemoteSession } from '../composables/useRemoteSession';
 import { friendlyMessage } from '../api/errorMessage';
 import { getModels, type ModelEntry } from '../api/models';
 import { needsFrontendOccupy } from '../remote/remotePlay';
-import { decideRemoteHostLaunch, type RemoteHostLaunchDecision } from '../remote/remoteHostLaunch';
+import { decideRemoteHostLaunch, matchesRemoteRelease, remoteStartFields, type RemoteHostLaunchDecision, type RemoteRelease } from '../remote/remoteHostLaunch';
 import { getRemoteGameStatus, sendRemoteGameCommand } from '../api/remoteGame';
 import { listHostGames } from '../api/gameRuntime';
 import { currentLocale } from '../i18n';
 import { localeTag } from '../i18n/locale';
-import { localizePlay } from '../i18n/play';
+import { localizePlay, type PlayLike } from '../i18n/play';
 import { isParamVisible, withHiddenDefaults } from '../utils/paramVisibility';
 
 import {
@@ -655,8 +656,11 @@ interface PlayParam {
   rows?: number;
 }
 
-interface PlayDetail extends GameMetadata {
+interface PlayDetail extends GameMetadata, CatalogGame {
   id: string;
+  previous?: PlayDetail | null;
+  official?: boolean;
+  runtime?: { mode?: string } | string;
   name?: string;       // 游戏
   title?: string;      // 插件
   description?: string;
@@ -666,7 +670,7 @@ interface PlayDetail extends GameMetadata {
   models?: Array<{ task: string; id: string; optional?: boolean }>;
   // 游戏专属
   external?: boolean;
-  i18n?: unknown;
+  i18n?: PlayLike['i18n'];
   lastPlayed?: number | null;
   arguments?: string;
   // 插件专属
@@ -680,6 +684,7 @@ interface DeviceItem { id: string; name?: string; nickname?: string; type?: stri
 const route = useRoute();
 const router = useRouter();
 const { t, locale } = useI18n();
+const { catalog } = useGameCatalog();
 
 // carrierType 来自路由参数：game | plugin
 const carrierType = computed<'game' | 'plugin'>(() => {
@@ -744,7 +749,9 @@ let voiceTestCloser: null | (() => void) = null;
 const isMobile = ref(window.innerWidth <= 768);
 function onResize() { isMobile.value = window.innerWidth <= 768; }
 
-const title = computed(() => play.value?.title || play.value?.name || play.value?.id || t('playConfig.unknownPlay'));
+const title = computed(() => play.value?.title || play.value?.name || play.value?.id ||
+  (loadingAll.value && carrierType.value === 'game' && catalog.value.games.find(g => g.id === playId.value)?.title) ||
+  t(loadingAll.value ? 'common.loading' : 'playConfig.unknownPlay'));
 
 const requiredDevices = computed(() => {
   const arr = (play.value?.devices || []).filter(Boolean);
@@ -1143,8 +1150,9 @@ function hostOf(url?: string) {
   try { return url ? new URL(url).hostname : ''; } catch { return ''; }
 }
 
-function storageKey() {
+function storageKey(meta = play.value) {
   if (carrierType.value === 'plugin') return `pluginConfig:${playId.value}`;
+  if (meta?.release) return `gameConfig:release:${JSON.stringify([meta.id, releaseKey(meta.release)])}`;
   // 远程仓库游戏：用稳定 id 命名，不随站点迁移丢失已存的设备映射/参数
   if (route.query.source === 'remote') return `gameConfig:remote:${playId.value}`;
   if (route.query.source === 'saved') return `gameConfig:saved:${playId.value}`;
@@ -1152,14 +1160,22 @@ function storageKey() {
   return ext ? `gameConfig:ext:${ext}` : `gameConfig:${playId.value}`;
 }
 
-function loadSavedConfig(): {
+function storageFamily(meta: PlayDetail) {
+  const source = meta.official || meta.release?.kind === 'builtin' ? 'official' : meta.release?.registrySource || 'legacy';
+  return `gameConfig:family:${JSON.stringify([meta.id, source])}`;
+}
+
+interface SavedConfig {
   deviceMap?: Record<string, string[]>;
   params?: Record<string, any>;
+  schema?: ParamSignature[];
   startTriggerDeviceId?: string;
   voiceMicId?: string;
-} | null {
+}
+
+function loadSavedConfig(key: string): SavedConfig | null {
   try {
-    const raw = localStorage.getItem(storageKey());
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const obj = JSON.parse(raw);
     return (obj && typeof obj === 'object') ? obj : null;
@@ -1168,12 +1184,15 @@ function loadSavedConfig(): {
 
 function saveConfig() {
   try {
-    localStorage.setItem(storageKey(), JSON.stringify({
+    const data = JSON.stringify({
       deviceMap: { ...deviceMapping },
       params: { ...parameters },
+      schema: play.value?.params,
       startTriggerDeviceId: startTriggerDeviceId.value,
       voiceMicId: voiceMicId.value,
-    }));
+    });
+    localStorage.setItem(storageKey(), data);
+    if (play.value?.release) localStorage.setItem(storageFamily(play.value), data);
   } catch (_) {}
 }
 
@@ -1202,6 +1221,7 @@ async function savePlayedGame(meta: PlayDetail, release: GameRelease, launchPara
       cached,
       localGamePath: cached ? gamePath : '',
       packageSha256,
+      release: meta.release,
       deviceMap: mapping,
       parameters: launchParameters,
     }),
@@ -1209,54 +1229,149 @@ async function savePlayedGame(meta: PlayDetail, release: GameRelease, launchPara
 }
 
 // 浏览器打开的纯外链仍可走代理，只有同一地址的注册表条目才升级为安装包。
-async function externalGameDetail(meta: PlayDetail): Promise<PlayDetail> {
-  const external = { ...meta, origin: 'external' };
-  if (meta.id === 'external') return external;
-  try {
-    const res = await fetch(`/api/game-registry/${encodeURIComponent(meta.id)}`);
-    if (!res.ok) return external;
-    const detail = await res.json();
-    if (detail?.id === meta.id && detail.externalUrl && detail.externalUrl === meta.externalUrl) {
-      return { ...meta, ...detail, source: 'remote', origin: 'remote' };
-    }
-  } catch {
-    // 外链本身不依赖注册表可用。
+async function externalGameDetail(meta: PlayDetail, isCurrent: () => boolean): Promise<PlayDetail | null> {
+  if (meta.id === 'external') return { ...meta, origin: 'external' };
+  const status = await getGameSelection<PlayDetail>(meta.id).catch(() => null);
+  if (status?.latest?.externalUrl && status.latest.externalUrl === meta.externalUrl) {
+    return chooseGameRelease(isolateCandidate(status, true), t, choiceOptions(isCurrent));
   }
-  return external;
+  return { ...meta, origin: 'external' };
+}
+
+function choiceOptions(isCurrent: () => boolean) {
+  return {
+    manual: route.query.update === '1', isCurrent, skip: isSkippedRelease,
+    remember: (game: PlayDetail) => { if (game.release) skipRelease(game.id, game.release); },
+    setInstalling: (value: boolean) => { if (isCurrent()) preparingGame.value = value; },
+  };
+}
+
+async function fetchPinned(id: string, release: ReleaseIdentity) {
+  if (release.kind === 'registry') throw releaseError('GAME_RELEASE_CHANGED');
+  const res = await fetch(pinnedGameUrl(id, release));
+  const game = await res.json().catch(() => null);
+  if (!res.ok || !game || game.error) throw releaseError(game?.error?.code || 'GAME_CACHE_UNAVAILABLE');
+  assertLocalRelease(id, release, game);
+  return game as PlayDetail;
+}
+
+function isolateCandidate(status: GameSelection<PlayDetail>, fromSite = false): GameSelection<PlayDetail> {
+  if (!status.current || !status.latest || sameGameSource(status.current, status.latest, status.latest.official === true)) return status;
+  // 站点 ID 与其它来源同名时，也不借本机条目作为更新/旧版候选。
+  if (fromSite) throw releaseError('GAME_RELEASE_CONFLICT');
+  return { ...status, latest: null, hasUpdate: false };
+}
+
+async function catalogGame(id: string, isCurrent: () => boolean): Promise<PlayDetail | null> {
+  const official = route.query.source === 'remote';
+  const hint = parseRelease(route.query.localRelease);
+  const exact = parseRelease(route.query.release);
+  if (exact) return fetchPinned(id, exact);
+  const localTask = fetch(`/api/games/${encodeURIComponent(id)}`).then(async (res) => {
+    if (!res.ok) return null;
+    const game = await res.json().catch(() => null);
+    return game?.id === id ? game as PlayDetail : null;
+  }).catch(() => null);
+  const live = getGameSelection<PlayDetail>(id, { official, refresh: official }).catch(() => null);
+  const local = await localTask;
+  if (!official && local && !local.release && !needsGamePreparation(local)) return local;
+  const knownLocal = !official || local?.release?.kind === 'builtin' || local?.release?.registrySource === OFFICIAL_REGISTRY ? local?.release || hint : undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  // 本机可玩时，网络慢/离线不挡开局；状态请求成功后仍严格按最新候选判断。
+  const status = await (knownLocal ? Promise.race([live, new Promise<null>((resolve) => {
+    timeout = setTimeout(resolve, 2500, null);
+  })]) : live).finally(() => clearTimeout(timeout));
+  if (!isCurrent()) return null;
+  if (!status && knownLocal) {
+    try { return await fetchPinned(id, knownLocal); }
+    catch (error) {
+      const prior = local?.previous?.release;
+      if (!prior || (official && prior.kind !== 'builtin' && prior.registrySource !== OFFICIAL_REGISTRY)) throw error;
+      const previous = await fetchPinned(id, prior);
+      if (!isCurrent()) return null;
+      return chooseGameRelease({ current: null, builtin: null, previous, latest: null, hasUpdate: false }, t, choiceOptions(isCurrent));
+    }
+  }
+  if (!status) throw releaseError('GAME_CACHE_UNAVAILABLE');
+  const usable = { ...status, current: status.current || status.builtin };
+  const chosen = await chooseGameRelease(isolateCandidate(usable, official), t, choiceOptions(isCurrent));
+  if (chosen?.release) assertLocalRelease(id, chosen.release, chosen);
+  return chosen;
+}
+
+function readLegacyConfig(meta: PlayDetail) {
+  if (!meta.release) return null;
+  const id = meta.id;
+  // 仅迁移已有内置/官方配置；自定义来源不得借用同 ID 的其他配置。
+  if (meta.release.kind === 'builtin') return loadSavedConfig(`gameConfig:${id}`);
+  if (!catalog.value.officialSource || !catalog.value.games.some((game) => game.id === id && game.release?.registrySource === meta.release?.registrySource)) return null;
+  return loadSavedConfig(`gameConfig:saved:${id}`) || loadSavedConfig(`gameConfig:remote:${id}`);
+}
+
+function releaseFromMeta(meta: PlayDetail): GameRelease {
+  if (meta.release) {
+    assertLocalRelease(meta.id, meta.release, meta);
+    return { gamePath: meta.gamePath!, version: meta.release.version, packageSha256: meta.release.packageSha256 || '', cached: meta.release.kind === 'cache' };
+  }
+  if (needsGamePreparation(meta)) throw releaseError('GAME_CACHE_UNAVAILABLE');
+  return { gamePath: meta.gamePath || '', version: meta.version || '', packageSha256: '', cached: false };
+}
+
+let pinnedConfig: { path: string; game: PlayDetail } | null = null;
+function localDetailWithRelease(meta: PlayDetail) {
+  if (meta.release) return fetchPinned(meta.id, meta.release);
+  if (needsGamePreparation(meta)) throw releaseError('GAME_CACHE_UNAVAILABLE');
+  return meta;
+}
+
+async function readPlayDetail(id: string, isCurrent: () => boolean): Promise<PlayDetail | null> {
+  const source = String(route.query.source || '');
+  const url = String(route.query.externalUrl || '');
+  const plugin = carrierType.value === 'plugin';
+  if (!plugin && (route.query.catalog === '1' || route.query.release || source === 'remote' || (!source && !url))) {
+    return catalogGame(id, isCurrent);
+  }
+  const metaUrl = plugin ? `/api/plugins/${encodeURIComponent(id)}` : gameMetadataUrl(id, source, url);
+  const directLink = metaUrl.startsWith('/api/games/external/meta?');
+  try {
+    const res = await fetch(metaUrl);
+    const meta = await res.json().catch(() => null);
+    const fallback = t(plugin ? 'playConfig.loadPluginFailed' : 'playConfig.loadGameFailed');
+    if (!res.ok || meta?.error || !meta?.id || (!directLink && meta.id !== id)) {
+      throw releaseError(meta?.error?.code, plugin ? apiErrorMessage(meta, fallback) : fallback);
+    }
+    if (!isCurrent()) return null;
+    if (plugin) return meta;
+    if (directLink) return externalGameDetail(meta, isCurrent);
+    return localDetailWithRelease(meta);
+  } catch (error) {
+    if (error instanceof TypeError) throw new Error(t(plugin ? 'playConfig.loadPluginFailed' : 'playConfig.loadGameFailed'));
+    throw error;
+  }
 }
 
 let loadSequence = 0;
 async function loadAll() {
   const sequence = ++loadSequence;
+  const path = route.fullPath;
+  const isCurrent = () => sequence === loadSequence && route.fullPath === path;
   play.value = null;
   loadingAll.value = true;
+  preparingGame.value = false;
   loadingDevices.value = true;
   error.value = '';
   startError.value = '';
   deviceError.value = '';
   try {
-    // 按 carrierType 选数据源
-    const source = String(route.query.source || '');
-    const externalUrl = String(route.query.externalUrl || '');
-    const plugin = carrierType.value === 'plugin';
-    const metaUrl = plugin ? `/api/plugins/${encodeURIComponent(playId.value)}` : gameMetadataUrl(playId.value, source, externalUrl);
-
-    const [mRes, dRes, iRes] = await Promise.all([
-      fetch(metaUrl).catch(() => { throw new Error(t(plugin ? 'playConfig.loadPluginFailed' : 'playConfig.loadGameFailed')); }),
-      fetch('/api/devices'),
-      fetch('/api/device-capabilities'),
-    ]);
-    let m = await mRes.json().catch(() => null);
-    const directLink = metaUrl.startsWith('/api/games/external/meta?');
-    if (!mRes.ok || m?.error || !m?.id || (!directLink && m.id !== playId.value)) {
-      const fallback = t(plugin ? 'playConfig.loadPluginFailed' : 'playConfig.loadGameFailed');
-      throw releaseError(m?.error?.code, plugin ? apiErrorMessage(m, fallback) : fallback);
+    const m = pinnedConfig?.path === path ? pinnedConfig.game : await readPlayDetail(playId.value, isCurrent);
+    if (!isCurrent()) return;
+    if (!m) {
+      if (window.history.state?.back) router.back();
+      else void router.replace({ name: 'play_library' });
+      return;
     }
-    if (directLink) m = await externalGameDetail(m);
-    else if (!plugin && m.source !== 'builtin') {
-      m.source ||= source;
-      m.origin ||= String(route.query.origin || '');
-    }
+    if (m.release) pinnedConfig = { path, game: m };
+    const [dRes, iRes] = await Promise.all([fetch('/api/devices'), fetch('/api/device-capabilities')]);
 
     const devs = await dRes.json();
     if (!dRes.ok) throw new Error(devs?.message || t('playConfig.loadDevicesFailed'));
@@ -1268,13 +1383,17 @@ async function loadAll() {
     typeCapabilityMap.value = (capabilityData?.typeCapabilityMap) || {};
 
     // 参数：优先 localStorage 回填，否则用 manifest 默认值
-    const saved = loadSavedConfig();
+    const saved = loadSavedConfig(storageKey(m));
+    const migration = m.release && !saved ? loadSavedConfig(storageFamily(m)) || readLegacyConfig(m) : null;
     const defaults = buildDefaultParameters(m);
     clearReactive(parameters);
     const savedParams = (saved?.params && typeof saved.params === 'object')
       ? saved.params
       : ((m as any).lastParams && typeof (m as any).lastParams === 'object' ? (m as any).lastParams : null);
-    Object.assign(parameters, savedParams || defaults);
+    const previousParams = saved?.params ?? migration?.params ?? (m.release?.kind === 'builtin' ? m.lastParams : undefined);
+    Object.assign(parameters, m.release
+      ? compatibleParameters(m.params, previousParams, migration?.schema, !saved)
+      : savedParams || defaults);
     // hidden 参数忽略保存值：配置页不显示，启动时一律回落到 manifest 默认值。
     Object.assign(parameters, withHiddenDefaults((m as any)?.params, parameters));
 
@@ -1284,7 +1403,7 @@ async function loadAll() {
       const key = rdKey(rd);
       if (!key) continue;
       const capabilities = rdCapabilities(rd);
-      const detailMap = (m as any).lastDeviceMap && typeof (m as any).lastDeviceMap === 'object' ? (m as any).lastDeviceMap : {};
+      const detailMap = (!m.release || m.release.kind === 'builtin') ? m.lastDeviceMap || {} : {};
       const savedIds = Array.isArray(saved?.deviceMap?.[key])
         ? saved!.deviceMap![key]
         : (Array.isArray(detailMap[key]) ? detailMap[key] : null);
@@ -1312,6 +1431,7 @@ async function loadAll() {
     if (sequence !== loadSequence) return;
     play.value = null;
     error.value = friendlyMessage(e, t, t('playConfig.loadFailed'));
+    if ((e as { code?: string })?.code === 'GAME_RELEASE_CHANGED') void refreshCatalog(true);
   } finally {
     if (sequence === loadSequence) {
       loadingAll.value = false;
@@ -1481,36 +1601,42 @@ const remoteSession = useRemoteSession();
 const startBusy = ref(false);
 const canStart = computed(() => !!play.value && !error.value && !loadingAll.value && !startBusy.value);
 // 纯外链继续使用 external 占位 id；注册表包必须用真实 id 进行校验和启动。
-const launchId = computed(() => play.value && needsGamePreparation(play.value) ? play.value.id : playId.value);
+const launchId = computed(() => play.value?.release ? play.value.id : playId.value);
 // 主控端远程：该游戏是否改到被控端运行（加载后预判，用于隐藏按钮启动；启动时再权威判定一次）
 const remoteHostDecision = ref<RemoteHostLaunchDecision>('local');
 
 // 主控端远程模式下，分离式游戏的逻辑在被控端跑（§4.5）：被控端托管列表里有它且版本一致
 // → 'remote'；被控端没有或版本不一致 → 明确报错，不静默退回本机跑（与手机端一致）。
-async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string; remoteRunning: boolean }> {
+async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string; remoteRunning: boolean; remoteRow?: RemoteRelease }> {
   const none = { decision: 'local' as RemoteHostLaunchDecision, localVersion: '', remoteVersion: '', remoteRunning: false };
   if (!remoteSession.isOperatorRemote.value || carrierType.value !== 'game') return none;
   // 本机清单取不到时宁可报错，不能当成「不是分离式」去本机跑
   const localHost = await listHostGames();
-  const localRow: any = localHost.find((game: any) => String(game?.id) === launchId.value && game?.runtimeMode === 'host');
+  const pinned = play.value?.release;
+  const localRow: any = localHost.find((game: any) => String(game?.id) === launchId.value && game?.runtimeMode === 'host' && (!pinned || game.version === pinned.version));
+  const runtime = play.value?.runtime;
+  const isHost = (typeof runtime === 'object' ? runtime.mode === 'host' : runtime === 'host') || !!localRow;
   const localVersion = String(play.value?.version || localRow?.version || '');
   let status: Awaited<ReturnType<typeof getRemoteGameStatus>>;
   try {
     status = await getRemoteGameStatus();
   } catch (error) {
-    if (localRow) throw error;
+    if (isHost) throw error;
     return none; // 页面式游戏不依赖被控端托管清单
   }
   const remoteGames = status?.games || [];
   const decision = decideRemoteHostLaunch({
-    isOperatorRemote: true, gameId: launchId.value, localIsHost: !!localRow, localVersion, remoteGames,
+    isOperatorRemote: true, gameId: launchId.value, localIsHost: isHost, localVersion, remoteGames,
   });
-  const remoteVersion = String(remoteGames.find((game) => game.id === launchId.value)?.version || '');
-  return { decision, localVersion, remoteVersion, remoteRunning: !!status?.snapshot?.running };
+  const remoteRow = remoteGames.find((game) => game.id === launchId.value && game.runtimeMode === 'host');
+  const remoteVersion = String(remoteRow?.version || remoteRow?.release?.version || '');
+  const confirmed = decision !== 'remote' || (!!pinned && !!remoteRow && matchesRemoteRelease(pinned, remoteRow));
+  return { decision: confirmed ? decision : 'version_mismatch', localVersion, remoteVersion, remoteRow, remoteRunning: !!status?.snapshot?.running };
 }
 
 function remoteHostBlockedError(result: { decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string }): Error {
   if (result.decision === 'not_hosted') return new Error(t('remoteHostRun.notHosted'));
+  if (result.localVersion === result.remoteVersion) return new Error(t('gameCatalog.remoteLocalMissing'));
   return new Error(t('remoteHostRun.versionMismatch', { local: result.localVersion || '-', remote: result.remoteVersion || '-' }));
 }
 
@@ -1520,16 +1646,16 @@ async function refreshRemoteHostDecision() {
 
 // 发 game.start 让被控端运行；设备映射直接用配置页的（投影设备 id 与被控端设备 id 相同）
 async function startOnControlledSide(id: string, launchParameters: Record<string, unknown>, playTitle: string,
-  mapping: Record<string, string[]>, release: GameRelease) {
+  mapping: Record<string, string[]>, identity: ReleaseIdentity, remote: RemoteRelease) {
   const started: any = await sendRemoteGameCommand('game.start', {
     gameId: id,
     gameName: playTitle || undefined,
-    version: release.version || undefined,
-    packageSha256: release.packageSha256 || undefined,
+    ...remoteStartFields(identity, remote),
     deviceMap: mapping,
     params: launchParameters,
   });
   const query: Record<string, string> = { id, locale: currentLocale(), localeTag: localeTag(currentLocale()) };
+  query.release = JSON.stringify(identity);
   // 本局会话 id：运行页与游戏库的停止/改参只认这一局，被控端重开同一游戏也不会误操作新局
   const gameSessionId = String(started?.result?.sessionId || started?.sessionId || '');
   if (gameSessionId) query.gameSessionId = gameSessionId;
@@ -1586,7 +1712,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
   }
 
   const id = launchId.value;
-  const registryGame = carrierType.value === 'game' && needsGamePreparation(meta);
+  const registryGame = carrierType.value === 'game' && meta.release?.kind === 'cache';
   const externalUrl = meta.externalUrl || '';
   startBusy.value = true;
   try {
@@ -1607,9 +1733,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
         throw new Error(t('playConfig.configChanged'));
       }
     };
-    preparingGame.value = registryGame;
-    const release = carrierType.value === 'game' ? await selectGameRelease(id, meta) : null;
-    preparingGame.value = false;
+    const release = carrierType.value === 'game' ? releaseFromMeta(meta) : null;
     if (play.value !== meta) return;
     if (!(await occupyRemotePlayIfNeeded())) return;
     const playTitle = title.value;
@@ -1634,7 +1758,8 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
         });
       };
       if (remoteHost.decision === 'remote') {
-        await startOnControlledSide(id, launchParameters, playTitle, mapping, release);
+        if (!meta.release || !remoteHost.remoteRow) throw new Error(t('gameCatalog.remoteLocalMissing'));
+        await startOnControlledSide(id, launchParameters, playTitle, mapping, meta.release, remoteHost.remoteRow);
         recordStart(release);
         return;
       }
@@ -1652,6 +1777,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
           version: release.version || undefined,
           packageSha256: release.packageSha256 || undefined,
           externalUrl: release.cached ? undefined : externalUrl,
+          release: meta.release,
         },
       );
       recordStart({ ...release, gamePath: started.gamePath, version: started.version });
@@ -1660,6 +1786,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
         if (started.gamePath) hostQuery.gamePath = started.gamePath;
         if (release.version) hostQuery.version = release.version;
         if (release.packageSha256) hostQuery.packageSha256 = release.packageSha256;
+        if (meta.release) hostQuery.release = JSON.stringify(meta.release);
         hostQuery.locale = currentLocale();
         hostQuery.localeTag = localeTag(currentLocale());
         if (started.deferred) {
@@ -1736,7 +1863,6 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
       await remoteSession.releasePlay(playId.value).catch(() => {});
     }
   } finally {
-    preparingGame.value = false;
     startBusy.value = false;
     pendingStartMode.value = null;
   }
@@ -1792,8 +1918,12 @@ onMounted(() => {
   window.addEventListener('resize', onResize);
   void reloadConfig();
 });
-watch([locale, () => route.fullPath], () => {
+watch(() => route.fullPath, () => {
+  pinnedConfig = null;
   if (route.name === 'play_config') void reloadConfig();
+});
+watch(locale, () => {
+  if (pinnedConfig && play.value) play.value = localizePlay(pinnedConfig.game, currentLocale());
 });
 onUnmounted(() => {
   loadSequence++;

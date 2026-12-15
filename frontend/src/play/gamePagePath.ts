@@ -1,17 +1,49 @@
-import { prepareGameRelease, selectGameRelease } from './gameRelease.ts';
+import { assertLocalRelease, pinnedGameUrl, type CatalogGame, type ReleaseIdentity } from './gameCatalog.ts';
+import { needsGamePreparation } from './gameRelease.ts';
+import { matchesRemoteRelease, type RemoteRelease } from '../remote/remoteHostLaunch.ts';
 
-// 托管页只接受本机页面。已知版本校验失败就交给调用方重试，不得换成其他版本。
-export async function resolveGamePagePath(gameId: string): Promise<string> {
+export async function readInstalledGame(id: string, release: ReleaseIdentity): Promise<(CatalogGame & { gamePath: string; params?: any[] }) | null> {
+  if (release.kind === 'registry') return null;
+  const response = await fetch(pinnedGameUrl(id, release));
+  if (!response.ok) return null;
+  const game = await response.json();
+  if (!game) return null;
+  assertLocalRelease(id, release, game);
+  return game;
+}
+
+// 远程清单不是本机路径的依据。手机没有 release 时先找本机实际身份，再按身份验证包。
+export async function readRemoteGame(id: string, remote: RemoteRelease, pinned?: ReleaseIdentity) {
+  let release = pinned || remote.release;
+  if (!release) {
+    const response = await fetch(`/api/games/${encodeURIComponent(id)}`);
+    if (!response.ok) return null;
+    const local = await response.json();
+    if (local?.id !== id) return null;
+    release = local.release;
+  }
+  if (!release || !matchesRemoteRelease(release, remote)) return null;
+  return readInstalledGame(id, release);
+}
+
+// 运行页/远程画面只读本机包，不负责下载或修复。
+export async function resolveGamePagePath(gameId: string, release?: ReleaseIdentity, version?: string): Promise<string> {
   const id = String(gameId || '').trim();
   if (!id) return '';
   try {
-    const res = await fetch(`/api/games/${encodeURIComponent(id)}`);
-    if (res.status === 404) return (await prepareGameRelease(id)).gamePath;
+    if (release) {
+      const game = await readInstalledGame(id, release);
+      return game && (!version || release.version === version) ? game.gamePath : '';
+    }
+    const plainUrl = `/api/games/${encodeURIComponent(id)}`;
+    const res = await fetch(plainUrl);
     if (!res.ok) return '';
     const meta = await res.json();
-    if (!meta || (meta.id && meta.id !== id)) return '';
-    const { gamePath } = await selectGameRelease(id, meta);
-    return gamePath.startsWith('/games/') && !gamePath.startsWith('/games/proxy/') ? gamePath : '';
+    if (!meta || (meta.id && meta.id !== id) || (version && (meta.release?.version || meta.version) !== version)) return '';
+    if (meta.release) return resolveGamePagePath(id, meta.release, version);
+    if (needsGamePreparation(meta)) return '';
+    const path = meta.gamePath;
+    return typeof path === 'string' && path.startsWith('/games/') && !path.startsWith('/games/proxy/') ? path : '';
   } catch {
     return '';
   }

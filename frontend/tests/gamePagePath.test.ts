@@ -1,78 +1,51 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { buildGameRuntimePageSrc, readRemoteGame, resolveGamePagePath } from '../src/play/gamePagePath.ts'
+import { pinnedGameUrl, type ReleaseIdentity } from '../src/play/gameCatalog.ts'
 
-import { buildGameRuntimePageSrc, resolveGamePagePath } from '../src/play/gamePagePath.ts'
+const gamePath = '/games/cache/demo/1.3.0/index.html'
+const release: ReleaseIdentity = { kind: 'cache', version: '1.3.0', packageSha256: 'a'.repeat(64), registrySource: 'https://example.test/registry.json' }
+const meta = { id: 'demo', gamePath, version: release.version, release }
 
-test('buildGameRuntimePageSrc appends runtime mode and locale', () => {
-  const src = buildGameRuntimePageSrc('/games/pressure-edging-v2/index.html', 'host', 'zh', 'zh-CN')
-  assert.equal(src, '/games/pressure-edging-v2/index.html?runtime=host&locale=zh&localeTag=zh-CN')
-  const remote = buildGameRuntimePageSrc('/games/cache/surge-edging/1.3.0/index.html?x=1', 'remote')
-  assert.equal(remote, '/games/cache/surge-edging/1.3.0/index.html?x=1&runtime=remote')
+test('runtime page preserves the release path and appends mode and language', () => {
+  assert.equal(buildGameRuntimePageSrc('/games/demo/index.html', 'host', 'zh', 'zh-CN'), '/games/demo/index.html?runtime=host&locale=zh&localeTag=zh-CN')
+  assert.equal(buildGameRuntimePageSrc(`${gamePath}?x=1`, 'remote'), `${gamePath}?x=1&runtime=remote`)
   assert.equal(buildGameRuntimePageSrc('', 'host'), '')
 })
 
-const localGamePath = '/games/cache/demo/1.3.0/index.html'
-const proxy = '/games/proxy/https/example.test/demo/index.html'
-const selection = { version: '1.3.0', packageSha256: 'a'.repeat(64) }
-const prepared = { localGamePath, ...selection }
-
-test('builtin pages need no package request', async (t) => {
-  const path = '/games/demo/index.html'
-  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ gamePath: path }))
-  assert.equal(await resolveGamePagePath('demo'), path)
-  assert.equal(fetch.mock.callCount(), 1)
+test('existing unpinned metadata is revalidated with the exact local release', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(meta))
+  assert.equal(await resolveGamePagePath('demo'), gamePath)
+  assert.deepEqual(fetch.mock.calls.map(c => c.arguments[0]), ['/api/games/demo', pinnedGameUrl('demo', release)])
 })
 
-test('only a missing local game allows unpinned preparation', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === '/api/games/demo'
-    ? Response.json({}, { status: 404 }) : Response.json(prepared))
-  assert.equal(await resolveGamePagePath('demo'), localGamePath)
-  const [url, init] = fetch.mock.calls[1].arguments
-  assert.equal(url, '/api/game-cache/prepare/demo')
-  assert.equal(init.method, 'POST')
-  assert.deepEqual(JSON.parse(init.body), {})
+test('room entry verifies the local release for a mobile peer and never downloads on a mismatch', async (t) => {
+  const builtin = { kind: 'builtin', version: release.version } as const
+  const row = { version: builtin.version }
+  const local = { id: 'demo', gamePath: '/games/demo/index.html', release: builtin, params: [{ key: 'rounds' }] }
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(local))
+  assert.deepEqual(await readRemoteGame('demo', row), local)
+  assert.deepEqual(fetch.mock.calls.map(c => c.arguments[0]), ['/api/games/demo', pinnedGameUrl('demo', builtin)])
+  fetch.mock.mockImplementation(async () => Response.json(meta))
+  assert.equal(await readRemoteGame('demo', row), null)
+  assert.equal(await readRemoteGame('demo', { ...row, packageSha256: 'b'.repeat(64) }), null)
+  assert.deepEqual(await readRemoteGame('demo', { ...row, packageSha256: release.packageSha256 }), meta)
+  assert.ok(fetch.mock.calls.every(c => String(c.arguments[0]).startsWith('/api/games/') && !c.arguments[1]))
 })
 
-test('a builtin discovered during prepare is valid only without an existing package selection', async (t) => {
-  const builtin = { builtin: true, version: selection.version, localGamePath: '/games/demo/index.html' }
-  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(builtin))
-  fetch.mock.mockImplementationOnce(async () => Response.json({}, { status: 404 }))
-  assert.equal(await resolveGamePagePath('demo'), builtin.localGamePath)
-  fetch.mock.mockImplementationOnce(async () => Response.json({ ...selection, cached: true, localGamePath }))
+test('missing, corrupt, legacy proxy and mismatched builds never download or fall back', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({}, { status: 404 }))
   assert.equal(await resolveGamePagePath('demo'), '')
-})
-
-test('failed lookup, malformed metadata and explicit external pages never trigger an unpinned install', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({}, { status: 500 }))
-  fetch.mock.mockImplementationOnce(async () => { throw new Error('offline') })
-  fetch.mock.mockImplementationOnce(async () => new Response('not json'), 1)
-  fetch.mock.mockImplementationOnce(async () => Response.json({ origin: 'external', gamePath: proxy }), 2)
-  assert.equal(await resolveGamePagePath(''), '')
-  for (let i = 0; i < 4; i++) assert.equal(await resolveGamePagePath('demo'), '')
-  assert.deepEqual(fetch.mock.calls.map(c => c.arguments[0]), Array(4).fill('/api/games/demo'))
-})
-
-for (const gamePath of [localGamePath, proxy]) {
-  test(`revalidate saved ${gamePath} before rendering, with no fallback on failure`, async (t) => {
-    const meta = { version: selection.version, gamePath, origin: 'remote', packageSha256: gamePath === proxy ? '' : selection.packageSha256 }
-    const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === '/api/games/demo'
-      ? Response.json(meta) : Response.json(prepared))
-    fetch.mock.mockImplementationOnce(async () => Response.json({}, { status: 503 }), 1)
-    assert.equal(await resolveGamePagePath('demo'), '')
-    assert.equal(fetch.mock.callCount(), 2)
-    assert.equal(await resolveGamePagePath('demo'), localGamePath)
-    for (const index of [1, 3]) {
-      const [url, init] = fetch.mock.calls[index].arguments
-      assert.equal(url, '/api/game-cache/prepare/demo')
-      assert.deepEqual(JSON.parse(init.body), { version: meta.version, packageSha256: meta.packageSha256 })
-    }
-  })
-}
-
-test('a different version from prepare cannot replace the saved package', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === '/api/games/demo'
-    ? Response.json({ ...selection, cached: true, localGamePath })
-    : Response.json({ ...prepared, version: '1.4.0', localGamePath: '/games/cache/demo/1.4.0/index.html' }))
+  fetch.mock.mockImplementation(async () => Response.json({ ...meta, release: undefined, origin: 'remote', gamePath: '/games/proxy/demo' }))
   assert.equal(await resolveGamePagePath('demo'), '')
-  assert.equal(fetch.mock.callCount(), 2)
+  fetch.mock.mockImplementation(async () => Response.json({ ...meta, release: { ...release, version: '2.0.0' } }))
+  assert.equal(await resolveGamePagePath('demo', release), '')
+  fetch.mock.mockImplementation(async () => Response.json({ ...meta, release: { ...release, packageSha256: 'b'.repeat(64) } }))
+  assert.equal(await resolveGamePagePath('demo', release), '')
+  fetch.mock.mockImplementation(async () => Response.json(meta))
+  assert.equal(await resolveGamePagePath('demo', release, '1.3.0'), gamePath)
+  assert.equal(await resolveGamePagePath('demo', release, '1.4.0'), '')
+  assert.equal(await resolveGamePagePath('demo', { ...release, kind: 'registry' }), '')
+  assert.equal(fetch.mock.callCount(), 6)
+  assert.ok(fetch.mock.calls.every(c => String(c.arguments[0]).startsWith('/api/games/')))
 })

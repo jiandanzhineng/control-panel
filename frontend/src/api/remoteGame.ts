@@ -1,5 +1,7 @@
 import { getToken } from './auth'
 import type { GameRuntimeSnapshot } from './gameRuntime'
+import type { ReleaseIdentity } from '../play/gameCatalog'
+import type { HostGameRow } from '../remote/remoteHostLaunch'
 
 export interface RemoteGameOperator {
   userId: string
@@ -26,7 +28,8 @@ export interface RemoteGameStatus {
   gameSessionId?: string | null
   operatorUserId?: string | null
   waitingForHost?: boolean
-  games?: Array<{ id: string; title?: string; version?: string; runtimeMode?: string; params?: any[]; devices?: any[] }>
+  games?: Array<HostGameRow & { title?: string; params?: any[]; devices?: any[] }>
+  release?: ReleaseIdentity
   devices?: Array<{ id: string; name?: string; type?: string; connected?: boolean; capabilities?: string[] }>
   snapshot?: GameRuntimeSnapshot | null
   lastError?: string | null

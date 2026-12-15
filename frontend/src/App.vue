@@ -123,13 +123,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { Monitor, Operation, VideoPlay, Connection, HomeFilled, Document, User, Service, Setting, Link } from '@element-plus/icons-vue'
 import { useAuth } from './composables/useAuth'
 import { useTheme } from './composables/useTheme'
-import { clearActivePlay } from './composables/useActivePlay'
+import { clearActivePlay, useActivePlay } from './composables/useActivePlay'
+import { refreshCatalog, runGameAutoUpdates, useGameCatalog } from './composables/useGameCatalog'
 import { router } from './router'
 import AppTitleBar from './components/AppTitleBar.vue'
 import ThemeSwitch from './components/ThemeSwitch.vue'
@@ -148,6 +149,30 @@ const remoteSession = useRemoteSession()
 const isMenuLocked = (path: string) => isMenuItemLocked(path, remoteSession.isOperatorRemote.value)
 
 const route = useRoute()
+const { automatic } = useGameCatalog()
+const { activePlay } = useActivePlay()
+let catalogTimer: number | undefined
+let foregroundSyncAt = 0
+
+function canAutoUpdate(id?: string) {
+  return document.visibilityState === 'visible' && !remoteSession.isOperatorRemote.value &&
+    route.name !== 'play_config' && route.name !== 'game_runtime' && (!id || activePlay.value?.id !== id)
+}
+
+async function syncGames() {
+  if (document.visibilityState !== 'visible') return
+  await refreshCatalog(true)
+  if (automatic.value) void runGameAutoUpdates(canAutoUpdate)
+}
+
+function syncGamesOnForeground() {
+  if (document.visibilityState !== 'visible' || Date.now() - foregroundSyncAt < 500) return
+  foregroundSyncAt = Date.now()
+  void syncGames()
+}
+
+watch(() => route.name, (name) => { if (name === 'play_library') syncGamesOnForeground() })
+watch(automatic, (value) => { if (value) void syncGames() })
 const isCollapsed = ref(false)
 const isMobile = ref(false)
 
@@ -181,6 +206,12 @@ onMounted(() => {
   void initFromDesktop()
   // 启动时校验一次账号登录态（fire-and-forget，不阻塞页面）
   checkSession()
+  syncGamesOnForeground()
+  window.addEventListener('focus', syncGamesOnForeground)
+  document.addEventListener('visibilitychange', syncGamesOnForeground)
+  catalogTimer = window.setInterval(() => {
+    if (route.name === 'play_library' || automatic.value) void syncGames()
+  }, 60_000)
   // 监听 GameHost 启动导航（仅 Electron 壳注入）
   const nav = (window as any).gameHostNav
   if (nav && typeof nav.onNavigate === 'function') {
@@ -199,6 +230,9 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('resize', checkMobile)
+  window.removeEventListener('focus', syncGamesOnForeground)
+  document.removeEventListener('visibilitychange', syncGamesOnForeground)
+  window.clearInterval(catalogTimer)
   disposeTheme()
   if (disposeGameHostNav) {
     disposeGameHostNav()
