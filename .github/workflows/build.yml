@@ -228,16 +228,19 @@ jobs:
         bucket = oss2.Bucket(auth, endpoint, bucket_name)
 
         object_prefix = f"{prefix}/{channel}" if prefix else channel
-        files = sorted(
-            path for path in Path("dist").iterdir()
-            if path.is_file() and (
-                path.suffix == ".exe"
-                or path.name.endswith(".blockmap")
-                or path.name == "latest.yml"
-                or path.name == "UnderSilicon.zip"
-                or (path.suffix == ".zip" and path.name.startswith("control-panel-"))
-            )
-        )
+        dist = Path("dist")
+        installer, = dist.glob("UnderSilicon-Setup-*.exe")
+        # Publish the update pointer only after every referenced artifact is available.
+        files = [
+            installer,
+            installer.with_suffix(".exe.blockmap"),
+            dist / "UnderSilicon.zip",
+            dist / f"control-panel-{channel}.zip",
+            dist / "latest.yml",
+        ]
+        for path in files:
+            if not path.is_file() or not path.stat().st_size:
+                raise RuntimeError(f"Missing or empty release file: {path.name}")
 
         for path in files:
             object_key = f"{object_prefix}/{path.name}"
