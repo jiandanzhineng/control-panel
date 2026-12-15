@@ -28,6 +28,14 @@ func main() {
 		log.Printf("registry rebuilt")
 		return
 	}
+	if os.Getenv("GAME_PLATFORM_LOCAL_REVIEW") == "1" {
+		closeReview, err := app.startLocalReview()
+		if err != nil {
+			log.Printf("local review disabled: %v", err)
+		} else {
+			defer closeReview()
+		}
+	}
 	server := &http.Server{
 		Addr:              config.ListenAddr,
 		Handler:           app.routes(),

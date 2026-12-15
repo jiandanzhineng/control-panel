@@ -2,6 +2,8 @@
 
 轻量 Go 服务：ZIP/Git 投稿、人工审核、同步发布和 `registry.json` 生成。账号、密码和会话全部复用 mobile API；公开玩家流量始终由 OSS/CDN 处理，服务只处理低频投稿和审核操作。
 
+已授权运维机可通过 [游戏站审核操作](../docs/guides/GAME_REVIEW.md) 使用独立的本机审核通道。它默认关闭，不增加公共路由，不签发账号令牌。
+
 ## 部署边界
 
 - `OSS_BUCKET`：公开读取的游戏网站、正式游戏文件、离线 ZIP 与 `registry.json`。
