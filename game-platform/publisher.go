@@ -138,6 +138,14 @@ func (a *App) publishChecked(ctx context.Context, submission Submission, reviewe
 		}
 		entry.Source = "builtin"
 	}
+	official := a.isOfficialPublisher(submission.UserID, submission.AuthorIsAdmin)
+	if ownership.exists() {
+		official, err = a.registryOfficial(ctx, transaction, entry.ID, ownership)
+		if err != nil {
+			return RegistryEntry{}, err
+		}
+	}
+	entry.setRegistryMetadata(official && (submission.AuthorIsAdmin || submission.UserID == reviewActor), false, entry.Title)
 	entryJSON, err := json.Marshal(entry)
 	if err != nil {
 		return RegistryEntry{}, err
@@ -241,27 +249,55 @@ func (a *App) rebuildRegistry(ctx context.Context) error {
 }
 
 func (a *App) activeEntries(ctx context.Context) ([]RegistryEntry, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT r.entry_json, COALESCE(s.author_name, ''), COALESCE(s.status, '') FROM releases r LEFT JOIN submissions s ON s.id = r.submission_id WHERE r.status = 'active' ORDER BY r.game_id ASC`)
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT r.game_id, r.entry_json, COALESCE(s.author_name, ''), COALESCE(s.status, ''),
+		(r.submission_id IS NULL OR COALESCE(s.author_is_admin, 0) = 1 OR COALESCE(s.author_id, '') = ?)
+		FROM releases r LEFT JOIN submissions s ON s.id = r.submission_id WHERE r.status = 'active' ORDER BY r.game_id ASC`, reviewActor)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	entries := []RegistryEntry{}
 	for rows.Next() {
-		var raw, authorName, status string
-		if err := rows.Scan(&raw, &authorName, &status); err != nil {
+		var gameID, raw, authorName, status string
+		var eligible bool
+		if err := rows.Scan(&gameID, &raw, &authorName, &status, &eligible); err != nil {
 			return nil, err
 		}
-		var entry RegistryEntry
-		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		entry, rowTest, title, err := decodeRegistryEntry(raw)
+		if err != nil {
 			return nil, fmt.Errorf("stored registry entry is invalid: %w", err)
+		}
+		if entry.ID != gameID {
+			return nil, fmt.Errorf("stored registry entry ID does not match release game ID %q", gameID)
 		}
 		if entry.AuthorName == "" && status == "published" {
 			entry.AuthorName = strings.TrimSpace(authorName)
 		}
+		entry.setRegistryMetadata(eligible, rowTest, title)
 		entries = append(entries, entry)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Exhaust the result set before querying each game's historical ownership.
+	for i := range entries {
+		gameID := entries[i].ID
+		owner, err := loadGameIDOwnership(ctx, tx, gameID)
+		if err != nil {
+			return nil, err
+		}
+		officialOrigin, err := a.registryOfficial(ctx, tx, gameID, owner)
+		if err != nil {
+			return nil, err
+		}
+		entries[i].Official = (officialOrigin && entries[i].Official) || verifiedBundledRelease(entries[i], owner)
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
@@ -308,7 +344,10 @@ func (a *App) importExistingRegistry(ctx context.Context) (int, error) {
 	if err != nil || len(body) > 5*1024*1024 {
 		return 0, errors.New("existing registry is too large")
 	}
-	var document registryDocument
+	var document struct {
+		SchemaVersion int               `json:"schemaVersion"`
+		Games         []json.RawMessage `json:"games"`
+	}
 	if err := json.Unmarshal(body, &document); err != nil || document.SchemaVersion < 1 {
 		return 0, errors.New("existing registry is invalid")
 	}
@@ -318,10 +357,12 @@ func (a *App) importExistingRegistry(ctx context.Context) (int, error) {
 	}
 	defer transaction.Rollback()
 	count := 0
-	for _, entry := range document.Games {
-		if entry.ID == "" || entry.Version == "" || entry.Path == "" || len(entry.PackageSHA256) < 8 {
+	for _, raw := range document.Games {
+		entry, rowTest, title, err := decodeRegistryEntry(string(raw))
+		if err != nil || entry.ID == "" || entry.Version == "" || entry.Path == "" || len(entry.PackageSHA256) < 8 {
 			return 0, errors.New("existing registry contains invalid entry")
 		}
+		entry.setRegistryMetadata(false, rowTest, title)
 		body, err := json.Marshal(entry)
 		if err != nil {
 			return 0, err

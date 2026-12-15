@@ -59,6 +59,11 @@ type RegistryEntry struct {
 	PackageSHA256  string         `json:"packageSha256"`
 	PackageSize    int64          `json:"packageSize"`
 	Cacheable      bool           `json:"cacheable"`
+
+	Official         bool   `json:"official"`
+	Test             bool   `json:"test"`
+	ReleaseNotes     string `json:"releaseNotes,omitempty"`
+	MinClientVersion string `json:"minClientVersion,omitempty"`
 }
 
 type Release struct {

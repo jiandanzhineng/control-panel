@@ -156,6 +156,9 @@ func (a *App) removeGameOwner(ctx context.Context, gameID string) error {
 	if changed == 0 {
 		return errGameOwnerGone
 	}
+	if err := a.rebuildRegistry(ctx); err != nil {
+		return fmt.Errorf("归属已撤销，但公开目录刷新失败；请重建 registry: %w", err)
+	}
 	return nil
 }
 
