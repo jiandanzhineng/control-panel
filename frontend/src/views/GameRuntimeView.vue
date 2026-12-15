@@ -310,5 +310,8 @@ onBeforeUnmount(() => { unmounted = true; stream?.stop(); stream = null; stopWai
 .params-panel { flex: 0 0 auto; background: #fff; border-top: 1px solid #e2e8f0; }
 .params-panel summary { display: flex; justify-content: space-between; gap: 12px; padding: 12px 20px; cursor: pointer; font-weight: 600; }
 .params-panel summary span { color: #64748b; font-size: .76rem; font-weight: 400; }
+/* The standalone carrier has a fixed Stop button in the lower right. */
+.runtime-view:not(.embedded) .params-panel summary { flex-wrap: wrap; align-items: center; row-gap: 4px; padding-right: 152px; }
 .params-panel :deep(.params-form) { padding: 0 20px 20px; }
+.runtime-view:not(.embedded) .params-panel :deep(.params-form) { padding-bottom: 64px; }
 </style>
