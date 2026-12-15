@@ -235,8 +235,10 @@ describe('game host runtime', () => {
       params: { duration: 1 },
     });
     setNow(60000);
+    const endedId = host.getStatus().sessionId;
     const ended = host.tick(60000);
     expect(ended.snapshot.ended).toBe(true);
+    expect(ended.snapshot.gameSessionId).toBe(endedId);
     expect(ended.running).toBe(false);
     expect(devices.calls).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'm1', capability: 'strength', action: 'stop' }),

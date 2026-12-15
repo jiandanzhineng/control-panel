@@ -16,6 +16,7 @@ const CACHE_KEY = 'game-registry-cache';
 const CACHE_TTL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 5000;
 const KNOWN_SCHEMA_VERSION = 2;
+const PACKAGE_HISTORY_LIMIT = 128;
 
 // 默认源：play-registry 的 OSS/CDN 站点（同一产物也会部署到 GitHub Pages）。
 // 可被 env GAME_REGISTRY_URL 或 fileStorage['game-registry-source'] 覆盖。
@@ -49,6 +50,49 @@ function readPersistentCache(source) {
     const o = JSON.parse(raw);
     return o?.source === source && Array.isArray(o.data?.games) ? o : null;
   } catch (_) { return null; }
+}
+
+function packageKey({ id, version, packageSha256 } = {}) {
+  if (typeof id !== 'string' || typeof version !== 'string' ||
+      typeof packageSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(packageSha256)) return null;
+  return JSON.stringify([id, version, packageSha256.toLowerCase()]);
+}
+
+const hasInventory = ({ files }) => files !== undefined && (!Array.isArray(files) || files.length > 0);
+const historyOf = (snapshot) => Array.isArray(snapshot?.packageHistory) ? snapshot.packageHistory : [];
+
+function rememberPackages(previous) {
+  const packages = new Map();
+  for (const row of [...(previous?.data.games || []), ...historyOf(previous)]) {
+    if (!row) continue;
+    const key = packageKey(row);
+    if (!key) continue;
+    const { id, version, packageSha256, packageUrl, files } = row;
+    const newer = packages.get(key);
+    if (!newer) {
+      packages.set(key, { id, version, packageSha256, packageUrl, files });
+    } else {
+      newer.packageUrl ||= packageUrl;
+      if (!hasInventory(newer) && hasInventory(row)) newer.files = files;
+    }
+  }
+  return [...packages.values()].slice(0, PACKAGE_HISTORY_LIMIT);
+}
+
+// 已持久化的 registry 沿用离线目录的信任边界；不从解压目录读取清单、包 URL 或历史记录。
+function getCachedPackage(game) {
+  const key = packageKey(game);
+  if (!key) return null;
+  const source = getSource();
+  const snapshot = memCache?.source === source ? memCache : readPersistentCache(source);
+  const matches = [...(snapshot?.data.games || []), ...historyOf(snapshot)]
+    .filter((row) => row && packageKey(row) === key);
+  if (!matches.length) return null;
+  return {
+    id: game.id, version: game.version, packageSha256: game.packageSha256,
+    packageUrl: matches.find((row) => row.packageUrl)?.packageUrl,
+    files: matches.find(hasInventory)?.files,
+  };
 }
 
 function emptyRegistry(source, error) {
@@ -95,9 +139,10 @@ async function fetchFresh(source) {
 }
 
 // 拉取（带缓存）。force=true 跳过内存 TTL。
-async function loadRegistry({ force = false } = {}) {
+async function loadRegistry({ force = false, retryStale = false } = {}) {
   const source = getSource();
-  if (!force && memCache && memCache.source === source && (Date.now() - memCache.fetchedAt) < CACHE_TTL_MS) {
+  if (!force && memCache?.source === source && !(retryStale && memCache.stale)
+      && (Date.now() - memCache.fetchedAt) < CACHE_TTL_MS) {
     return memCache;
   }
   if (!force && inFlight?.source === source) return inFlight.promise;
@@ -126,16 +171,18 @@ async function refreshRegistry(request) {
     return memCache?.source === current ? memCache : emptyRegistry(current, 'registry request superseded');
   }
 
+  const cached = memCache?.source === source ? memCache : readPersistentCache(source);
+  let packageHistory = historyOf(cached);
   let fetchedAt = Date.now();
   if (!data) {
     logger.warn('Game registry fetch failed, trying cache', { source, err: error });
-    const cached = memCache?.source === source ? memCache : readPersistentCache(source);
     if (!cached) return emptyRegistry(source, error);
     data = cached.data;
     fetchedAt = cached.fetchedAt || 0;
   } else {
+    packageHistory = rememberPackages(cached);
     try {
-      fileStorage.setItem(CACHE_KEY, JSON.stringify({ source, fetchedAt, data }));
+      fileStorage.setItem(CACHE_KEY, JSON.stringify({ source, fetchedAt, data, packageHistory }));
     } catch (e) {
       logger.warn('Game registry cache write failed', { source, err: e?.message });
     }
@@ -143,7 +190,7 @@ async function refreshRegistry(request) {
   const schemaWarning = (typeof data.schemaVersion === 'number' && data.schemaVersion > KNOWN_SCHEMA_VERSION)
     ? `仓库 schemaVersion=${data.schemaVersion} 高于面板已知 ${KNOWN_SCHEMA_VERSION}，建议升级面板`
     : null;
-  memCache = { source, fetchedAt, data, stale: !!error, schemaWarning };
+  memCache = { source, fetchedAt, data, packageHistory, stale: !!error, schemaWarning };
   return memCache;
 }
 
@@ -227,6 +274,7 @@ module.exports = {
   loadRegistry,
   listForClient,
   getGameById,
+  getCachedPackage,
   checkUpdates,
   resolveGamePath, // 供测试
   DEFAULT_SOURCE,

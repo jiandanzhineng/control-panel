@@ -505,6 +505,10 @@ class BleOtaClient {
     } finally {
       try {
         await this.sendAbortAndWaitAck();
+        if (this.failure?.code === 'BLE_OTA_ABORTED' && this.started && !this.abortAckReceived) {
+          this.failure.code = 'BLE_OTA_ABORT_UNCONFIRMED';
+          this.failure.message = '传输已中断，设备未确认取消升级，请检查设备状态';
+        }
       } finally {
         this.ended = true;
         this.phase = 'ended';
@@ -527,6 +531,10 @@ class BleOtaClient {
       await ackPromise;
     } else if (this.pendingGattOps.size > 0) {
       await Promise.resolve();
+    }
+    if (this.started && !this.abortAckReceived) {
+      return { ok: false, aborted: false, code: 'BLE_OTA_ABORT_UNCONFIRMED',
+        message: '传输已中断，设备未确认取消升级，请检查设备状态' };
     }
     return { aborted: true };
   }

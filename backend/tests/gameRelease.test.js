@@ -16,7 +16,7 @@ const fetchBefore = global.fetch;
 const id = 'web-counter';
 let app, games, host, root, entry, downloads, failure;
 
-function pack(version, { hosted = true, bridge = true, gameId = id, marker = '' } = {}) {
+function pack(version, { hosted = true, bridge = true, gameId = id, marker = '', inventory = false } = {}) {
   const manifest = { id: gameId, title: 'Counter', version, devices: [], params: [] };
   if (hosted) manifest.runtime = 'host';
   const files = {
@@ -40,6 +40,9 @@ function pack(version, { hosted = true, bridge = true, gameId = id, marker = '' 
     ...manifest, manifest, path: `games/${gameId}/${version}/index.html`, cacheable: true,
     packageUrl: `packages/${gameId}-${version}.zip`,
     packageSha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+    ...(inventory && { files: Object.entries(files).map(([name, data]) => ({
+      path: name, size: Buffer.byteLength(data), sha256: crypto.createHash('sha256').update(data).digest('hex'),
+    })) }),
   } };
 }
 
@@ -85,6 +88,146 @@ afterEach(() => {
 
 const prepare = (expected = {}) => request(app).post(`/cache/prepare/${entry.meta.id}`).send(expected);
 const refresh = () => request(app).get('/registry?refresh=1').expect(200);
+
+function legacyCache(pkg, { saved = true } = {}) {
+  const { id: gameId, version, packageSha256 } = pkg.meta;
+  const gamePath = `/games/cache/${gameId}/${version}/index.html`;
+  const dir = path.join(process.env.BACKEND_DATA_DIR, 'game-cache', gameId, version);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [name, data] of Object.entries(pkg.files)) fs.writeFileSync(path.join(dir, name), data);
+  const metaPath = path.join(dir, '.cache-meta.json');
+  // 1.0.43 的磁盘格式，没有 files，只有解压文件和包元数据。
+  fs.writeFileSync(metaPath, JSON.stringify({
+    id: gameId, version, packageSha256, installedAt: 1234, packageUrl: 'https://untrusted.example.test/cache-meta.zip',
+  }));
+  if (saved) games.savePlayedGame({ ...pkg.meta, gamePath });
+  return { metaPath, dir, expected: { version, packageSha256 } };
+}
+
+function persistLegacyRegistry(pkg) {
+  require('../utils/fileStorage').setItem('game-registry-cache', {
+    source: process.env.GAME_REGISTRY_URL, fetchedAt: Date.now(), data: { schemaVersion: 2, games: [pkg.meta] },
+  });
+}
+
+test.each([true, false])('migrates the 1.0.43 cache using its persisted inventory offline (registered=%s)', async (saved) => {
+  entry = pack('1.0.0', { inventory: true });
+  persistLegacyRegistry(entry);
+  const old = legacyCache(entry, { saved });
+  global.fetch.mockResolvedValue({ ok: false, status: 503 });
+  await prepare(old.expected).expect(200);
+  expect(JSON.parse(fs.readFileSync(old.metaPath))).toMatchObject({ installedAt: 1234, files: expect.arrayContaining(entry.meta.files) });
+  await request(app).get(`/cache/status/${id}`).expect(200).expect(({ body }) => expect(body.installed).toBe(true));
+  await request(app).post(`/games/${id}/start`).send(old.expected).expect(200);
+  expect(global.fetch.mock.calls.every(([url]) => url === process.env.GAME_REGISTRY_URL)).toBe(true);
+});
+
+test('uses the old inventory after a newer catalog was saved and the client restarted', async () => {
+  entry = pack('1.0.0', { inventory: true });
+  persistLegacyRegistry(entry);
+  const old = legacyCache(entry);
+  entry = pack('1.1.0', { inventory: true });
+  await refresh();
+  jest.resetModules();
+  global.fetch.mockRejectedValue(new Error('offline'));
+  const result = await require('../services/gameReleaseService').prepare(id, old.expected);
+  expect(result).toMatchObject({ ...old.expected, installed: true });
+  expect(global.fetch).not.toHaveBeenCalled(); // 重启后只读旧目录，不等待网络
+  expect(JSON.parse(fs.readFileSync(old.metaPath))).toHaveProperty('files');
+  expect(games.getGameById(id).version).toBe('1.0.0');
+});
+
+test('preserves legacy files offline, then repairs from the exact historical ZIP when online', async () => {
+  const original = entry;
+  const old = legacyCache(original);
+  persistLegacyRegistry(original);
+  fs.writeFileSync(path.join(old.dir, 'game.js'), 'changed');
+  const offline = global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 503 });
+  const denied = await prepare(old.expected).expect(503);
+  expect(denied.body.error).toMatchObject({ code: 'GAME_CACHE_REPAIR_REQUIRED', message: expect.stringContaining('联网') });
+  expect(JSON.parse(fs.readFileSync(old.metaPath))).not.toHaveProperty('files');
+  expect(fs.readFileSync(path.join(old.dir, 'game.js'), 'utf8')).toBe('changed');
+
+  entry = pack('1.1.0');
+  const registryUrl = process.env.GAME_REGISTRY_URL;
+  const originalUrl = new URL(original.meta.packageUrl, registryUrl).href;
+  offline.mockImplementation(async (url) => url === registryUrl
+    ? { ok: true, json: async () => ({ games: [entry.meta] }) }
+    : { ok: true, arrayBuffer: async () => url === originalUrl ? original.bytes : entry.bytes });
+  const repaired = (await prepare(old.expected).expect(200)).body;
+  expect(repaired).toMatchObject({ ...old.expected, installed: true });
+  expect(fs.readFileSync(path.join(old.dir, 'game.js'), 'utf8')).toBe(original.files['game.js']);
+  expect(offline.mock.calls.map(([url]) => url)).toEqual([registryUrl, originalUrl, registryUrl, originalUrl]);
+  expect(games.getGameById(id)).toMatchObject({ ...old.expected, playCount: 1 });
+});
+
+test('default-source historical ZIP fallback requires a full digest match and leaves failures untouched', async () => {
+  const source = process.env.GAME_REGISTRY_URL = require('../services/gameRegistryService').DEFAULT_SOURCE;
+  const original = entry;
+  const old = legacyCache(original);
+  const beforeMeta = fs.readFileSync(old.metaPath, 'utf8');
+  entry = pack('1.1.0', { inventory: true });
+  const originalUrl = new URL(`packages/${id}-1.0.0-${original.meta.packageSha256.slice(0, 8)}.zip`, source).href;
+  const zip = jest.fn().mockResolvedValueOnce(entry.bytes).mockResolvedValueOnce(original.bytes);
+  global.fetch = jest.fn(async (url, options) => {
+    if (url === source) return { ok: true, json: async () => ({ games: [entry.meta] }) };
+    expect(url).toBe(originalUrl);
+    expect(options.redirect).toBe('error');
+    return { ok: true, arrayBuffer: zip };
+  });
+  expect((await prepare(old.expected).expect(503)).body.error.code).toBe('GAME_CACHE_REPAIR_REQUIRED');
+  expect(fs.readFileSync(old.metaPath, 'utf8')).toBe(beforeMeta);
+  await prepare(old.expected).expect(200);
+  expect(global.fetch.mock.calls.map(([url]) => url)).toEqual([source, originalUrl, originalUrl]);
+  expect(games.getGameById(id).version).toBe('1.0.0');
+});
+
+test('rejects damaged legacy files when the trusted inventory is available but ZIP download is not', async () => {
+  entry = pack('1.0.0', { inventory: true });
+  const old = legacyCache(entry);
+  persistLegacyRegistry(entry);
+  const current = entry.files['game.js'];
+  fs.writeFileSync(path.join(old.dir, 'game.js'), '!'.repeat(current.length));
+  global.fetch.mockResolvedValue({ ok: false, status: 503 });
+  expect((await prepare(old.expected).expect(503)).body.error.code).toBe('GAME_CACHE_REPAIR_REQUIRED');
+  expect(JSON.parse(fs.readFileSync(old.metaPath))).not.toHaveProperty('files');
+});
+
+test('without same-source evidence a custom registry cannot trigger a download to the legacy metadata URL', async () => {
+  persistLegacyRegistry(entry);
+  const old = legacyCache(entry);
+  const source = process.env.GAME_REGISTRY_URL = 'https://other.example.test/registry.json';
+  global.fetch.mockResolvedValue({ ok: false, status: 503 });
+  const result = await prepare(old.expected).expect(503);
+  expect(result.body.error.code).toBe('GAME_CACHE_REPAIR_REQUIRED');
+  expect(global.fetch.mock.calls.map(([url]) => url)).toEqual([source]);
+  expect(JSON.parse(fs.readFileSync(old.metaPath))).not.toHaveProperty('files');
+});
+
+test('a download-only legacy cache picks up the original inventory on the first online retry', async () => {
+  persistLegacyRegistry(entry);
+  const old = legacyCache(entry, { saved: false });
+  global.fetch.mockResolvedValue({ ok: false, status: 503 });
+  expect((await prepare(old.expected).expect(503)).body.error.code).toBe('GAME_CACHE_REPAIR_REQUIRED');
+  entry.meta.files = Object.entries(entry.files).map(([file, data]) => ({
+    path: file, size: Buffer.byteLength(data), sha256: crypto.createHash('sha256').update(data).digest('hex'),
+  }));
+  const registryUrl = process.env.GAME_REGISTRY_URL;
+  global.fetch.mockClear().mockImplementation(async (url) => url === registryUrl
+    ? { ok: true, json: async () => ({ games: [entry.meta] }) }
+    : { ok: false, status: 503 });
+  await prepare(old.expected).expect(200);
+  expect(global.fetch.mock.calls.map(([url]) => url)).toEqual([registryUrl]);
+  expect(JSON.parse(fs.readFileSync(old.metaPath))).toHaveProperty('files');
+});
+
+test('a legacy installed copy does not block a deliberately selected newer release', async () => {
+  legacyCache(entry);
+  entry = pack('1.1.0', { inventory: true });
+  const result = await prepare({ version: entry.meta.version, packageSha256: entry.meta.packageSha256 }).expect(200);
+  expect(result.body).toMatchObject({ version: '1.1.0', installed: true });
+  expect(games.getGameById(id).version).toBe('1.1.0');
+});
 
 test('older saved and website releases never override a newer builtin', async () => {
   builtin(pack('2.0.0'));

@@ -862,13 +862,14 @@ describe('remote game service', () => {
     const before = broker.publishes.filter((item) => item.payload.type === 'game.snapshot').length;
     host.status = {
       active: false, running: false, ended: true,
-      snapshot: { running: false, ended: true, phase: 'ENDED', endReason: 'remote-stop' },
+      snapshot: { running: false, ended: true, phase: 'ENDED', endReason: 'remote-stop', gameSessionId: 'end-before-first' },
     };
     host.emitStatus?.();
     await flush();
     const after = broker.publishes.filter((item) => item.payload.type === 'game.snapshot');
     expect(after.length).toBeGreaterThan(before);
     expect(after[after.length - 1].payload.payload.ended).toBe(true);
+    expect(after.at(-1).payload.payload.gameSessionId).toBe('end-before-first');
   });
 
   test('game.patch carries only changed fields and stays silent when nothing changes', async () => {

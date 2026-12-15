@@ -159,7 +159,7 @@ function init(server) {
       }
 
       if (!session && msg.action === 'init') {
-        try { require('./consoleHandoff').assertReleased(); }
+        try { require('./consoleHandoff').assertReleased(msg.deviceMap ?? {}); }
         catch (error) {
           ws.send(JSON.stringify({ id: msg.id, error: error.message, code: error.code }));
           return;
@@ -657,6 +657,8 @@ function requirePhysicalIds(session, logicalOrPhysicalId) {
     emitSystemLog(session, 'warn', `设备 ${logicalOrPhysicalId} 未映射或离线`);
     return [];
   }
+  // A page can address a physical id outside its initial logical mapping.
+  require('./consoleHandoff').assertReleased({ targets: physIds });
   return physIds;
 }
 

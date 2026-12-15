@@ -191,6 +191,43 @@ describe('gameRegistryService', () => {
     });
   });
 
+  it('recovers only same-source, same-id, same-version and same-digest package evidence', async () => {
+    const source = process.env.GAME_REGISTRY_URL;
+    const old = {
+      ...registry().games[0], packageSha256: 'a'.repeat(64), packageUrl: 'packages/old.zip',
+      files: [{ path: 'index.html', size: 42, sha256: 'c'.repeat(64) }],
+    };
+    require('../utils/fileStorage').setItem('game-registry-cache', { source, data: { games: [old] } });
+    mockRegistry({ games: [{ ...old, packageSha256: 'b'.repeat(64), files: undefined, packageUrl: 'packages/new.zip' }] });
+    await require('../services/gameRegistryService').loadRegistry({ force: true });
+    jest.resetModules();
+    const service = require('../services/gameRegistryService');
+    const fetch = global.fetch.mockClear();
+    expect(service.getCachedPackage({ ...old, packageSha256: old.packageSha256.toUpperCase() }))
+      .toMatchObject({ packageUrl: old.packageUrl, files: old.files });
+    expect(service.getCachedPackage({ ...old, packageSha256: 'b'.repeat(64) }).files).toBeUndefined();
+    expect(service.getCachedPackage({ ...old, version: '2.0.0' })).toBeNull();
+    expect(service.getCachedPackage({ ...old, id: 'other' })).toBeNull();
+    process.env.GAME_REGISTRY_URL = 'https://other.example.test/registry.json';
+    expect(service.getCachedPackage(old)).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps historical inventory for the same package if a subsequent catalog omits it', async () => {
+    const row = {
+      ...registry().games[0], packageSha256: 'a'.repeat(64), packageUrl: 'packages/old.zip',
+      files: [{ path: 'index.html', size: 42, sha256: 'c'.repeat(64) }],
+    };
+    const service = require('../services/gameRegistryService');
+    mockRegistry({ games: [row] });
+    await service.loadRegistry();
+    for (const files of [undefined, []]) {
+      mockRegistry({ games: [{ ...row, files }] });
+      await service.loadRegistry({ force: true });
+      expect(service.getCachedPackage(row).files).toEqual(row.files);
+    }
+  });
+
   it.each([
     { data: registry() },
     { source: 'https://game.example.test/registry.json', data: { games: {} } },

@@ -593,9 +593,9 @@ describe('Electron BLE device OTA', () => {
     };
 
     const run = client.runBleOta(payload, { requestId: 'wedged', abortAckTimeoutMs: 20, stopNotificationsTimeoutMs: 20 });
-    const assertion = expect(run).rejects.toMatchObject({ code: 'BLE_OTA_ABORTED' });
+    const assertion = expect(run).rejects.toMatchObject({ code: 'BLE_OTA_ABORT_UNCONFIRMED' });
     await dataStarted;
-    await expect(client.abortBleOta('wedged')).resolves.toMatchObject({ ok: true, aborted: true });
+    await expect(client.abortBleOta('wedged')).resolves.toMatchObject({ ok: false, aborted: false });
     await assertion;
     expect(client.connected).toBe(false);
     expect(device.gatt.disconnect).toHaveBeenCalledTimes(1);

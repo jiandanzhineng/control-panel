@@ -1214,7 +1214,10 @@ const zh = {
   },
   remoteHostRun: {
     mustRunRemote: '该游戏在被控端运行，请回到游戏库重新启动',
-    waitingStart: '正在等待被控端开始游戏…',
+    waitingStart: '正在等待被控端发送本局画面…',
+    waitingDelayed: '仍未收到本局画面。可以继续等待，也可以停止本局。',
+    sessionIdMissing: '无法确认本局会话，不能从此页停止。请在被控端查看游戏状态。',
+    stopUnconfirmed: '未确认本局已停止，请重试。',
     notHosted: '被控端没有这个分离式游戏，请先让对方在游戏库安装或更新该游戏',
     versionMismatch: '两端游戏版本不一致（本机 {local}，被控端 {remote}），请先在游戏库更新该游戏',
     statusFailed: '读取被控端游戏列表失败，请稍后重试',

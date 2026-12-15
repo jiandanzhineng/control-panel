@@ -1214,7 +1214,10 @@ const en = {
   },
   remoteHostRun: {
     mustRunRemote: 'This game runs on the controlled device. Start it again from the game library.',
-    waitingStart: 'Waiting for the controlled device to start the game…',
+    waitingStart: 'Waiting for the controlled device to send this game’s first update…',
+    waitingDelayed: 'No update for this game yet. You can keep waiting or stop this game.',
+    sessionIdMissing: 'This game session cannot be identified or stopped from here. Check its status on the controlled device.',
+    stopUnconfirmed: 'The stop was not confirmed. Please try again.',
     notHosted: 'The controlled device does not have this split game. Ask them to install or update it in the game library first.',
     versionMismatch: 'Game versions differ (this device {local}, controlled device {remote}). Update the game in the game library first.',
     statusFailed: 'Failed to read the game list from the controlled device. Please try again.',

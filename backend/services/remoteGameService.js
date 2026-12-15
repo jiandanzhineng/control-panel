@@ -1733,7 +1733,7 @@ class RemoteGameService {
       games: this.listGames(),
       devices: this._deviceList(),
       snapshot: hostStatus?.snapshot || null,
-      gameSessionId: hostStatus?.sessionId || null,
+      gameSessionId: hostStatus?.sessionId || hostStatus?.snapshot?.gameSessionId || null,
       operatorOnline: [...session.operatorsOnline.values()].some((item) => item.online),
       projectionInvite: session.projectionInvite || null,
     });
@@ -1752,7 +1752,7 @@ class RemoteGameService {
     this._resetGameStream(session);
     await this._publishEnvelope(session, 'events', 'game.snapshot', {
       ...snapshot,
-      gameSessionId: hostStatus?.sessionId || null,
+      gameSessionId: hostStatus?.sessionId || snapshot.gameSessionId || null,
       // 全量帧带上 rev：主控端据此把后续 game.patch 的 baseRev 对齐
       rev: this.gameStream.getRev(),
     });
@@ -1787,7 +1787,7 @@ class RemoteGameService {
     const hostStatus = status || this._hostStatus() || {};
     const snapshot = hostStatus.snapshot || null;
     if (!snapshot) return null;
-    return { ...snapshot, gameSessionId: hostStatus.sessionId || null };
+    return { ...snapshot, gameSessionId: hostStatus.sessionId || snapshot.gameSessionId || null };
   }
 
   // 全量推送前把 rev 归零：低频兼容快照与增量 patch 共用一条 rev 序列，

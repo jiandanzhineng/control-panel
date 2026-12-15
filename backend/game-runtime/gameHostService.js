@@ -215,20 +215,27 @@ class GameHostService {
   start({ gameId, deviceMap, params, source = 'local', agentClientId = null, version, gamePath, packageSha256 } = {}) {
     const game = require('../services/gameService').getGameById(gameId);
     if (game?.cached || gamePath || version || packageSha256) {
-      require('../services/gameReleaseService').assertInstalled(game, { version, gamePath, packageSha256 });
+      try {
+        require('../services/gameReleaseService').assertInstalled(game, { version, gamePath, packageSha256 });
+      } catch (error) {
+        if (source === 'remote' && error.code === 'GAME_CACHE_REPAIR_REQUIRED') {
+          error.message = '请先在被控端联网打开本机游戏以修复旧缓存，再从主控端重新开始。';
+        }
+        throw error;
+      }
     }
     if (!isHostGame(gameId)) {
       const error = new Error('该游戏尚未接入 HostRuntime');
       error.code = 'GAME_NOT_HOSTED';
       throw error;
     }
-    require('../services/consoleHandoff').assertReleased();
+    const normalized = normalizeDeviceMap(deviceMap, gameId);
+    require('../services/consoleHandoff').assertReleased(normalized);
     if (this.session) this.stop({ reason: 'replaced' });
     this.endedSnapshot = null;
     const nowMs = this.now();
     const core = createCore(String(gameId), forceHiddenDefaults(gameId, params), this.random);
     const runtime = new GameCoreRuntime(core);
-    const normalized = normalizeDeviceMap(deviceMap, gameId);
     const session = {
       sessionId: randomUUID(),
       gameId: String(gameId),
@@ -301,7 +308,7 @@ class GameHostService {
     if (!hasStopAll) this._resetMappedDevices(session, reason);
     this._clearRemoteWatchdog(session);
     this._clearTick(session);
-    this.endedSnapshot = result.snapshot || session.runtime.snapshot();
+    this.endedSnapshot = { ...(result.snapshot || session.runtime.snapshot()), gameSessionId: session.sessionId };
     this.session = null;
     this._notify();
     // 结束快照不能等窗口合并：直接发一次全量，订阅者立刻看到 ended
@@ -366,7 +373,7 @@ class GameHostService {
       if (!hasStopAll) this._resetMappedDevices(session, result.snapshot.endReason || 'ended');
       this._clearRemoteWatchdog(session);
       this._clearTick(session);
-      this.endedSnapshot = result.snapshot;
+      this.endedSnapshot = { ...result.snapshot, gameSessionId: session.sessionId };
       this.session = null;
       playCarrierBus.emitPlayCarrierExit({ kind: 'host', reason: 'ended', source: session.source });
     }

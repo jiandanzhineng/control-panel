@@ -71,7 +71,7 @@ async function startGame({
     }
     await occupyRemotePlay(id, game);
     await localAppProcessService.stopAll();
-    await require('./consoleHandoff').prepare();
+    await require('./consoleHandoff').prepare({ deviceMap: normalizedMap });
     try { bridgeService.exitCurrent(); } catch (_) {}
     const started = gameHost.start({
       gameId: id,
@@ -107,7 +107,7 @@ async function startGame({
   }
   await occupyRemotePlay(id, game);
   await localAppProcessService.stopAll();
-  await require('./consoleHandoff').prepare();
+  await require('./consoleHandoff').prepare({ deviceMap: normalizedMap });
   if (game?.cached) require('./gameReleaseService').assertInstalled(gameService.getGameById(id), game);
   // 页面游戏云存档的 gameId 由宿主持有：签发一次启动令牌，前端拼进 iframe URL。
   // 只给已登记的游戏签令牌（未登记的外部页面不带云存档身份），与原路由一致。
