@@ -207,6 +207,8 @@ func (a *App) deletePayoutRecord(ctx context.Context, id int64) error {
 // setGameOwner 指定 game_id 的归属作者。作者邮箱必须已经存在于 identities
 // （即该账号至少登录过一次投稿平台），否则无法定位到账号中心的用户 ID。
 func (a *App) setGameOwner(ctx context.Context, gameID, email, authorName, operator string) (assignedOwner, error) {
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
 	if gameID == "" {
 		return assignedOwner{}, errors.New("game id is required")
 	}
@@ -217,7 +219,7 @@ func (a *App) setGameOwner(ctx context.Context, gameID, email, authorName, opera
 	email = strings.TrimSpace(email)
 	var authorID, authorEmail, phoneMasked string
 	err := a.db.QueryRowContext(ctx, `SELECT id,COALESCE(email,''),phone_masked FROM identities WHERE id = ? OR email = ? ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1`, email, normalizeEmail(email), email).Scan(&authorID, &authorEmail, &phoneMasked)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || authorID == reviewActor {
 		return assignedOwner{}, errGameOwnerEmailMissing
 	}
 	if err != nil {

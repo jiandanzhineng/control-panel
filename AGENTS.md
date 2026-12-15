@@ -5,6 +5,7 @@
 
 主要是PC客户端
 play-registry 是游戏网站
+查游戏站投稿、取包、审核或发布时，先读 `docs/guides/GAME_REVIEW.md`。已授权运维机用 `python game-platform/tools/review.py pending`，不需要浏览器管理员会话；写操作必须有用户明确授权。
 
 # 调试必读
 1. docs\guides\ELECTRON_DEBUG.md 

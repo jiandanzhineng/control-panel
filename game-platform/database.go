@@ -85,6 +85,18 @@ func migrate(db *sql.DB) error {
 			created_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_releases_active ON releases(status, game_id)`,
+		// Keep the exact approval even if object storage or the final release transaction fails.
+		`CREATE TABLE IF NOT EXISTS publication_approvals (
+			release_id TEXT PRIMARY KEY,
+			submission_id TEXT NOT NULL,
+			revision TEXT NOT NULL,
+			reviewer TEXT NOT NULL,
+			source_sha256 TEXT NOT NULL,
+			package_sha256 TEXT NOT NULL,
+			game_id TEXT NOT NULL,
+			version TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		)`,
 		// 管理员手工录入的发放记录。唯一键 (month, game_id) 保证同月同游戏只录一条；
 		// valid_plays 可空，是管理员从 OpenPanel 手抄的参考数据，不参与计算。
 		`CREATE TABLE IF NOT EXISTS payout_reports (
@@ -252,7 +264,7 @@ func scanSubmission(scanner interface{ Scan(...any) error }) (Submission, error)
 
 const submissionSelect = `SELECT s.id, s.author_id, s.author_name, s.title, s.description,
 	s.kind, s.git_url, s.zip_key, s.status, s.review_note,
-	COALESCE(reviewer.email, ''), s.release_id, s.author_is_admin, s.created_at, s.updated_at
+	COALESCE(reviewer.email, CASE WHEN reviewer.id = 'service:game-review' THEN reviewer.id ELSE '' END), s.release_id, s.author_is_admin, s.created_at, s.updated_at
 	FROM submissions s
 	LEFT JOIN identities reviewer ON reviewer.id = s.reviewed_by`
 

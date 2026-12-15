@@ -36,6 +36,7 @@ agent 查到的事实、配置位置、命令、踩坑。按主题，详情在 `
 
 ## 游戏平台
 
+- 后续 agent 查投稿、取源包、审核、发布官方升级和核验公网：见 [游戏站审核操作](guides/GAME_REVIEW.md)。
 - PC 游戏库页（本机+在线合并、游戏站嵌入）的文件位置与数据源见 [game-library](note/game-library.md)。
 
 - 背单词离线固定口令、PC 采集桥和回归入口见 [vocab-commands](note/vocab-commands.md)。
