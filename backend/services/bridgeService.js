@@ -159,6 +159,11 @@ function init(server) {
       }
 
       if (!session && msg.action === 'init') {
+        try { require('./consoleHandoff').assertReleased(); }
+        catch (error) {
+          ws.send(JSON.stringify({ id: msg.id, error: error.message, code: error.code }));
+          return;
+        }
         const config = {
           deviceMap: msg.deviceMap || {},
           params: msg.params || {},
@@ -930,6 +935,7 @@ function getOrCreateBrowserSession(origin) {
 }
 
 function ensureBrowserSession(origin) {
+  require('./consoleHandoff').assertReleased();
   const normalizedOrigin = String(origin || '');
   if (activeSession?.kind === 'browser' && activeSession.origin === normalizedOrigin) {
     activeSession.deviceMap = getAllDeviceMap();

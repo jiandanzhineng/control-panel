@@ -11,6 +11,7 @@ const en = {
   nav: {
     home: 'Home',
     devices: 'Devices',
+    freeConsole: 'Free console',
     plays: 'Library',
     remote: 'Remote',
     browser: 'Game site',

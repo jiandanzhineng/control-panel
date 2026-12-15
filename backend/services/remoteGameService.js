@@ -508,6 +508,7 @@ class RemoteGameService {
       await this.api.activateRoom(token, room.id);
       const credential = await this.api.getMqttCredential(token, room.id);
       session = this._newSession({ role: 'owner', token, room, credential });
+      await require('./consoleHandoff').prepare();
       this.session = session;
       session.hostUnsub = this.host.subscribe?.((status) => {
         const ended = !!status?.snapshot?.ended || !!status?.ended;
@@ -555,6 +556,7 @@ class RemoteGameService {
     try {
       const credential = await this.api.getMqttCredential(token, room.id);
       session = this._newSession({ role: 'operator', token, room, credential });
+      await require('./consoleHandoff').prepare();
       this.session = session;
       await this._connect(session);
       this._scheduleCredentialRefresh(session);

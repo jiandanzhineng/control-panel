@@ -27,6 +27,11 @@
             <template #title>{{ t('nav.devices') }}</template>
           </el-menu-item>
 
+          <el-menu-item index="/free-console">
+            <el-icon><Operation /></el-icon>
+            <template #title>{{ t('nav.freeConsole') }}</template>
+          </el-menu-item>
+
           <el-menu-item index="/plays">
             <el-icon><VideoPlay /></el-icon>
             <template #title>{{ t('nav.plays') }}</template>
@@ -121,7 +126,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
-import { Monitor, VideoPlay, Connection, HomeFilled, Document, User, Service, Setting, Link } from '@element-plus/icons-vue'
+import { Monitor, Operation, VideoPlay, Connection, HomeFilled, Document, User, Service, Setting, Link } from '@element-plus/icons-vue'
 import { useAuth } from './composables/useAuth'
 import { useTheme } from './composables/useTheme'
 import { clearActivePlay } from './composables/useActivePlay'

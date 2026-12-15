@@ -222,6 +222,7 @@ class GameHostService {
       error.code = 'GAME_NOT_HOSTED';
       throw error;
     }
+    require('../services/consoleHandoff').assertReleased();
     if (this.session) this.stop({ reason: 'replaced' });
     this.endedSnapshot = null;
     const nowMs = this.now();

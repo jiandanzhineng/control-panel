@@ -17,6 +17,15 @@ const eventBus = require('./eventBus');
 const SAVE_DELAY_MS = 1000;
 // device.data 保留跨连接的历史值；游戏基线只能使用本次连接实际收到的字段。
 const reportedKeys = new WeakMap();
+// Device data is merged across links. Console writes must only rely on
+// telemetry actually received on the current control epoch.
+const controlReports = new WeakMap();
+function getConsoleProperties(deviceId) {
+  const device = getDeviceById(deviceId);
+  const report = controlReports.get(device);
+  const active = deviceConnections.getControlConnection(deviceId);
+  return active && report?.epoch === active.connectionSeq ? { ...report.data } : {};
+}
 function getReportedProperties(deviceId) {
   const device = getDeviceById(deviceId);
   if (!device?.connected) return {};
@@ -137,7 +146,7 @@ async function clearAllDevices() {
   emitDeviceListChange('cleared');
 }
 
-function updateDeviceData(deviceId, data) {
+function updateDeviceData(deviceId, data, source) {
   const device = getDeviceById(deviceId);
   if (!device) return;
 
@@ -146,6 +155,17 @@ function updateDeviceData(deviceId, data) {
   let changed = false;
 
   const incoming = data || {};
+  if (source) {
+    const active = deviceConnections.getControlConnection(deviceId);
+    if (active && active.type === source) {
+      let report = controlReports.get(device);
+      if (report?.epoch !== active.connectionSeq) {
+        report = { epoch: active.connectionSeq, data: Object.create(null) };
+        controlReports.set(device, report);
+      }
+      Object.assign(report.data, incoming);
+    }
+  }
   for (const [key, newVal] of Object.entries(incoming)) {
     const oldVal = prevData[key];
     if (!deepEqual(oldVal, newVal)) {
@@ -436,6 +456,7 @@ async function handleDeviceMessage(message) {
     }, {
       kind: 'mqtt',
       send: (outbound) => mqttClient.publish(`/drecv/${deviceId}`, outbound),
+      sendAndWait: mqttClient.publishAndWait && ((outbound) => mqttClient.publishAndWait(`/drecv/${deviceId}`, outbound)),
     });
     handleTransportMessage(deviceId, payloadObj, 'mqtt');
   } catch (error) {
@@ -495,8 +516,9 @@ function sendDeviceMessage(id, message = {}) {
 }
 
 async function sendDeviceMessageAndWait(id, message = {}) {
-  const result = deviceConnections.send(id, message || {});
-  await Promise.resolve(result.result);
+  const result = deviceConnections.send(id, message || {}, { wait: true });
+  const outcome = await result.result;
+  if (outcome === false || outcome?.ok === false) throw new Error('设备传输拒绝写入');
   if (result.connectionType === 'mqtt') result.topic = `/drecv/${id}`;
   delete result.result;
   return result;
@@ -593,13 +615,13 @@ function connectTransportDevice(deviceData, transport) {
   const registeredConnection = deviceConnections.getConnectionRecord?.(device.id, kind) || null;
   const isNewConnection = Boolean(
     registeredConnection
-    && (!previousRecord || previousRecord.connectionSeq !== registeredConnection.connectionSeq),
+    && (!previousRecord || previousRecord.linkConnectionSeq !== registeredConnection.linkConnectionSeq),
   );
   if (device.type === 'SK02' && isNewConnection && device.data) {
     delete device.data.game_guard;
     delete device.data.lock_ttl;
   }
-  updateDeviceData(device.id, deviceData.data || {});
+  updateDeviceData(device.id, deviceData.data || {}, kind);
   firmwareOtaService.handleDeviceConnected?.(device.id, {
     connectionType: kind,
     sessionId,
@@ -618,7 +640,7 @@ function handleTransportProperty(deviceId, key, value, connectionType, options =
   const matcher = options && (options.sessionId != null || options.adapter) ? options : null;
   if (!device || !deviceConnections.hasConnection(deviceId, connectionType, matcher)) return false;
   if (!deviceConnections.touchConnection(deviceId, connectionType, matcher || {})) return false;
-  updateDeviceData(deviceId, { [key]: value });
+  updateDeviceData(deviceId, { [key]: value }, connectionType);
   return true;
 }
 
@@ -638,9 +660,9 @@ function handleTransportMessage(deviceId, payload, connectionType, options = {})
     const update = { ...payload };
     delete update.method;
     if (typeof update.key === 'string' && Object.prototype.hasOwnProperty.call(update, 'value')) {
-      updateDeviceData(deviceId, { [update.key]: update.value });
+      updateDeviceData(deviceId, { [update.key]: update.value }, connectionType);
     } else {
-      updateDeviceData(deviceId, update);
+      updateDeviceData(deviceId, update, connectionType);
     }
   } else if (payload.method === 'ota_status') {
     firmwareOtaService.recordOtaStatus(deviceId, payload, { sourceTransport: connectionType });
@@ -998,6 +1020,7 @@ module.exports = {
   // Getter 对应
   getDeviceById,
   getReportedProperties,
+  getConsoleProperties,
   connectedDevices,
   disconnectedDevices,
   // Actions 对应
