@@ -81,6 +81,9 @@ router.post('/start', async (req, res) => {
     try { bridgeService.exitCurrent(); } catch (_) {}
     res.status(201).json(gameHost.start({
       gameId: body.gameId,
+      gamePath: body.gamePath,
+      version: body.version,
+      packageSha256: body.packageSha256,
       deviceMap: body.deviceMap,
       params: body.params,
       source: body.source || 'local',
@@ -132,7 +135,10 @@ router.post('/tick', (req, res) => {
 router.post('/stop', async (req, res) => {
   try {
     await releaseRemoteHostPlay();
-    res.json(gameHost.stop({ reason: req.body?.reason || 'api-stop' }));
+    const active = gameHost.getStatus().running;
+    const result = gameHost.stop({ reason: req.body?.reason || 'api-stop' });
+    if (active) bridgeService.exitCurrent();
+    res.json(result);
   } catch (error) {
     handleError(res, error);
   }

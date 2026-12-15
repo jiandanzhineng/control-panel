@@ -57,6 +57,9 @@ export const getGameRuntimeStatus = () => request('/status') as Promise<GameRunt
 
 export const startGameRuntime = (body: {
   gameId: string
+  gamePath?: string
+  version?: string
+  packageSha256?: string
   deviceMap?: Record<string, string[]>
   params?: Record<string, unknown>
 }) => request('/start', body)

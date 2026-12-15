@@ -47,10 +47,9 @@ function forceHiddenDefaults(gameId, params) {
 
 // 核心是否要求通用设备事件：manifest.events === 'v2'。
 // 缺省（含两个内置核心与所有既有包）走 legacy 通道，行为与接线前逐字一致。
-// 已解析过的包按 id 记住结果：设备数据是热路径，不能每次变化都重扫游戏列表。
-function eventsModeForCore(gameId, cache) {
+// 每局只解析一次，切换版本后重新读包。
+function eventsModeForCore(gameId) {
   const id = String(gameId || '');
-  if (cache?.has(id)) return cache.get(id);
   let mode = 'legacy';
   try {
     const pkg = coreResolver.resolveGamePackage?.(id);
@@ -58,7 +57,6 @@ function eventsModeForCore(gameId, cache) {
   } catch (_) {
     mode = 'legacy';
   }
-  cache?.set(id, mode);
   return mode;
 }
 
@@ -154,8 +152,6 @@ class GameHostService {
     this.session = null;
     this.endedSnapshot = null;
     this.listeners = new Set();
-    // 事件模式（manifest.events）按游戏 id 缓存，避免热路径重复解析游戏包
-    this.eventsModeCache = new Map();
     // 画面同步流：整份状态文档（/status 的形状）按 rev 增量推送，SSE 与远程 MQTT 共用
     this.stateStream = new GameStateStream({
       windowMs: streamWindowMs,
@@ -208,6 +204,7 @@ class GameHostService {
       runtimeMode: 'host',
       sessionId: session.sessionId,
       gameId: session.gameId,
+      gamePath: session.gamePath,
       deviceMap: session.deviceMap,
       source: session.source,
       snapshot,
@@ -215,7 +212,11 @@ class GameHostService {
     };
   }
 
-  start({ gameId, deviceMap, params, source = 'local', agentClientId = null } = {}) {
+  start({ gameId, deviceMap, params, source = 'local', agentClientId = null, version, gamePath, packageSha256 } = {}) {
+    const game = require('../services/gameService').getGameById(gameId);
+    if (game?.cached || gamePath || version || packageSha256) {
+      require('../services/gameReleaseService').assertInstalled(game, { version, gamePath, packageSha256 });
+    }
     if (!isHostGame(gameId)) {
       const error = new Error('该游戏尚未接入 HostRuntime');
       error.code = 'GAME_NOT_HOSTED';
@@ -230,9 +231,10 @@ class GameHostService {
     const session = {
       sessionId: randomUUID(),
       gameId: String(gameId),
+      gamePath: game?.gamePath,
       deviceMap: normalized,
       roles: roleIndex(normalized),
-      eventsMode: eventsModeForCore(gameId, this.eventsModeCache),
+      eventsMode: eventsModeForCore(gameId),
       source: source || 'local',
       runtime,
       errors: [],
@@ -337,8 +339,13 @@ class GameHostService {
             }
             session.runtime.enqueue({ type: 'device-event', role, deviceId, name: 'disconnected', payload: {} });
           }
-        } else {
+        } else if (session.offlineDevices.has(deviceId)) {
+          // 连接可能先于属性上报，不能用上一次连接残留的按键状态建立基线。
+          const data = this.devices.getReportedProperties?.(deviceId) ?? dev.data ?? {};
+          const rows = Object.entries(data).map(([name, value]) => ({ role, deviceId, name, value }));
+          if (!rows.length) continue;
           session.offlineDevices.delete(deviceId);
+          this._pushDeviceProperties(session, rows, { seed: true, flush: false });
         }
       }
     }
@@ -767,6 +774,18 @@ class GameHostService {
     if (session.eventsMode === 'v2') {
       const role = session.roles.get(deviceId);
       if (!role) return; // 未映射设备：不转发任何事件
+      const dev = this.devices.getDeviceById?.(deviceId);
+      if (!dev || dev.connected === false) return;
+      if (session.offlineDevices?.delete(deviceId)) {
+        // 若属性回调先于定时 tick，合并最新变化，只给核心一份初始值。
+        const data = this.devices.getReportedProperties?.(deviceId) ?? { ...dev.data, ...event.nextData };
+        for (const [name, change] of Object.entries(changes)) {
+          if (change?.new !== undefined) data[name] = change.new;
+        }
+        const rows = Object.entries(data).map(([name, value]) => ({ role, deviceId, name, value }));
+        this._pushDeviceProperties(session, rows, { seed: true });
+        return;
+      }
       const rows = [];
       for (const [name, change] of Object.entries(changes)) {
         rows.push({ role, deviceId, name, value: change ? change.new : undefined });
@@ -805,7 +824,7 @@ class GameHostService {
   }
 
   // 属性事件只在值变化时入队；整批一次 tick（事件到达即同步 step，不等 80ms 定时器）
-  _pushDeviceProperties(session, rows, { seed = false } = {}) {
+  _pushDeviceProperties(session, rows, { seed = false, flush = true } = {}) {
     let queued = 0;
     for (const row of rows || []) {
       if (!row || row.value === undefined) continue;
@@ -825,7 +844,7 @@ class GameHostService {
       });
       queued += 1;
     }
-    if (queued) this.tick(this.now());
+    if (queued && flush) this.tick(this.now());
   }
 
   _notify() {

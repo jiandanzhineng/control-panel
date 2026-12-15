@@ -51,6 +51,16 @@ test('mergeGames keeps one card per id and prefers local when it is not older', 
   assert.deepEqual(same[0].devices.map((d) => d.id), ['sensor'])
 })
 
+test('stale updates cannot displace an installed release after a failed download', () => {
+  const installed = local({ version: '1.0.0', cached: true, source: 'saved', packageSha256: 'ok' })
+  for (const version of ['1.0.0', '1.1.0']) {
+    const [card] = mergeGames([installed], [remote({ version, packageSha256: 'bad' })], true)
+    assert.equal(card.launch, 'local')
+    assert.equal(card.updateAvailable, false)
+    assert.equal(card.cached, true)
+  }
+})
+
 test('mergeGames launches online when the registry version is newer', () => {
   const [card] = mergeGames(
     [local({ version: '1.0.0', devices: [{ id: 'sensor' }] })],
@@ -80,6 +90,15 @@ test('mergeGames covers local-only, online-only and cache detection', () => {
   assert.equal(isCachedGame({ id: 'x', gamePath: '/games/cache/x/index.html' }), true)
   assert.equal(isCachedGame({ id: 'x', cached: true }), true)
   assert.equal(isCachedGame({ id: 'x' }), false)
+})
+
+test('same-version replacement of a cached release reopens the registry configuration', () => {
+  const packageSha256 = 'a'.repeat(64)
+  const item = local({ version: '1.0.0', cached: true, packageSha256 })
+  const updated = mergeGames([item], [remote({ packageSha256: 'b'.repeat(64) })])[0]
+  assert.equal(updated.launch, 'remote')
+  assert.equal(updated.cached, false)
+  assert.equal(mergeGames([item], [remote({ packageSha256 })])[0].launch, 'local')
 })
 
 test('sortGames puts running first, then last played, local-unplayed, online', () => {

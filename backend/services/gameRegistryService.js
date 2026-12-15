@@ -5,8 +5,6 @@
 //  - 双层缓存：内存(TTL 60s) + fileStorage 持久(断网降级，标 stale:true)
 //  - 每条游戏的 gamePath 预解析成 /games/proxy/<proto>/<host><pathname>，复用 gameProxy 语义
 //  - 版本比对用 semver；远程为权威源，本地 backend/games 为离线兜底
-const fs = require('fs');
-const path = require('path');
 const semver = require('semver');
 const fileStorage = require('../utils/fileStorage');
 const logger = require('../utils/logger');
@@ -24,6 +22,7 @@ const KNOWN_SCHEMA_VERSION = 2;
 const DEFAULT_SOURCE = 'https://game.undersilicon.cn/registry.json';
 
 let memCache = null; // { source, fetchedAt, data, stale, schemaWarning }
+let inFlight = null; // { source, promise }，只有当前请求可以更新两层缓存
 
 function getSource() {
   if (process.env.GAME_REGISTRY_URL) return process.env.GAME_REGISTRY_URL;
@@ -39,27 +38,21 @@ function setSource(url) {
   if (!/^https?:\/\//i.test(url)) throw new Error('源 URL 必须是 http(s)');
   fileStorage.setItem(SOURCE_KEY, JSON.stringify({ url, updatedAt: Date.now() }));
   memCache = null; // 换源立即失效缓存
+  inFlight = null;
   return getSource();
 }
 
-function readPersistentCache() {
+function readPersistentCache(source) {
   const raw = fileStorage.getItem(CACHE_KEY);
   if (!raw) return null;
   try {
     const o = JSON.parse(raw);
-    return (o && o.data) ? o : null;
+    return o?.source === source && Array.isArray(o.data?.games) ? o : null;
   } catch (_) { return null; }
 }
 
-function writePersistentCache(source, data) {
-  fileStorage.setItem(CACHE_KEY, JSON.stringify({ source, fetchedAt: Date.now(), data }));
-}
-
-function withTimeout(promise, ms) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
-  ]);
+function emptyRegistry(source, error) {
+  return { source, fetchedAt: 0, data: { games: [] }, stale: true, schemaWarning: null, error };
 }
 
 // entry.path(相对 registryUrl) → 面板 gameProxy 前缀路径 + 绝对外部 URL
@@ -77,106 +70,102 @@ function normalizeV2Fields(entry) {
   };
 }
 
-async function fetchFresh(source) {
-  const resp = await withTimeout(fetch(source, { redirect: 'follow' }), FETCH_TIMEOUT_MS);
+async function fetchRegistry(source, signal) {
+  const resp = await fetch(source, { redirect: 'follow', signal });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const data = await resp.json();
   if (!data || !Array.isArray(data.games)) throw new Error('registry.json 缺少 games 数组');
   return data;
 }
 
+async function fetchFresh(source) {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('timeout'));
+      controller.abort();
+    }, FETCH_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([fetchRegistry(source, controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // 拉取（带缓存）。force=true 跳过内存 TTL。
 async function loadRegistry({ force = false } = {}) {
   const source = getSource();
-
-  // 1) 内存缓存命中
   if (!force && memCache && memCache.source === source && (Date.now() - memCache.fetchedAt) < CACHE_TTL_MS) {
     return memCache;
   }
+  if (!force && inFlight?.source === source) return inFlight.promise;
 
-  // 2) 远程拉取
-  try {
-    const data = await fetchFresh(source);
-    const schemaWarning = (typeof data.schemaVersion === 'number' && data.schemaVersion > KNOWN_SCHEMA_VERSION)
-      ? `仓库 schemaVersion=${data.schemaVersion} 高于面板已知 ${KNOWN_SCHEMA_VERSION}，建议升级面板`
-      : null;
-    memCache = { source, fetchedAt: Date.now(), data, stale: false, schemaWarning };
-    writePersistentCache(source, data);
-    return memCache;
-  } catch (e) {
-    logger.warn('Game registry fetch failed, trying cache', { source, err: e?.message });
-    // 3) 降级持久缓存
-    const persisted = readPersistentCache();
-    if (persisted && persisted.data) {
-      memCache = {
-        source: persisted.source || source,
-        fetchedAt: persisted.fetchedAt || 0,
-        data: persisted.data,
-        stale: true,
-        schemaWarning: null,
-      };
-      return memCache;
-    }
-    // 4) 全无 → 返回空（前端据此只显示本地兜底）
-    memCache = { source, fetchedAt: 0, data: { games: [] }, stale: true, schemaWarning: null, error: e?.message || String(e) };
-    return memCache;
-  }
-}
-
-// registry.json 的 i18n 在 entry.manifest.i18n；旧条目可能直接放在顶层。
-function i18nSourceOf(entry) {
-  if (entry && entry.manifest && typeof entry.manifest === 'object' && entry.manifest.i18n) return entry.manifest;
-  return entry;
-}
-
-// 给前端用：列表，每条 gamePath 已预解析
-async function listForClient({ force = false } = {}) {
-  const reg = await loadRegistry({ force });
-  const games = (reg.data.games || []).map((g) => {
-    const resolved = resolveGamePath(g, reg.source);
-    return withPlayI18n({
-      id: g.id,
-      title: g.title || g.id,
-      description: g.description || '',
-      version: g.version || '0.0.0',
-      devices: g.devices || [],
-      params: g.params || [],
-      gamePath: resolved.gamePath,
-      externalUrl: resolved.externalUrl,
-      sha256: g.sha256,
-      size: g.size,
-      packageUrl: g.packageUrl || '',
-      packageSha256: g.packageSha256 || '',
-      packageSize: Number(g.packageSize || 0),
-      cacheable: !!(g.cacheable && g.packageUrl && g.packageSha256),
-      ...normalizeV2Fields(g),
-      source: 'remote',
-    }, i18nSourceOf(g));
+  const request = { source };
+  inFlight = request;
+  request.promise = refreshRegistry(request).finally(() => {
+    if (inFlight === request) inFlight = null;
   });
-  return {
-    source: reg.source,
-    stale: !!reg.stale,
-    fetchedAt: reg.fetchedAt,
-    schemaWarning: reg.schemaWarning || null,
-    error: reg.error || null,
-    games,
-  };
+  return request.promise;
 }
 
-async function getGameById(id) {
-  const reg = await loadRegistry();
-  const entry = (reg.data.games || []).find((g) => g.id === id);
-  if (!entry) return null;
-  const resolved = resolveGamePath(entry, reg.source);
+async function refreshRegistry(request) {
+  const { source } = request;
+  let data;
+  let error;
+  try {
+    data = await fetchFresh(source);
+  } catch (e) {
+    error = e?.message || String(e);
+  }
+
+  // 也检查实际源，覆盖环境变量变更及 A → B → A 期间的迟到响应。
+  const current = getSource();
+  if (request !== inFlight || source !== current) {
+    return memCache?.source === current ? memCache : emptyRegistry(current, 'registry request superseded');
+  }
+
+  let fetchedAt = Date.now();
+  if (!data) {
+    logger.warn('Game registry fetch failed, trying cache', { source, err: error });
+    const cached = memCache?.source === source ? memCache : readPersistentCache(source);
+    if (!cached) return emptyRegistry(source, error);
+    data = cached.data;
+    fetchedAt = cached.fetchedAt || 0;
+  } else {
+    try {
+      fileStorage.setItem(CACHE_KEY, JSON.stringify({ source, fetchedAt, data }));
+    } catch (e) {
+      logger.warn('Game registry cache write failed', { source, err: e?.message });
+    }
+  }
+  const schemaWarning = (typeof data.schemaVersion === 'number' && data.schemaVersion > KNOWN_SCHEMA_VERSION)
+    ? `仓库 schemaVersion=${data.schemaVersion} 高于面板已知 ${KNOWN_SCHEMA_VERSION}，建议升级面板`
+    : null;
+  memCache = { source, fetchedAt, data, stale: !!error, schemaWarning };
+  return memCache;
+}
+
+// 新版运行与展示元数据在 manifest 中；旧条目可能直接放在顶层。
+function gameForClient(entry, source) {
+  const manifest = entry.manifest || {};
   return withPlayI18n({
     id: entry.id,
-    title: entry.title || entry.id,
-    description: entry.description || '',
-    version: entry.version || '0.0.0',
-    devices: entry.devices || [],
-    params: entry.params || [],
-    gamePath: resolved.gamePath,
-    externalUrl: resolved.externalUrl,
+    title: entry.title || manifest.title || entry.id,
+    description: entry.description ?? manifest.description ?? '',
+    version: entry.version || manifest.version || '0.0.0',
+    devices: entry.devices ?? manifest.devices ?? [],
+    params: entry.params ?? manifest.params ?? [],
+    runtime: manifest.runtime ?? entry.runtime,
+    core: manifest.core ?? entry.core,
+    howTo: manifest.howTo ?? entry.howTo ?? '',
+    models: manifest.models ?? entry.models ?? [],
+    permissions: manifest.permissions ?? entry.permissions ?? [],
+    test: manifest.test ?? entry.test ?? false,
+    category: manifest.category ?? entry.category ?? '',
+    tags: manifest.tags ?? entry.tags ?? [],
+    ...resolveGamePath(entry, source),
     sha256: entry.sha256,
     size: entry.size,
     packageUrl: entry.packageUrl || '',
@@ -185,8 +174,27 @@ async function getGameById(id) {
     cacheable: !!(entry.cacheable && entry.packageUrl && entry.packageSha256),
     ...normalizeV2Fields(entry),
     source: 'remote',
-    external: true, // 让 PlayConfigView 走"外部载体"确认框分支
-  }, i18nSourceOf(entry));
+  }, manifest.i18n || entry.i18n);
+}
+
+async function listForClient({ force = false } = {}) {
+  const reg = await loadRegistry({ force });
+  return {
+    source: reg.source,
+    stale: !!reg.stale,
+    fetchedAt: reg.fetchedAt,
+    schemaWarning: reg.schemaWarning || null,
+    error: reg.error || null,
+    games: reg.data.games.map((entry) => gameForClient(entry, reg.source)),
+  };
+}
+
+async function getGameById(id, options = {}) {
+  const reg = await loadRegistry(options);
+  const entry = reg.data.games.find((g) => g.id === id);
+  if (!entry) return null;
+  if (options.freshOnly && reg.stale) return null;
+  return { ...gameForClient(entry, reg.source), external: true };
 }
 
 // 本地兜底 vs registry 的版本差

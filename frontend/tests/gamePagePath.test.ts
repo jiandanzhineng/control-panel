@@ -11,48 +11,68 @@ test('buildGameRuntimePageSrc appends runtime mode and locale', () => {
   assert.equal(buildGameRuntimePageSrc('', 'host'), '')
 })
 
-test('resolveGamePagePath prefers builtin gamePath', async () => {
-  const calls = []
-  globalThis.fetch = async (url) => {
-    calls.push(url)
-    return { ok: true, json: async () => ({ gamePath: '/games/pressure-edging-v2/index.html' }) }
-  }
-  const path = await resolveGamePagePath('pressure-edging-v2')
-  assert.equal(path, '/games/pressure-edging-v2/index.html')
-  assert.equal(calls.length, 1)
+const localGamePath = '/games/cache/demo/1.3.0/index.html'
+const proxy = '/games/proxy/https/example.test/demo/index.html'
+const selection = { version: '1.3.0', packageSha256: 'a'.repeat(64) }
+const prepared = { localGamePath, ...selection }
+
+test('builtin pages need no package request', async (t) => {
+  const path = '/games/demo/index.html'
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ gamePath: path }))
+  assert.equal(await resolveGamePagePath('demo'), path)
+  assert.equal(fetch.mock.callCount(), 1)
 })
 
-test('resolveGamePagePath falls back to cache install for registry games', async () => {
-  globalThis.fetch = async (url) => {
-    if (String(url).startsWith('/api/game-cache/install/')) {
-      return { ok: true, json: async () => ({ localGamePath: '/games/cache/surge-edging/1.3.0/index.html' }) }
-    }
-    return { ok: false, json: async () => ({}) }
-  }
-  const path = await resolveGamePagePath('surge-edging')
-  assert.equal(path, '/games/cache/surge-edging/1.3.0/index.html')
+test('only a missing local game allows unpinned preparation', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === '/api/games/demo'
+    ? Response.json({}, { status: 404 }) : Response.json(prepared))
+  assert.equal(await resolveGamePagePath('demo'), localGamePath)
+  const [url, init] = fetch.mock.calls[1].arguments
+  assert.equal(url, '/api/game-cache/prepare/demo')
+  assert.equal(init.method, 'POST')
+  assert.deepEqual(JSON.parse(init.body), {})
 })
 
-test('resolveGamePagePath returns empty when nothing resolves', async () => {
-  globalThis.fetch = async () => ({ ok: false, json: async () => ({}) })
-  assert.equal(await resolveGamePagePath('nope'), '')
+test('a builtin discovered during prepare is valid only without an existing package selection', async (t) => {
+  const builtin = { builtin: true, version: selection.version, localGamePath: '/games/demo/index.html' }
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(builtin))
+  fetch.mock.mockImplementationOnce(async () => Response.json({}, { status: 404 }))
+  assert.equal(await resolveGamePagePath('demo'), builtin.localGamePath)
+  fetch.mock.mockImplementationOnce(async () => Response.json({ ...selection, cached: true, localGamePath }))
+  assert.equal(await resolveGamePagePath('demo'), '')
+})
+
+test('failed lookup, malformed metadata and explicit external pages never trigger an unpinned install', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({}, { status: 500 }))
+  fetch.mock.mockImplementationOnce(async () => { throw new Error('offline') })
+  fetch.mock.mockImplementationOnce(async () => new Response('not json'), 1)
+  fetch.mock.mockImplementationOnce(async () => Response.json({ origin: 'external', gamePath: proxy }), 2)
   assert.equal(await resolveGamePagePath(''), '')
+  for (let i = 0; i < 4; i++) assert.equal(await resolveGamePagePath('demo'), '')
+  assert.deepEqual(fetch.mock.calls.map(c => c.arguments[0]), Array(4).fill('/api/games/demo'))
 })
 
-test('resolveGamePagePath accepts gamePath from the install response', async () => {
-  globalThis.fetch = async (url) => {
-    if (String(url).startsWith('/api/game-cache/install/')) {
-      return { ok: true, json: async () => ({ gamePath: '/games/cache/surge-edging/1.3.6/index.html' }) }
+for (const gamePath of [localGamePath, proxy]) {
+  test(`revalidate saved ${gamePath} before rendering, with no fallback on failure`, async (t) => {
+    const meta = { version: selection.version, gamePath, origin: 'remote', packageSha256: gamePath === proxy ? '' : selection.packageSha256 }
+    const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === '/api/games/demo'
+      ? Response.json(meta) : Response.json(prepared))
+    fetch.mock.mockImplementationOnce(async () => Response.json({}, { status: 503 }), 1)
+    assert.equal(await resolveGamePagePath('demo'), '')
+    assert.equal(fetch.mock.callCount(), 2)
+    assert.equal(await resolveGamePagePath('demo'), localGamePath)
+    for (const index of [1, 3]) {
+      const [url, init] = fetch.mock.calls[index].arguments
+      assert.equal(url, '/api/game-cache/prepare/demo')
+      assert.deepEqual(JSON.parse(init.body), { version: meta.version, packageSha256: meta.packageSha256 })
     }
-    return { ok: false, json: async () => ({}) }
-  }
-  assert.equal(
-    await resolveGamePagePath('surge-edging'),
-    '/games/cache/surge-edging/1.3.6/index.html',
-  )
-})
+  })
+}
 
-test('resolveGamePagePath ignores a non-/games/ path from the install response', async () => {
-  globalThis.fetch = async () => ({ ok: true, json: async () => ({ localGamePath: 'http://evil.test/index.html' }) })
-  assert.equal(await resolveGamePagePath('surge-edging'), '')
+test('a different version from prepare cannot replace the saved package', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === '/api/games/demo'
+    ? Response.json({ ...selection, cached: true, localGamePath })
+    : Response.json({ ...prepared, version: '1.4.0', localGamePath: '/games/cache/demo/1.4.0/index.html' }))
+  assert.equal(await resolveGamePagePath('demo'), '')
+  assert.equal(fetch.mock.callCount(), 2)
 })

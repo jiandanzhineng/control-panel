@@ -15,6 +15,14 @@ const firmwareOtaService = require('./firmwareOtaService');
 const eventBus = require('./eventBus');
 
 const SAVE_DELAY_MS = 1000;
+// device.data 保留跨连接的历史值；游戏基线只能使用本次连接实际收到的字段。
+const reportedKeys = new WeakMap();
+function getReportedProperties(deviceId) {
+  const device = getDeviceById(deviceId);
+  if (!device?.connected) return {};
+  const keys = reportedKeys.get(device);
+  return keys ? Object.fromEntries(Array.from(keys, (key) => [key, device.data[key]])) : {};
+}
 let saveTimer = null;
 let savePending = false;
 let savePromise = null;
@@ -150,6 +158,11 @@ function updateDeviceData(deviceId, data) {
   device.data = { ...prevData, ...incoming };
   device.lastReport = Date.now();
   refreshDeviceRuntimeState(device);
+  if (device.connected) {
+    const keys = reportedKeys.get(device) || new Set();
+    for (const key of Object.keys(incoming)) keys.add(key);
+    reportedKeys.set(device, keys);
+  }
   scheduleSaveDevices();
 
   // 若有差异则触发回调
@@ -274,6 +287,7 @@ function refreshDeviceRuntimeState(device) {
   if (!device) return;
   const runtime = deviceConnections.getDeviceConnections(device.id);
   device.connected = runtime.connections.length > 0;
+  if (!device.connected) reportedKeys.delete(device);
   // Compatibility for current BLE/front-end callers; new code uses
   // controlConnection and connections from toApiDevice().
   device.connectionType = runtime.controlConnection;
@@ -983,6 +997,7 @@ module.exports = {
   getStateSnapshot,
   // Getter 对应
   getDeviceById,
+  getReportedProperties,
   connectedDevices,
   disconnectedDevices,
   // Actions 对应

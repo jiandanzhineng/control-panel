@@ -292,7 +292,7 @@ const nowMs = ref(Date.now());
 const busy = ref({ upload: false, refresh: false, stop: false });
 const fileInput = ref<HTMLInputElement | null>(null);
 
-const mergedGames = computed(() => mergeGames(games.value, remoteGames.value));
+const mergedGames = computed(() => mergeGames(games.value, remoteGames.value, registryStale.value));
 const runningId = computed(() => (activePlay.value?.carrierType === 'game' ? activePlay.value.id : null));
 const sortedGames = computed(() =>
   sortGames(mergedGames.value, { runningId: runningId.value, locale: t('plays.sortLocale') }),

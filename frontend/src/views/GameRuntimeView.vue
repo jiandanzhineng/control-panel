@@ -137,10 +137,12 @@ watch(view, (value) => {
   if (value.ended && props.navigateOnEnd && props.source === 'local') finish('ended')
 }, { immediate: true, deep: true })
 
-async function ensurePagePath(gameId: string) {
+async function ensurePagePath(gameId: string, sessionPath?: string) {
   if (props.source === 'remote') return
-  const fromQuery = String(route.query.gamePath || '')
-  if (fromQuery) { pagePath.value = fromQuery; return }
+  if (sessionPath?.startsWith('/games/') && !sessionPath.startsWith('/games/proxy/')) {
+    pagePath.value = sessionPath
+    return
+  }
   const id = String(gameId || route.query.id || '')
   if (!id || pagePath.value) return
   pageResolving.value = true
@@ -158,7 +160,7 @@ function applyStatus(status: any) {
   localSnapshot.value = restoreFromStatus(status) as GameRuntimeSnapshot | null
   localConnection.value = 'live'; failures = 0
   const gameId = status?.gameId || status?.snapshot?.gameId || ''
-  if (gameId) void ensurePagePath(gameId)
+  if (gameId) void ensurePagePath(gameId, status?.gamePath)
   if (status?.running) setActivePlay({ carrierType: 'game', id: gameId || 'surge-edging', title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
 }
 
@@ -174,7 +176,12 @@ async function beginDeferred() {
   const deviceMap = JSON.parse(String(route.query.deviceMap || '{}'))
   const params = JSON.parse(String(route.query.params || '{}'))
   try {
-    await startGameRuntime({ gameId: id, deviceMap, params })
+    await startGameRuntime({
+      gameId: id, deviceMap, params,
+      gamePath: String(route.query.gamePath || ''),
+      version: String(route.query.version || ''),
+      packageSha256: String(route.query.packageSha256 || ''),
+    })
     if (unmounted) {
       await stopGameRuntime('cancelled_during_start').catch(() => {})
       return

@@ -22,6 +22,28 @@ function reply(ws, request, result) {
 }
 
 describe('browser DeviceAPI capability values', () => {
+  it('holds initial list and mapping reads until the bridge handshake completes', async () => {
+    const context = {
+      window: {}, document: { getElementById: () => null },
+      location: { protocol: 'http:', host: 'localhost:5278', search: '' },
+      WebSocket: FakeWebSocket, URLSearchParams, Promise, Map, setTimeout: jest.fn(),
+    };
+    vm.runInNewContext(fs.readFileSync(bridgePath, 'utf8'), context);
+    const ws = FakeWebSocket.instances.pop();
+    ws.readyState = 0;
+    const api = context.window.DeviceAPI;
+    const reads = Promise.all([api.getDevices(), api.getDeviceMap()]);
+    ws.readyState = 1;
+    ws.onopen();
+    expect(ws.sent.map(r => r.action)).toEqual(['init']);
+    reply(ws, ws.sent[0], { ready: true });
+    await api.ready;
+    expect(ws.sent.map(r => r.action)).toEqual(['init', 'getDevices', 'getDeviceMap']);
+    reply(ws, ws.sent[1], []);
+    reply(ws, ws.sent[2], {});
+    await expect(reads).resolves.toEqual([[], {}]);
+  });
+
   it('sends guard checks only for an acknowledged SK02 game in a live document', async () => {
     const events = {};
     const context = {

@@ -405,6 +405,72 @@ describe('host runtime device events (events:v2)', () => {
     });
   });
 
+  test('reconnect rebuilds unchanged sensor values once, as a baseline', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.data = { button0: 1, distance: 400, report_delay_ms: 5000 };
+      const { host } = startV2(devices);
+      const mark = seenNow(host).length;
+      qtz.connected = false;
+      host.tick(100);
+      devices.emit({ deviceId: 'qtz1', changes: { distance: { new: 99 } } });
+      host.tick(200);
+      qtz.connected = true;
+      host.tick(300);
+      host.tick(400);
+      expect(seenNow(host).slice(mark)).toEqual([
+        expect.objectContaining({ name: 'disconnected', deviceId: 'qtz1' }),
+        ...Object.entries(qtz.data).map(([name, value]) => ({
+          type: 'device-property', deviceId: 'qtz1', role: 'qtz', name, value, oldValue: null, seed: true,
+        })),
+      ]);
+    });
+  });
+
+  test('a connected tick before the first report does not reuse the previous button state', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      const { host } = startV2(devices);
+      qtz.connected = false;
+      host.tick(100);
+      const mark = seenNow(host).length;
+      devices.getReportedProperties = () => ({});
+      qtz.connected = true;
+      host.tick(200);
+      expect(seenNow(host)).toHaveLength(mark);
+      devices.getReportedProperties = () => ({ button0: 1 });
+      devices.emit({ deviceId: 'qtz1', changes: { button0: { old: 0, new: 1 } } });
+      host.tick(300);
+      expect(seenNow(host).slice(mark)).toEqual([
+        expect.objectContaining({ name: 'button0', value: 1, oldValue: null, seed: true }),
+      ]);
+    });
+  });
+
+  test('a first reconnect report before the tick seeds fresh and unchanged properties together', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.data.distance = 400;
+      const { host, setNow } = startV2(devices);
+      qtz.connected = false;
+      host.tick(100);
+      const mark = seenNow(host).length;
+      qtz.connected = true;
+      setNow(200);
+      devices.emit({ deviceId: 'qtz1', changes: { button0: { new: 1 } } });
+      host.tick(300);
+      devices.emit({ deviceId: 'qtz1', changes: { button0: { new: 0 } } });
+      expect(seenNow(host).slice(mark)).toEqual([
+        expect.objectContaining({ name: 'button0', value: 1, oldValue: null, seed: true }),
+        expect.objectContaining({ name: 'distance', value: 400, oldValue: null, seed: true }),
+        { type: 'device-property', deviceId: 'qtz1', role: 'qtz', name: 'button0', value: 0, oldValue: 1 },
+      ]);
+    });
+  });
+
   test('key_clicked becomes the lock-key action; other messages become device-event', () => {
     withV2Package(() => {
       const devices = v2Devices();

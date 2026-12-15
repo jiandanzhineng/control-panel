@@ -13,7 +13,7 @@ const GAMES_PREFIX = '/games/';
 // 拆分游戏的宿主核心必须实现的接口，与 gameHostService 的调用面保持一致
 const CORE_METHODS = ['start', 'step', 'snapshot', 'pause', 'resume', 'stop', 'setParams', 'action'];
 
-// 内置核心：包内核心缺失或损坏时兜底（老玩法走的老路径）
+// 仅配套的内置页面可以使用旧式独立核心；网站升级包不能静默借用旧核心。
 const BUILTIN_CORES = {
   [surgeCore.GAME_ID]: surgeCore.SurgeEdgingCore,
   [pressureV2Core.GAME_ID]: pressureV2Core.PressureEdgingV2Core,
@@ -130,13 +130,28 @@ class GameCoreResolver {
   isHostGame(gameId) {
     const id = String(gameId == null ? '' : gameId).trim();
     if (!id) return false;
-    if (BUILTIN_CORES[id]) return true;
+    if (Object.hasOwn(BUILTIN_CORES, id)) return true;
     try {
       return !!this.resolveGamePackage(id);
     } catch (error) {
       this._rememberError(`读取游戏包失败 ${id}：${error?.message || error}`);
       return false;
     }
+  }
+
+  assertCompatible(game, manifest, stagedDir) {
+    const invalid = () => {
+      throw Object.assign(coreError('GAME_RUNTIME_INCOMPATIBLE', '游戏与客户端不兼容，请更新游戏或客户端'), { status: 409 });
+    };
+    if (!manifest || manifest.id !== game.id || manifest.version !== game.version) invalid();
+    if (manifest.runtime !== 'host') {
+      if (Object.hasOwn(BUILTIN_CORES, game.id) || game.runtime === 'host') invalid();
+      return;
+    }
+    const dir = stagedDir || this._packageDir(game);
+    const html = this.readFile(path.join(dir, 'index.html'), 'utf8');
+    if (!/<script\b[^>]*\bsrc\s*=\s*["']\/bridge-api\/game-runtime-bridge\.js(?:\?[^"']*)?["']/i.test(html)
+        || !this.existsSync(this._corePath(dir, manifest.core))) invalid();
   }
 
   // 解析已安装游戏包：未安装 / 未声明 runtime:'host' 都返回 null
@@ -172,6 +187,7 @@ class GameCoreResolver {
     const indexPath = path.join(dir, 'index.html');
     if (!this.existsSync(indexPath)) return null;
     const manifest = gameService.extractManifestFromHtml(String(this.readFile(indexPath, 'utf8')));
+    if (game.cached) this.assertCompatible(game, manifest);
     if (!manifest || String(manifest.runtime || '') !== 'host') return null;
     return {
       dir,
@@ -191,7 +207,10 @@ class GameCoreResolver {
     if (head !== 'games') throw coreError('GAME_PACKAGE_UNSAFE_PATH', `游戏包路径不在 games 目录内：${raw}`);
     if (!second) throw coreError('GAME_PACKAGE_UNSAFE_PATH', `游戏包路径缺少目录：${raw}`);
     // 末段是 index.html，包目录取它的上一级（缓存包形如 cache/<id>/<version>/index.html）
-    const tail = rest.slice(0, -1);
+    const tail = rest.slice(0, -1).map((part) => second === 'cache' ? decodeURIComponent(part) : part);
+    if (tail.some((part) => isEscapingPath(part) || /[\\/]/.test(part))) {
+      throw coreError('GAME_PACKAGE_UNSAFE_PATH', '游戏包路径不安全');
+    }
     if (second === 'cache' && tail.length < 2) {
       throw coreError('GAME_PACKAGE_UNSAFE_PATH', `缓存游戏包路径缺少 id/版本：${raw}`);
     }
@@ -238,41 +257,23 @@ class GameCoreResolver {
   createCore(gameId, { params, random } = {}) {
     const id = String(gameId == null ? '' : gameId).trim();
     if (!id) throw coreError('GAME_NOT_HOSTED', '缺少 gameId');
-    let pkg = null;
-    let pkgError = null;
-    let failure = null;
-    try {
-      pkg = this.resolveGamePackage(id);
-    } catch (error) {
-      // 路径不安全等硬错误按包损坏处理，留给内置兜底
-      pkgError = error;
-      failure = error?.message || String(error);
-    }
+    const pkg = this.resolveGamePackage(id);
     if (pkg) {
       try {
         const Ctor = this._assertCore(this._loadPackageCore(pkg), pkg);
         return new Ctor({ params, random });
       } catch (error) {
-        failure = error?.message || String(error);
+        if (error.code === 'GAME_CORE_INVALID') throw error;
+        throw coreError('GAME_CORE_INVALID', `游戏包核心不可用：${error?.message || error}`);
       }
     }
-    const Builtin = BUILTIN_CORES[id];
-    if (Builtin) {
-      if (failure) {
-        this._rememberError(`游戏包核心不可用，已回退内置核心 ${id}：${failure}`);
-      }
-      return new Builtin({ params, random });
-    }
-    if (pkgError) throw pkgError;
-    if (pkg && failure) {
-      throw coreError('GAME_CORE_INVALID', `游戏包核心不可用：${failure}`);
-    }
+    if (Object.hasOwn(BUILTIN_CORES, id)) return new BUILTIN_CORES[id]({ params, random });
     throw coreError('GAME_NOT_HOSTED', `该游戏尚未接入 HostRuntime：${id}`);
   }
 
   // 编译结果按 id@version 缓存：同版本不重复编译，换版本必须重新编译
   _loadPackageCore(pkg) {
-    const key = `${pkg.id}@${pkg.version}`;
+    const key = `${pkg.id}@${pkg.version}:${pkg.corePath}`;
     const cached = this.moduleCache.get(key);
     if (cached) return cached;
     const code = String(this.readFile(pkg.corePath, 'utf8'));
