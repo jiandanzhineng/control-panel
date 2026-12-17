@@ -53,6 +53,28 @@ afterEach(async () => {
   jest.useRealTimers();
 });
 
+test('CUNZHI01 raw motor levels are exact and opt-in, with percentage clients unchanged', async () => {
+  add('cz', 'CUNZHI01');
+  add('td', 'TD01');
+  rows.get('cz').data.safe = 1;
+  sync();
+  let seq = 0;
+  const raw = (levels, id = 'cz') => ({ ...payload(id, ++seq, levels, 5), powerScale: 255 });
+  for (let value = 0; value <= 255; value++) {
+    await consoleService.send(raw({ power: value }));
+    expect(devices.invokeDeviceCapabilityAndWait).toHaveBeenLastCalledWith('cz', 'strength', 'set', { value });
+  }
+  await consoleService.send(payload('cz', ++seq, { power: 1 }));
+  expect(devices.invokeDeviceCapabilityAndWait).toHaveBeenLastCalledWith('cz', 'strength', 'set', { value: 3 });
+  const invalid = [-1, 0.5, '1', 256].map(power => raw({ power }));
+  invalid.push(raw({ power: 1 }, 'td'), raw({ shock: 1 }), raw({ power: 1, shock: 101 }),
+    { ...raw({ power: 1 }), powerScale: '255' }, payload('cz', ++seq, { power: 101 }));
+  for (const body of invalid) await expect(consoleService.send(body)).rejects.toMatchObject({ status: 400 });
+  expect(devices.invokeDeviceCapabilityAndWait).toHaveBeenCalledTimes(257);
+  await consoleService.close({ session });
+  expect(devices.invokeDeviceCapabilityAndWait).toHaveBeenLastCalledWith('cz', 'strength', 'set', { value: 0 });
+});
+
 test('an offline unconfirmed stop fences that id but not an unrelated local game', async () => {
   handoff.bind(consoleService);
   add('A', 'TD01', 'ble', {}, 'Living room');

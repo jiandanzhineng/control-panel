@@ -106,6 +106,16 @@ test('samples four rhythms at each of the three speeds with a synthetic peak', (
 const motor = { type: 'TD01', capabilities: ['strength'] }
 const defaultOrder = ['power', 'rhythm', 'presets', 'timer']
 
+test('only desktop motor, rotation, vibration and suction channels can start on adjustment', () => {
+  for (const key of ['power', 'vibration', 'suction', 'stroke', 'vibe', 'a', 'b', 'c']) {
+    assert.equal(model.directLevel(key, false), true)
+    assert.equal(model.directLevel(key, true), false)
+  }
+  for (const key of ['shock', 'estimA', 'estimB', 'axis', 'pump', 'release', 'unknown']) {
+    assert.equal(model.directLevel(key, false), false)
+  }
+})
+
 test('accepts supported steps and presets and falls back for invalid saved values', () => {
   const defaults = model.profile(motor, undefined, false)
   assert.deepEqual([defaults.step, defaults.preset], [5, 20])
