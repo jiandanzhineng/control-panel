@@ -21,6 +21,9 @@
   const icons = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`
   const keyOf = d => JSON.stringify([d.type, d.id])
   const profile = (d, group = mixed) => M.profile(d, prefs.devices[keyOf(d)], group)
+  const rawMotor = (d, k = 'power') => !mobile && d.type === 'CUNZHI01' && k === 'power'
+  const levelMax = (d, k) => k === 'pump' ? 1 : rawMotor(d, k) ? 255 : 100
+  const presetValue = (d, percent) => Math.round(percent * levelMax(d, 'power') / 100)
   const nameOf = d => `${d.name || d.type} · ${d.id.slice(-4)}`
   const outputs = d => M.fields(d).keys.filter(k => k in M.levels || k === 'pump')
   const canStop = d => outputs(d).length || d.capabilities.includes('stop')
@@ -125,7 +128,12 @@
     if (r.pending) { if (!tick) r.changed = true; return }
     const now = performance.now()
     if (now >= r.end) return stop(d)
-    const levels = { ...r.levels }
+    // Send only changed channels during a run. A motor adjustment must not
+    // re-trigger a previously confirmed protected output.
+    const levels = r.dirty?.size
+      ? Object.fromEntries([...r.dirty].map(k => [k, r.levels[k]]))
+      : { ...r.levels }
+    r.dirty?.clear()
     if (d.type === 'TD01' && r.mode) {
       levels.power = M.sample(M.patterns[r.mode], r.speed, now - r.start + r.phase, levels.power || 0)
     }
@@ -136,7 +144,8 @@
     const version = r.version
     const seconds = Math.max(1, Math.ceil((r.end - now) / 1000))
     try {
-      const result = await rpc('send', { id: d.id, epoch: d.epoch, kind: 'set', levels, seconds, seq: ++seq })
+      const scale = rawMotor(d) && Object.hasOwn(levels, 'power') ? { powerScale: 255 } : {}
+      const result = await rpc('send', { id: d.id, epoch: d.epoch, kind: 'set', levels, ...scale, seconds, seq: ++seq })
       if (!result.ok) throw new Error('rejected')
       if (r.version !== version || !current(d, r)) return
       r.pending = false
@@ -163,6 +172,7 @@
     r.end = r.start + (r.paused ? Math.min(r.remaining, duration * 1000) : duration * 1000)
     r.running = true
     r.paused = false
+    r.dirty?.clear()
     r.version++
     void send(d)
     render()
@@ -170,7 +180,7 @@
   function adjust(d, k, value) {
     const r = state(d)
     if (locked || !d.connected || r.uncertain || r.stopping || !outputs(d).includes(k)) return
-    const next = Math.min(k === 'pump' ? 1 : 100, Math.max(0, Math.round(value)))
+    const next = Math.min(levelMax(d, k), Math.max(0, Math.round(value)))
     const restricted = ['shock', 'estimA', 'estimB', 'pump', 'axis'].includes(k)
     if (restricted && r.running && next > (r.levels[k] || 0)) {
       fail(t('请先暂停，再调整并确认启动', 'Pause before increasing this output'))
@@ -180,7 +190,17 @@
     r.confirming = false
     r.levels[k] = next
     if (r.running && !ready(r)) void stop(d)
-    else if (r.running) void send(d)
+    else if (r.running) {
+      if (rawMotor(d)) (r.dirty ??= new Set()).add(k)
+      void send(d)
+    } else if (M.directLevel(k, mobile) && next > 0) {
+      // A direct start replaces staged settings, never resumes another channel.
+      r.levels = { [k]: next }
+      start(d)
+      return
+    } else if (!ready(r)) {
+      r.paused = false
+    }
     render()
   }
   setInterval(() => {
@@ -367,8 +387,10 @@
   function field(d, k, p, disabled) {
     const r = state(d), v = r.levels[k] || 0
     if (k === 'rhythm') return rhythm(d, disabled)
-    if (k === 'presets') return `<div class="grid">${[1, 2, 3, 4].map(i =>
-      button('preset:' + i * p.preset, `${i * p.preset}%`, '', disabled, pressed(i * p.preset === r.levels.power))).join('')}</div>`
+    if (k === 'presets') return `<div class="grid">${[1, 2, 3, 4].map(i => {
+      const value = presetValue(d, i * p.preset)
+      return button('preset:' + value, rawMotor(d) ? value : `${value}%`, '', disabled, pressed(value === r.levels.power))
+    }).join('')}</div>`
     if (k === 'timer') {
       const restricted = limited(r)
       return `<label class="line">${icons('Timer')}${t(...fields.timer)}
@@ -378,12 +400,12 @@
     }
     if (k === 'release') return button('release', icons('LockOpen') + t('释放锁', 'Release lock'), 'release', disabled)
     if (k === 'pump') return `<label class="line">${t('泵 · 注水', 'Water pump')}<input data-field="pump" type="checkbox" ${v ? 'checked' : ''} ${disabled || r.running ? 'disabled' : ''}></label>`
-    const label = caption(d, k)
+    const label = caption(d, k), max = levelMax(d, k)
     return `<div class="level">
-      <b>${label}</b><output data-num="${k}">${v}%</output>
+      <b>${label}${rawMotor(d, k) ? '<small>0–255</small>' : ''}</b><output data-num="${k}">${v}${max === 100 ? '%' : ''}</output>
       <div class="slider">${button('minus:' + k, icons('Minus'), 'round', disabled || !v, title(t('降低', 'Decrease ') + label))}
-      <input type="range" aria-label="${label}" min="0" max="100" value="${v}" data-level="${k}" style="--value:${v}%" ${disabled ? 'disabled' : ''}>
-      ${button('plus:' + k, icons('Plus'), 'round', disabled || v === 100, title(t('提高', 'Increase ') + label))}</div></div>`
+      <input type="range" aria-label="${label}" min="0" max="${max}" value="${v}" data-level="${k}" style="--value:${v * 100 / max}%" ${disabled ? 'disabled' : ''}>
+      ${button('plus:' + k, icons('Plus'), 'round', disabled || v === max, title(t('提高', 'Increase ') + label))}</div></div>`
   }
   function panel(d) {
     const p = profile(d), r = state(d)
@@ -394,12 +416,13 @@
     const hidden = hiddenLevels(d)
     if (mixed && !visible.length && !needsStop && !active(r) && !r.paused && !hidden.length && p.order.length) return ''
     const toggle = r.running ? t('暂停', 'Pause') : r.paused ? t('继续', 'Resume') : t('开始', 'Start')
+    const showToggle = r.running || r.paused || limited(r) || !outputs(d).some(k => M.directLevel(k, mobile))
     const duration = Math.min(r.duration, limited(r) ? 10 : 900)
     return `<article ${deviceAttr(d)}>
       <div class="device-head">
         ${button('unit', deviceTitle(d), 'device-name', false, title(nameOf(d)))}
         <div class="commands">
-        ${outputs(d).length ? button('toggle', icons(r.running ? 'Pause' : 'Play') + toggle,
+        ${outputs(d).length && showToggle ? button('toggle', icons(r.running ? 'Pause' : 'Play') + toggle,
           'primary', disabled || (!r.running && (!ready(r) || hidden.length > 0))) : ''}
         ${canStop(d) ? button('stop', icons('CircleStop') + t('停止', 'Stop'), '', locked || !d.connected || r.stopping) : ''}
         </div>
@@ -424,9 +447,9 @@
       ${p.order.map((k, pos) => `<div class="edit-row" data-drag="${k}">${grip()}
         <label><input type="checkbox" data-slot="${k}" ${p.hidden.includes(k) ? '' : 'checked'}>${caption(d, k)}</label>
         ${move(k, pos, p.order.length)}</div>`).join('')}
-      ${outputs(d).length ? `<label class="edit-row">${t('加减步长', 'Step')}<select data-field="step">${options([1, 5, 10], p.step, n => n + '%')}</select></label>` : ''}
+      ${outputs(d).some(k => !rawMotor(d, k)) ? `<label class="edit-row">${rawMotor(d) ? t('百分比通道步长', 'Percentage step') : t('加减步长', 'Step')}<select data-field="step">${options([1, 5, 10], p.step, n => n + '%')}</select></label>` : ''}
       ${p.order.includes('presets') && !p.hidden.includes('presets') ? `<label class="edit-row">${t(...fields.presets)}
-        <select data-field="preset">${options([10, 15, 20], p.preset, n => [1, 2, 3, 4].map(x => n * x).join(' / ') + '%')}</select></label>` : ''}
+        <select data-field="preset">${options([10, 15, 20], p.preset, n => [1, 2, 3, 4].map(x => presetValue(d, n * x)).join(' / ') + (rawMotor(d) ? '' : '%'))}</select></label>` : ''}
       ${Object.entries(p.scope).map(([k, val]) => `<label class="edit-row">${t(...M.sensors[k])}
         <select data-scope="${k}">${options([0, 1, 2], val, n => scopes[n])}</select></label>`).join('')}
     </article>`
@@ -578,8 +601,8 @@
   document.addEventListener('input', e => {
     const el = e.target
     if (!el.dataset.level) return
-    el.style.setProperty('--value', el.value + '%')
-    el.closest('.level').querySelector('output').textContent = el.value + '%'
+    el.style.setProperty('--value', el.value * 100 / el.max + '%')
+    el.closest('.level').querySelector('output').textContent = el.value + (el.max === '100' ? '%' : '')
   })
   document.addEventListener('change', e => {
     const el = e.target, d = deviceAt(el)
@@ -623,7 +646,7 @@
       case 'confirm': if (r.confirming) start(d); break
       case 'preview': preview(btn, r); return
       case 'plus': case 'minus':
-        adjust(d, key, (r.levels[key] || 0) + (action === 'plus' ? 1 : -1) * profile(d).step)
+        adjust(d, key, (r.levels[key] || 0) + (action === 'plus' ? 1 : -1) * (rawMotor(d, key) ? 1 : profile(d).step))
         return
       case 'preset': adjust(d, 'power', Number(key)); return
       case 'mode': case 'speed':
