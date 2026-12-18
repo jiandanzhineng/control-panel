@@ -510,8 +510,9 @@ class GameHostService {
       return;
     }
     if (effect.type === 'device.shock-stop') {
+      // Dispatch is not a device acknowledgement. Keep the original deadline
+      // as a second stop attempt until replacement or session cleanup.
       this._invokeMapped(session, ids, 'shock', 'stop', {});
-      this._clearShockTimers(session, ids);
       return;
     }
     if (effect.type === 'device.lock') {
@@ -549,7 +550,6 @@ class GameHostService {
       this._scheduleShockStop(session, ids, durationMs, nowMs);
     }
     this._invokeRemoteMapped(session, ids, effect);
-    if (effect.type === 'device.shock-stop') this._clearShockTimers(session, ids);
   }
 
   _scheduleShockStop(session, ids, durationMs) {
@@ -728,17 +728,7 @@ class GameHostService {
     }
   }
 
-  _clearShockTimers(session, ids = null) {
-    if (Array.isArray(ids)) {
-      for (const id of ids) {
-        const timer = session.shockTimers.get(id);
-        if (timer) {
-          this.clearTimer(timer);
-          session.shockTimers.delete(id);
-        }
-      }
-      return;
-    }
+  _clearShockTimers(session) {
     for (const timer of session.shockTimers.values()) this.clearTimer(timer);
     session.shockTimers.clear();
   }
