@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,6 +11,13 @@ from bundle_official_games import prepare, safe_name, version
 
 
 class BundleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.key = Path(temp.name) / "testkey"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(cls.key)], check=True)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -17,16 +25,25 @@ class BundleTests(unittest.TestCase):
         self.games = self.root / "backend/games"
         self.games.mkdir(parents=True)
         (self.root / "scripts").mkdir()
+        (self.root / "scripts/official-game-signers").write_text(
+            "release " + self.key.with_suffix(".pub").read_text(), encoding="utf-8")
         self.entries = []
         self.packages = {}
         self.requested = []
 
-    def add(self, gid, version="1.0.1", **fields):
-        meta = {"id": gid, "version": version}
+    def add(self, gid, version="1.0.1", *, manifest_fields=None, extra=None, html="", sign=True, **fields):
+        meta = {"id": gid, "version": version, **(manifest_fields or {})}
         files = {
-            "index.html": f'<script id="game-manifest">{json.dumps(meta)}</script>'.encode(),
+            "index.html": f'<script id="game-manifest">{json.dumps(meta)}</script>{html}'.encode(),
             "audio/sound.wav": b"sound",
+            **(extra or {}),
         }
+        if sign:
+            inventory = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+            files["release.sig"] = subprocess.run(
+                ["ssh-keygen", "-Y", "sign", "-n", "undersilicon-game-v1", "-f", str(self.key)],
+                input=json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode(),
+                capture_output=True, check=True).stdout
         data = io.BytesIO()
         with ZipFile(data, "w") as archive:
             for key, value in files.items():
@@ -126,6 +143,103 @@ class BundleTests(unittest.TestCase):
         for path in ["a/../b", "aux.txt", "dir\\name", "x:stream", "/absolute", ".hidden", "node_modules/file"]:
             with self.assertRaises(ValueError):
                 safe_name(path)
+
+    def bundle(self):
+        self.snapshot = self.root / "official-games.snapshot.json"
+        return prepare(self.root, "1.0.44", True, self.read, snapshot=self.snapshot)
+
+    def test_auto_snapshot_no_manual_lock_and_no_second_read(self):
+        self.add("third-party", official=False)
+        self.add("testing", test=True)
+        self.add("future", minClientVersion="1.0.45")
+        row = self.add("real")
+        self.assertEqual(self.bundle(), ["real"])
+        self.assertEqual(self.requested, ["packages/real.zip"])
+        info = json.loads(self.snapshot.read_text())
+        self.assertEqual(info["packages"], {"real": {"version": "1.0.1", "sha256": row["packageSha256"]}})
+        self.assertEqual(info["platform"], "desktop")
+        self.assertEqual((self.games / "real/audio/sound.wav").read_bytes(), b"sound")
+
+    def test_auto_rejects_embedded_incompatible_game_before_writes(self):
+        self.add("good")
+        self.add("bad", manifest_fields={"minClientVersion": "2.0.1"}, minClientVersion="1.0.0")
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            self.bundle()
+        self.assertFalse(self.snapshot.exists())
+        self.assertFalse((self.games / "good").exists())
+
+    def test_auto_keeps_reviewed_floor_and_refuses_replacement(self):
+        self.add("real")
+        prepare(self.root, "1.0.44", False, self.read, lock=True)
+        self.entries.clear()
+        self.add("real", extra={"added.txt": b"unexpected"})
+        with self.assertRaisesRegex(ValueError, "digest changed"):
+            self.bundle()
+        self.entries.clear()
+        self.add("real", "1.0.0")
+        with self.assertRaisesRegex(ValueError, "downgraded"):
+            self.bundle()
+        self.entries.clear()
+        self.add("real", "1.0.2")
+        self.assertEqual(self.bundle(), ["real"])
+
+    def test_auto_rejects_missing_legacy_core_and_duplicate_id(self):
+        self.add("surge-edging")
+        with self.assertRaisesRegex(ValueError, "missing matching"):
+            self.bundle()
+        self.add("surge-edging", official=False)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.bundle()
+
+    def test_auto_rejects_unsigned_and_forged_inventory(self):
+        self.add("demo", sign=False)
+        with self.assertRaisesRegex(ValueError, "signature"):
+            self.bundle()
+        self.entries.clear()
+        self.add("demo")
+        with ZipFile(io.BytesIO(self.packages["packages/demo.zip"])) as z:
+            signature = z.read("release.sig")
+        self.entries.clear()
+        self.add("demo", sign=False, extra={"other.js": b"modified", "release.sig": signature})
+        with self.assertRaisesRegex(ValueError, "signature"):
+            self.bundle()
+        self.assertFalse((self.games / "demo").exists())
+
+    def test_legacy_allowance_never_trusts_a_name_or_version_alone(self):
+        self.add("rc-car", "1.0.3", sign=False)
+        with self.assertRaisesRegex(ValueError, "historical release digest"):
+            self.bundle()
+        self.entries.clear()
+        self.add("rc-car", "1.0.4", sign=False)
+        with self.assertRaisesRegex(ValueError, "signature"):
+            self.bundle()
+
+    def test_legacy_renderer_is_baseline_not_upgrade_target(self):
+        old = self.root / "play-registry/games/surge-edging/index.html"
+        old.parent.mkdir(parents=True)
+        old.write_text('<script id="game-manifest">{"id":"surge-edging","version":"1.0.0"}</script>')
+        self.add("surge-edging", manifest_fields={"runtime": "host"},
+                 html='<script src="/bridge-api/game-runtime-bridge.js"></script>',
+                 extra={"game-core.js": b"new core"})
+        self.bundle()
+        self.assertEqual((self.games / "surge-edging/game-core.js").read_bytes(), b"new core")
+        self.assertIn("1.0.0", old.read_text())
+
+    def test_flutter_refreshes_hosted_resources(self):
+        shared = self.root / "assets/games/_shared"
+        shared.mkdir(parents=True)
+        (self.root / "pubspec.yaml").write_text("flutter:\n  assets:\n    - assets/games/\n")
+        (shared.parent / "manifest_index.json").write_text('{"games":[]}')
+        hosts = shared / "game-host-manifests.json"
+        hosts.write_text('[{"id":"demo","version":"1.0.0"}]')
+        views = shared / "game-host-renderers.json"
+        views.write_text('{}')
+        self.add("demo", manifest_fields={"runtime": "host"},
+                 html='<script src="/bridge-api/game-runtime-bridge.js"></script>',
+                 extra={"game-core.js": b"script", "game.js": b"script", "voices/en/start.mp3": b"audio"})
+        self.bundle()
+        self.assertEqual(json.loads(hosts.read_text())[0]["version"], "1.0.1")
+        self.assertEqual(json.loads(views.read_text())["demo"]["voices"], ["voices/en/start.mp3"])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
 from urllib.request import HTTPRedirectHandler, build_opener
 from zipfile import ZipFile
@@ -21,6 +22,10 @@ VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?")
 SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?")
 MANIFEST = re.compile(r"""<script[^>]*\bid\s*=\s*["']game-manifest["'][^>]*>(.*?)</script>""", re.I | re.S)
 RESERVED = {"cores", "cache", "proxy", "node_modules", "manifest_index"}
+# Published before package signing. All 37 files matched control-panel@7bfc9ec.
+LEGACY_DIGESTS = {
+    ("rc-car", "1.0.3"): "3231ed324198a8448adfe94940f6eed30d332dafe9a55108747962e321186dd6",
+}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -106,12 +111,32 @@ def unpack(row, read):
         raise ValueError("Game identity or test status mismatch")
     if actual.get("runtime") == "host":
         core = actual.get("core", "game-core.js")
-        if "/" in core or core not in content or b"game-runtime-bridge.js" not in content["index.html"]:
+        bridge = rb"""<script\b[^>]*\bsrc\s*=\s*["']/bridge-api/game-runtime-bridge\.js(?:\?[^"']*)?["']"""
+        if ("/" in core or not content.get(core)
+                or not re.search(bridge, content["index.html"], re.I)):
             raise ValueError("Missing hosted game core or renderer bridge")
     return content
 
 
-def prepare(root, client_version, apply=False, read=fetch, *, lock=False):
+def verify_release(files, signers):
+    signature = files.get("release.sig")
+    if not signature or len(signature) > 4096:
+        raise ValueError("Missing or invalid official release signature")
+    inventory = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()
+                 if name != "release.sig"}
+    message = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode("ascii")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "release.sig"
+        path.write_bytes(signature)
+        result = subprocess.run(
+            ["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "release",
+             "-n", "undersilicon-game-v1", "-s", str(path)],
+            input=message, capture_output=True, timeout=15)
+        if result.returncode:
+            raise ValueError("Invalid official release signature")
+
+
+def prepare(root, client_version, apply=False, read=fetch, *, lock=False, snapshot=None):
     mobile = (root / "pubspec.yaml").is_file()
     games = root / ("assets/games" if mobile else "backend/games")
     if not games.is_dir() or games.resolve() != games:
@@ -120,8 +145,11 @@ def prepare(root, client_version, apply=False, read=fetch, *, lock=False):
     registry = json.loads(raw)
     entries = registry["games"]
     if registry["schemaVersion"] != 2 or not entries or not all(
-            type(g.get("official")) is bool and type(g.get("test")) is bool for g in entries):
+            type(g.get("official")) is bool and type(g.get("test")) is bool
+            and type(g.get("cacheable")) is bool for g in entries):
         raise ValueError("Missing authoritative game classifications")
+    if len({row["id"] for row in entries}) != len(entries):
+        raise ValueError("Duplicate registry id")
     current = version(client_version)
     lock_path = root / "scripts/official-games.lock.json"
     pins = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path.exists() else {}
@@ -138,30 +166,52 @@ def prepare(root, client_version, apply=False, read=fetch, *, lock=False):
         if not VERSION.fullmatch(row["version"]) or version(row.get("minClientVersion") or "0.0.0") > current:
             continue
         directory = games / gid
+        baseline = directory
         if not mobile and gid == "surge-edging" and not directory.exists():
-            directory = root / "play-registry/games/surge-edging"
-        if directory.resolve() != directory:
+            baseline = root / "play-registry/games/surge-edging"
+        if directory.resolve() != directory or baseline.resolve() != baseline:
             raise ValueError("Linked game folder")
-        if (directory / "index.html").exists():
-            local = manifest((directory / "index.html").read_bytes())
+        local = {}
+        if (baseline / "index.html").exists():
+            local = manifest((baseline / "index.html").read_bytes())
             if local["id"] != gid:
                 raise ValueError("Bundled game id mismatch")
             if version(local["version"]) >= version(row["version"]):
                 continue
-        if gid in ("pressure-edging-v2", "surge-edging") and row["manifest"].get("runtime") != "host":
-            print(f"{gid}: renderer requires a matching client core; keeping bundled version")
-            continue
         pin = {"version": row["version"], "sha256": row["packageSha256"]}
         candidates[gid] = pin
-        if apply and pins.get(gid) != pin:
+        if apply and snapshot is None and pins.get(gid) != pin:
             raise ValueError(f"{gid}: release changed, run --lock and review the new game set")
-        selected[gid] = (directory, unpack(row, read))
+        files = unpack(row, read)
+        actual = manifest(files["index.html"])
+        if version(actual.get("minClientVersion") or "0.0.0") > current:
+            raise ValueError(f"{gid}: incompatible embedded client requirement")
+        needs_core = gid in ("pressure-edging-v2", "surge-edging") or local.get("runtime") == "host"
+        if needs_core and actual.get("runtime") != "host":
+            raise ValueError(f"{gid}: missing matching client core")
+        legacy = LEGACY_DIGESTS.get((gid, row["version"]))
+        if legacy and legacy != pin["sha256"]:
+            raise ValueError(f"{gid}: historical release digest changed")
+        if not legacy and (snapshot is not None or not (apply or lock)):
+            verify_release(files, root / "scripts/official-game-signers")
+        selected[gid] = (directory, files)
         print(f"Verified {gid} {row['version']} {row['packageSha256']}")
     print(f"Registry {hashlib.sha256(raw).hexdigest()}: {len(seen)} official, {len(selected)} new/upgraded")
     if lock:
         lock_path.write_text(json.dumps(candidates, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    if apply and candidates != pins:
+    if apply and snapshot is None and candidates != pins:
         raise ValueError("Official game selection changed since release validation")
+    if snapshot is not None:
+        if not seen:
+            raise ValueError("Empty official catalog")
+        for gid, pin in pins.items():
+            if gid not in candidates or version(candidates[gid]["version"]) < version(pin["version"]):
+                raise ValueError(f"{gid}: missing or downgraded reviewed release")
+            if candidates[gid]["version"] == pin["version"] and candidates[gid] != pin:
+                raise ValueError(f"{gid}: reviewed package digest changed")
+        record = {"clientVersion": client_version, "platform": "mobile" if mobile else "desktop",
+                  "registrySha256": hashlib.sha256(raw).hexdigest(), "packages": candidates}
+        snapshot.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if not apply or not selected:
         return list(selected)
     # Only mutate a disposable CI checkout, never an installed application.
@@ -197,17 +247,42 @@ def update_flutter_assets(root, games, selected):
         for gid, (_, files) in selected.items() for name in sorted(files)
     ]
     spec.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    shared = games / "_shared"
+    hosts = shared / "game-host-manifests.json"
+    renderers = shared / "game-host-renderers.json"
+    if not shared.exists():
+        return
+    manifests = {m["id"]: m for m in json.loads(hosts.read_text(encoding="utf-8"))}
+    views = json.loads(renderers.read_text(encoding="utf-8"))
+    for gid, (_, files) in selected.items():
+        meta = manifest(files["index.html"])
+        if meta.get("runtime") != "host":
+            manifests.pop(gid, None)
+            views.pop(gid, None)
+            continue
+        manifests[gid] = meta
+        if gid == "pressure-edging-v2":
+            (shared / "pressure-edging-v2-manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+        scripts = ["_shared/game-runtime-mobile-bridge.js", "_shared/game-i18n.js"]
+        scripts.extend(f"{gid}/{name}" for name in ("i18n.js", "game.js") if name in files)
+        views[gid] = {"scripts": scripts, "voices": sorted(
+            name for name in files if name.startswith("voices/") and name.endswith(".mp3"))}
+    hosts.write_text(json.dumps(list(manifests.values()), ensure_ascii=False), encoding="utf-8")
+    renderers.write_text(json.dumps(views, ensure_ascii=False), encoding="utf-8")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--apply", action="store_true")
+    action.add_argument("--bundle", action="store_true",
+                        help="CI: verify one official snapshot, record its pins and install those exact bytes")
     action.add_argument("--lock", action="store_true", help="Verify candidate packages and pin them for CI")
     parser.add_argument("--version")
     args = parser.parse_args()
-    if args.apply and os.environ.get("GITHUB_ACTIONS") != "true":
-        parser.error("--apply is reserved for disposable GitHub Actions checkouts")
+    if (args.apply or args.bundle) and os.environ.get("GITHUB_ACTIONS") != "true":
+        parser.error("installation is reserved for disposable GitHub Actions checkouts")
     root = Path(__file__).resolve().parents[1]
     client = args.version or json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
-    prepare(root, client, args.apply, lock=args.lock)
+    prepare(root, client, args.apply or args.bundle, lock=args.lock,
+            snapshot=root / "official-games.snapshot.json" if args.bundle else None)
