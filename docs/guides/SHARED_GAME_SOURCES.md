@@ -14,15 +14,14 @@
 
 ## 规则与渲染
 
-三款宿主游戏的移动 `game-core.js` 自动生成，禁止直接修改：
+宿主游戏的核心原样同步到移动端，不再包壳生成，手机原生宿主与 PC 一样按 CommonJS 加载：
 
-- 寸止升级版：`backend/game-runtime/cores/pressure-edging-v2-core.js`。
-- 气压突变寸止：`backend/game-runtime/cores/surge-edging-core.js`。
-- 女仆惩罚：`backend/games/maid-punishment/game-core.js`。
+- 女仆惩罚、遥控车、心率训练：包目录里的 `game-core.js` 随页面复制。
+- 寸止升级版、气压突变寸止：页面没有包内核心，移动端与 PC 一样使用 `backend/game-runtime/cores/` 内置兜底 Core（复制到移动 `assets/games/cores/`）。旧同步留下的包目录 `game-core.js` 会被脚本删除。`--only=pressure-edging-v2` / `--only=surge-edging` 会一并同步对应的 `cores/*` 核心与 manifest，`--check` 也会查出它们的漂移。
 
 移动 WebView 加载这三款的 PC 原托管 renderer，动作发送到原生宿主，不运行页面设备循环。原阈值图、拖动、按钮、阶段语音和突变寸止倒计时语音均保留。`_shared/game-host-manifests.json` 从完整 HTML manifest 生成，远控主机列表与兜底配置读取该文件；`game-host-renderers.json` 指定原脚本和全部语音资源，避免另写配置或简化界面。
 
-与移动最新主干合并后，普通配置仍进入 `GameRunPage`，本地、远程观看及附着模式走现有 `HostGamePort` / `core/game_host`。自动生成 Core 同时导出 CommonJS 构造函数，并将 PC 的两个内置兜底 Core/manifest 同步到移动 `assets/games/cores/`。独立 `/games/remote` 工作区继续使用生成的 `GameCore.create/dispatch` 接口和 `_shared` 配置。按键开始、远程投影、版本校验和 iOS 资源落地采用主干实现。
+与移动最新主干合并后，普通配置仍进入 `GameRunPage`，本地、远程观看及附着模式走现有 `HostGamePort` / `core/game_host`。PC 的两个内置兜底 Core/manifest 同步到移动 `assets/games/cores/`。独立 `/games/remote` 工作区与本地托管共用同一套核心解析和引擎，界面使用 `_shared` 配置。按键开始、远程投影、版本校验和 iOS 资源落地采用主干实现。
 
 其他四款使用原 PC 自驱动页面。移动资源加载器内联 PC 共享国际化脚本并注入当前语言，设备 Bridge 仍由 Flutter 提供。
 
@@ -50,11 +49,11 @@ flutter analyze --no-fatal-infos
 flutter build apk --debug --flavor direct --dart-define=APP_DISTRIBUTION=direct
 ```
 
-同步后分别提交两个仓库。移动 CI 校验 SHA256 并运行真实 JS Core、renderer 操作、语音和授权测试；PC 对照测试直接运行实际 PC Core 与生成的移动 bundle。
+同步后分别提交两个仓库。移动 CI 校验 SHA256 并运行真实 JS Core、renderer 操作、语音和授权测试；PC 测试 `tests/mobileSharedGameCore.test.js` 确认同步的核心与 PC 源文件逐字节相同。
 
 ## 范围与验收
 
-当前同名内置版本同源。PC 专属设备控制工具不新增到手机；移动独有斗地主保留。缓存和在线包按自己的来源加载，不将任意同 ID 下载版本冒充当前内置宿主版本。远控主机只公布实际登记的三款内置宿主游戏。
+当前同名内置版本同源。PC 专属设备控制工具不新增到手机；移动独有斗地主保留。缓存和在线包按自己的来源加载，不将任意同 ID 下载版本冒充当前内置宿主版本。远控主机（旧 `/games/remote` 协议）只公布并接受原有的寸止升级版、气压突变寸止、女仆惩罚（心率训练仍排除，遥控车和下载的第三方游戏不经远程托管暴露）；版本取本地托管同款解析结果（内置或已验签缓存），开局时须与最近一次公布的发布一致，否则拒绝并让控制端刷新。
 
 突变寸止 1.4.2 同时修复托管 renderer 阶段语音在更新阶段前验证、导致不能播放的问题。网站 registry 和发布包需要另行发布，本次没有发布网站或客户端。
 
