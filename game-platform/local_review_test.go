@@ -292,8 +292,19 @@ func TestStageNewOfficialOnlyClaimsUnusedID(t *testing.T) {
 	if _, err := app.createSubmission(ctx, author, "Author", "Draft", "", "zip", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.runReview(ctx, stageRequest(t, "fresh-game", "1.0.0", true)); err != nil {
+	staged2, err := app.runReview(ctx, stageRequest(t, "fresh-game", "1.0.0", true))
+	if err != nil {
 		t.Fatal(err)
+	}
+	// Someone claims the ID after staging: publish must re-check and refuse.
+	pendingZipSubmission(t, app, author, "fresh-game", "1.0.0")
+	s, err := app.submissionByID(ctx, staged2.(map[string]string)["id"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := stageRequest(t, "fresh-game", "1.0.0", false).reviewPin
+	if _, err := app.runReview(ctx, reviewRequest{ID: s.ID, Revision: reviewRevision(s), Action: "publish", Apply: true, reviewPin: pin}); err == nil || !strings.Contains(err.Error(), "open submission") {
+		t.Fatalf("publish ignored a claim made after staging: %v", err)
 	}
 }
 

@@ -137,6 +137,12 @@ func (a *App) publishChecked(ctx context.Context, submission Submission, reviewe
 		if !ownership.Official && (ownership.exists() || !stagedOfficial(submission.UserID, submission.AuthorIsAdmin)) {
 			return RegistryEntry{}, errors.New("official ownership changed")
 		}
+		// Re-check at publish time: someone may have claimed the new ID since staging.
+		if !ownership.exists() {
+			if err := a.requireUnclaimedGameID(ctx, transaction, entry.ID, submission.ID); err != nil {
+				return RegistryEntry{}, err
+			}
+		}
 		entry.Source = "builtin"
 	}
 	official := a.isOfficialPublisher(submission.UserID, submission.AuthorIsAdmin) || stagedOfficial(submission.UserID, submission.AuthorIsAdmin)

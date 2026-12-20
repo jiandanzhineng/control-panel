@@ -246,7 +246,7 @@ func (a *App) stageOfficial(ctx context.Context, req reviewRequest) (any, error)
 		if owner.exists() {
 			return nil, errors.New("game ID already exists; stage without newOfficial")
 		}
-		if err := a.requireUnclaimedGameID(ctx, game.ID); err != nil {
+		if err := a.requireUnclaimedGameID(ctx, a.db, game.ID, ""); err != nil {
 			return nil, err
 		}
 	} else if !owner.Official {
@@ -287,16 +287,18 @@ func (a *App) stageOfficial(ctx context.Context, req reviewRequest) (any, error)
 
 // A new official ID must not be in use by anyone else: no approval or partial
 // publication, and no other author's open ZIP submission declaring this ID.
-// Git submissions are not cloned here; publication still enforces ownership.
-func (a *App) requireUnclaimedGameID(ctx context.Context, gameID string) error {
+// Open submissions do not own an ID (the first release does), so this is a
+// courtesy check: unreadable archives are skipped instead of blocking every
+// first release. Git submissions are not cloned; publication enforces ownership.
+func (a *App) requireUnclaimedGameID(ctx context.Context, q queryer, gameID, self string) error {
 	var approvals int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM publication_approvals WHERE game_id=?`, gameID).Scan(&approvals); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM publication_approvals WHERE game_id=? AND submission_id<>?`, gameID, self).Scan(&approvals); err != nil {
 		return err
 	}
 	if approvals != 0 {
 		return errors.New("game ID has a recorded approval; check releases first")
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT id, status, zip_key FROM submissions
+	rows, err := q.QueryContext(ctx, `SELECT id, status, zip_key FROM submissions
 		WHERE kind='zip' AND status IN ('draft','pending','changes_requested') AND author_id<>?`, reviewActor)
 	if err != nil {
 		return err
@@ -318,10 +320,8 @@ func (a *App) requireUnclaimedGameID(ctx context.Context, gameID string) error {
 	for _, item := range open {
 		source, err := a.store.Get(ctx, item.key, a.config.MaxUploadBytes)
 		if err != nil {
-			if item.status == "draft" {
-				continue // Not uploaded yet, so it declares no ID.
-			}
-			return fmt.Errorf("cannot verify open submission %s; review it first", item.id)
+			log.Printf("review new-official skipped unreadable submission id=%s status=%s", item.id, item.status)
+			continue
 		}
 		if game, err := prepareGameArchive(source, a.config); err == nil && game.ID == gameID {
 			return fmt.Errorf("game ID is claimed by open submission %s", item.id)
