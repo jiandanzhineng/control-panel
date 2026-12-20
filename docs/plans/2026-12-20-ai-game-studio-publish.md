@@ -1,0 +1,73 @@
+# AI 游戏工坊：改用正式接口、导出与发布到游戏站（PC + 手机）
+
+日期：2026-12-20。用户决定：
+- 工坊生成的游戏直接使用游戏站正式 DeviceAPI 写法，不再用工坊私有接口。
+- 增加导出和「发布到游戏站」。
+- 手机端做与 PC 同等的完整工坊。
+- 两端完成后都发测试版。
+
+## 1. 工坊游戏格式 v2（两端共用的约定）
+
+单个 HTML 文件，满足游戏站投稿规则（`game-platform/archive.go`），打包时放在 ZIP 根目录的 `index.html`。
+
+- `<head>` 内引入正式桥：`<script src="/bridge-api/device-api-bridge.js"></script>`。这是唯一允许的外部脚本，路径必须完全一致。
+- 内联清单 `<script id="game-manifest" type="application/json">`，字段如下：
+  - `title`（必填）
+  - `description`（一句话玩法）
+  - `howTo`（可选，玩法步骤）
+  - `devices[]`：`{ "id", "label", "capabilities": ["<能力>"], "required": true|false }`
+  - `params[]`（可选，遵循正式 schema：number/string/boolean/enum，带 default）
+  - `id` 和 `version` 由模型省略，导出或发布时由工坊填写（见第 3 节）。
+- 设备能力只用以下几种：
+  - 输入：`buttonInput`、`heartRate`、`sphincterPressure`、`tiptoePressure`、`distance`、`weight`
+  - 输出：`strength`、`shock`
+  - 型号与能力的对应关系以设备注册表为准，可以加 `model` 字段，沿用现有的型号映射逻辑。
+- 游戏代码只能使用正式 DeviceAPI 的以下子集：
+  - `await DeviceAPI.ready`
+  - `const d = DeviceAPI.device(id)`
+  - `d.invoke('strength','set',{value:0~255})`、`d.invoke('strength','stop')`
+  - `d.invoke('shock','start',{voltage:0~100})`、`d.invoke('shock','stop')`
+  - `d.onValue(cap, value => {})`；`await d.readValue(cap)`，返回数组（与正式运行时一致，取 `[0]`）
+  - `d.isMapped()`（`required:false` 的设备先判断再用）
+  - `DeviceAPI.params`、`DeviceAPI.log(level,msg)`
+- 输出保持到调用 stop 为止，不会自动停止，这与正式运行时一致。游戏需要定时停止时自己用 setTimeout。宿主在游戏结束、停止、离开页面、断连时强制停止全部输出。
+- 仍然禁止：其他外部资源、联网、跳转、存储、弹窗、访问父页面、动态执行代码。
+- 需求澄清环节（questions 代码块）保持不变。
+
+## 2. 工坊内试玩
+
+- 试玩时宿主先去掉 `/bridge-api/device-api-bridge.js` 这一行，再注入自己实现的同名接口：
+  - 模拟模式：输出显示在模拟设备面板上（strength 显示为百分比 = value/255，shock 显示电压）。
+  - 真实设备模式：映射到已选的真实设备。
+- 「强度上限」按百分比作用于两种输出：strength 的上限是 255×上限%，shock 的上限是 100×上限%。
+- 真机输出持续到 stop。底层通道有时长限制时，宿主在会话存活期间自动续期，保证游戏感受不到这个限制。
+- 旧版本（没有引入正式桥的工坊游戏）照旧用旧接口试玩，但不能导出游戏包或发布，界面提示「这版用的是旧接口，请让 AI 更新到新接口后再发布」。
+
+## 3. 导出
+
+「作品操作」里有两项：
+- 「导出游戏包（ZIP）」：生成可投稿的正式包，ZIP 根目录只有 `index.html`。清单在原有基础上补全：
+  - `id = 作品的 gameId`。gameId 在首次导出或发布时生成，格式为 `studio-` 加 8 位小写 hex，存进作品后不再变化。
+  - `version = 1.0.<工坊版本号>`
+  - `devices[].required` 缺省时补 `true`
+  - `description` 缺省时用标题
+- 「导出工坊存档（.usgame）」：保留现有格式，用于再导入。
+
+## 4. 发布到游戏站
+
+- 入口：试玩区标题栏的「发布」按钮，没有选中版本时禁用。
+- 需要账号中心登录，令牌取自 `undersilicon_api_token`（PC 存在 localStorage，手机存在 TokenStore）。未登录时提示并跳转登录。
+- 弹窗字段：标题、简介、作者名，都可修改。提示文字：「提交后由游戏站人工审核，通过后上线」。
+- 接口（不带 Origin 头，从 PC 主进程或手机原生 HTTP 发出）：
+  1. `POST {api}/api/submissions`，`Authorization: Bearer <token>`，body 为 `{authorName,title,description,kind:"zip",gitUrl:""}`，返回 `{submission, upload}`。
+  2. 上传：`upload.mode === "oss-form"` 时，向 `upload.action` multipart POST，先放 `upload.fields`，再放 `file`。`mode === "local"` 时，POST `{api}/api/submissions/{id}/local-upload`，multipart 的 file 字段带令牌。
+  3. `POST {api}/api/submissions/{id}/complete`，body 为 `{}`。
+- `api` 默认 `https://game-api.undersilicon.cn`，可以用环境变量或调试配置覆盖为本地 `http://127.0.0.1:8787`。
+- 成功后在作品上记录 `publishes[] = {version, gameVersion, submissionId, status, at}`，提示「已提交审核」，并给出「查看投稿进度」链接：`https://game.undersilicon.cn/author.html`。
+- 服务端的中文或英文错误原样展示。常见错误：版本号不大于已发布版本、id 被他人占用、未登录或令牌失效。
+
+## 5. 分端实现位置
+
+- PC：`E:\smart\project\worktrees\control-panel-pc-ai-game-studio`，分支 `feat/pc-ai-game-studio`。
+- 手机：`E:\smart\project\worktrees\control_panel_mobile-ai-game-studio`，分支 `feat/ai-game-studio`，从 `upstream/master` 拉出。
+- 手机端的提示词文本与 PC 的 `electron/game-studio/game.js` 保持一致。改动时两边同步。
