@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' data:; style-src 'self' 'unsafe-inline' data:; img-src data:; media-src data:; font-src data:; frame-src about: 'self'; connect-src data:; worker-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>本地开发 · UnderSilicon</title>
+  <link rel="stylesheet" href="lab.css">
+  <script src="lab.js" defer></script>
+</head>
+<body>
+<header>
+  <strong>本地开发</strong>
+  <button id="choose">打开文件夹</button>
+  <span id="root"></span>
+  <span id="watch"></span>
+  <button id="refresh" title="重新扫描">刷新</button>
+  <button id="forget" title="停止监听，不删除文件">移除目录</button>
+</header>
+<main>
+  <nav>
+    <input id="search" aria-label="筛选" placeholder="搜索名称或 ID">
+    <div id="count"></div>
+    <div id="rows"></div>
+  </nav>
+  <section>
+    <div id="bar">
+      <b id="name">游戏预览</b>
+      <span id="version"></span>
+      <button id="run" class="primary">运行</button>
+      <button id="end">关闭预览</button>
+      <button id="share">手机试玩</button>
+      <button id="export">导出 ZIP</button>
+    </div>
+    <div id="notice" role="status" hidden></div>
+    <div id="stage">
+      <div id="blank"><h2>尚未打开游戏</h2><p>单个游戏目录 · 游戏总目录 · 游戏仓库</p><button class="primary" id="first">选择文件夹</button></div>
+    </div>
+  </section>
+</main>
+<dialog id="pair">
+  <h2>手机试玩</h2>
+  <p id="paired"></p>
+  <select id="address" aria-label="本机地址"></select>
+  <button id="generate" class="primary">生成配对码</button>
+  <div id="qrArea" hidden>
+    <img id="qr" alt="本地开发配对码">
+    <p id="expiry"></p>
+    <button id="copy">复制配对码</button>
+    <button id="disconnect">停止共享</button>
+  </div>
+  <p id="pairError"></p>
+  <button id="close">返回</button>
+</dialog>
+</body></html>
