@@ -1,6 +1,6 @@
 const { randomUUID } = require('crypto');
 // 已接入 HostRuntime 的游戏与它们的 core 都来自统一解析器：
-// 游戏包里的 game-core.js 优先，内置 cores/ 兜底（见 docs/architecture/split-game-contract.md）
+// 游戏包必须自带 game-core.js（manifest runtime:"host"），客户端不再内置任何游戏核心（见 docs/architecture/split-game-contract.md）
 const coreResolver = require('./gameCoreResolver');
 const { GameCoreRuntime } = require('./gameCoreRuntime');
 const { GameStateStream } = require('./gameStateStream');

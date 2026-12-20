@@ -45,13 +45,4 @@ describe('GameI18n chinese keys', () => {
     const i18n = loadGameI18n({ locale: 'en' });
     expect(i18n.t('运行中', 'Running')).toBe('Running');
   });
-
-  it('loads drink-pee-unlock english catalog by chinese key', () => {
-    const i18n = loadGameI18n({
-      locale: 'en',
-      extraScripts: [path.join(__dirname, '..', 'games', 'drink-pee-unlock', 'i18n.js')],
-    });
-    expect(i18n.t('喝水')).toBe('Drink');
-    expect(i18n.t('运行中')).toBe('Running');
-  });
 });

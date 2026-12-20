@@ -21,6 +21,8 @@ VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?")
 SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?")
 MANIFEST = re.compile(r"""<script[^>]*\bid\s*=\s*["']game-manifest["'][^>]*>(.*?)</script>""", re.I | re.S)
 RESERVED = {"cores", "cache", "proxy", "node_modules", "manifest_index"}
+# Community games bundled as baseline by explicit decision: id -> registry authorName.
+COMMUNITY_ALLOWLIST = {"surge-edging": "DK"}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -57,6 +59,21 @@ def test_game(row):
             or "test" in (row.get("tags") or [])
             or row["id"] == "device-control" or row["id"].startswith(("qa-", "zz-"))
             or re.search(r"联调|[（(]测试[)）]|测试版|\bQA\b", row.get("title", ""), re.I))
+
+
+def eligible(row):
+    if row["official"]:
+        return True
+    author = COMMUNITY_ALLOWLIST.get(row["id"])
+    return author is not None and row.get("authorName") == author
+
+
+def min_client(meta, platform):
+    """Per-platform floor wins when the object exists (missing key = no floor)."""
+    floors = meta.get("minClientVersions")
+    if isinstance(floors, dict):
+        return floors.get(platform) or "0.0.0"
+    return meta.get("minClientVersion") or "0.0.0"
 
 
 def safe_name(name):
@@ -115,7 +132,10 @@ def unpack(row, read):
 
 def prepare(root, client_version, apply=False, read=fetch, *, lock=False, snapshot=None):
     mobile = (root / "pubspec.yaml").is_file()
+    platform = "mobile" if mobile else "desktop"
     games = root / ("assets/games" if mobile else "backend/games")
+    if not games.exists() and root.resolve() == root:
+        games.mkdir(parents=True)
     if not games.is_dir() or games.resolve() != games:
         raise ValueError("Missing or linked games directory")
     raw = read("registry.json", 16 * 1024 * 1024)
@@ -134,23 +154,21 @@ def prepare(root, client_version, apply=False, read=fetch, *, lock=False, snapsh
     selected = {}
     seen = set()
     for row in entries:
-        if not row["official"] or test_game(row) or not row.get("cacheable"):
+        if not eligible(row) or test_game(row) or not row.get("cacheable"):
             continue
         gid = safe_name(row["id"])
         if not ID.fullmatch(gid) or gid in RESERVED or gid in seen:
             raise ValueError(f"Invalid or duplicate official ID: {gid}")
         seen.add(gid)
-        if not VERSION.fullmatch(row["version"]) or version(row.get("minClientVersion") or "0.0.0") > current:
+        meta = {**(row.get("manifest") or {}), **row}
+        if not VERSION.fullmatch(row["version"]) or version(min_client(meta, platform)) > current:
             continue
         directory = games / gid
-        baseline = directory
-        if not mobile and gid == "surge-edging" and not directory.exists():
-            baseline = root / "play-registry/games/surge-edging"
-        if directory.resolve() != directory or baseline.resolve() != baseline:
+        if directory.resolve() != directory:
             raise ValueError("Linked game folder")
         local = {}
-        if (baseline / "index.html").exists():
-            local = manifest((baseline / "index.html").read_bytes())
+        if (directory / "index.html").exists():
+            local = manifest((directory / "index.html").read_bytes())
             if local["id"] != gid:
                 raise ValueError("Bundled game id mismatch")
             if version(local["version"]) >= version(row["version"]):
@@ -161,10 +179,9 @@ def prepare(root, client_version, apply=False, read=fetch, *, lock=False, snapsh
             raise ValueError(f"{gid}: release changed, run --lock and review the new game set")
         files = unpack(row, read)
         actual = manifest(files["index.html"])
-        if version(actual.get("minClientVersion") or "0.0.0") > current:
+        if version(min_client(actual, platform)) > current:
             raise ValueError(f"{gid}: incompatible embedded client requirement")
-        needs_core = gid in ("pressure-edging-v2", "surge-edging") or local.get("runtime") == "host"
-        if needs_core and actual.get("runtime") != "host":
+        if local.get("runtime") == "host" and actual.get("runtime") != "host":
             raise ValueError(f"{gid}: missing matching client core")
         selected[gid] = (directory, files)
         print(f"Verified {gid} {row['version']} {row['packageSha256']}")
@@ -181,7 +198,7 @@ def prepare(root, client_version, apply=False, read=fetch, *, lock=False, snapsh
                 raise ValueError(f"{gid}: missing or downgraded reviewed release")
             if candidates[gid]["version"] == pin["version"] and candidates[gid] != pin:
                 raise ValueError(f"{gid}: reviewed package digest changed")
-        record = {"clientVersion": client_version, "platform": "mobile" if mobile else "desktop",
+        record = {"clientVersion": client_version, "platform": platform,
                   "registrySha256": hashlib.sha256(raw).hexdigest(), "packages": candidates}
         snapshot.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if not apply or not selected:

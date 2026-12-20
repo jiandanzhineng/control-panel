@@ -78,3 +78,8 @@ agent/
 
 # 临时文件
 tmp/
+
+# 游戏不入库：发版 CI 用 scripts/bundle_official_games.py --bundle 从游戏站拉取
+backend/games/*
+!backend/games/.gitkeep
+official-games.snapshot.json

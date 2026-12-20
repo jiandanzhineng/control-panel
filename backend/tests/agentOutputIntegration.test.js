@@ -14,6 +14,7 @@ jest.mock('../services/nicknameService', () => ({
 
 jest.mock('../services/firmwareOtaService', () => ({}));
 
+require('./helpers/hostFixtureEnv').useHostFixtureGames();
 const mqttClient = require('../services/mqttClientService');
 const deviceService = require('../services/deviceService');
 const virtualDeviceService = require('../services/virtualDeviceService');
@@ -140,13 +141,13 @@ describe('agent output limiting converges on every write path', () => {
     addConnectedDevice({ id: 'dianji-host', name: 'DIANJI', type: 'DIANJI' });
     try {
       gameHost.start({
-        gameId: 'pressure-edging-v2',
+        gameId: 'host-fixture',
         deviceMap: { punish: ['dianji-host'] },
         params: { shockVoltage: 50, shockDuration: 3, duration: 20 },
         source: 'agent',
         agentClientId: 'dsh-1',
       });
-      expect(gameHost.getStatus()).toMatchObject({ running: true, gameId: 'pressure-edging-v2' });
+      expect(gameHost.getStatus()).toMatchObject({ running: true, gameId: 'host-fixture' });
       mqttClient.publish.mockClear();
       gameHost.action('shockOnce', {});
       const voltages = sentTo('dianji-host')

@@ -158,7 +158,7 @@ jobs:
         $env:GIT_INDEX_FILE = Join-Path $env:RUNNER_TEMP "games-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.index"
         git read-tree HEAD
         if ($LASTEXITCODE -ne 0) { throw "Failed to initialize source index" }
-        git -c core.autocrlf=false add -f -- backend/games play-registry/games/surge-edging official-games.snapshot.json
+        git -c core.autocrlf=false add -f -- backend/games official-games.snapshot.json
         if ($LASTEXITCODE -ne 0) { throw "Failed to stage game snapshot" }
         $tree = git write-tree
         if ($LASTEXITCODE -ne 0) { throw "Failed to prepare source tree" }

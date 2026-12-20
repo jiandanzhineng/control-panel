@@ -73,7 +73,7 @@ function migrateBuiltinUpgrade(builtin, saved) {
   const entry = { ...saved, ...evidence, release, packageSha256: release.packageSha256 };
   try {
     const manifest = cache.verifyBuiltinUpgrade(entry, (verified, dir) => {
-      if (!registry.meetsClientVersion(verified.minClientVersion)) throw incompatible();
+      if (!registry.meetsClientRequirement(verified)) throw incompatible();
       resolver.assertCompatible(entry, verified, dir);
     });
     if (!manifest) return null;
@@ -94,7 +94,7 @@ function assertInstalled(game, expected = {}) {
   const entry = { ...game, registrySource: game.registrySource ?? null };
   const manifest = cache.verifiedCache(game.id, game.version, game.packageSha256, entry.registrySource) || cache.migrateLegacyCache(entry);
   if (!manifest) throw cache.needsLegacyRepair(game) ? cache.repairRequired() : unavailable();
-  if (!registry.meetsClientVersion(manifest.minClientVersion)) throw incompatible();
+  if (!registry.meetsClientRequirement(manifest)) throw incompatible();
   resolver.assertCompatible(game, manifest);
   return materialize({ ...game, release: game.release || legacyRelease(game) }, manifest);
 }
@@ -383,7 +383,7 @@ async function preparePackage(id, options, requested) {
     checkInstallPolicy(id, baseline, remote, options, current);
     assertPermissionPolicy(current, remote, manifest, options);
     if (manifest) {
-      if (!registry.meetsClientVersion(manifest.minClientVersion)) throw incompatible();
+      if (!registry.meetsClientRequirement(manifest)) throw incompatible();
       resolver.assertCompatible(remote, manifest, dir);
     }
   }

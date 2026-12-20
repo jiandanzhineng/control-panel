@@ -9,7 +9,7 @@
 
 ## 1. 游戏包布局
 
-游戏包就是现在从游戏库安装的 zip（`backend/games/<folder>/` 内置，或
+游戏包就是现在从游戏库安装的 zip（`backend/games/<folder>/` 为发版 CI 从游戏站填入的内置基线，或
 `<BACKEND_DATA_DIR>/game-cache/<id>/<version>/` 缓存安装），多出一个逻辑文件：
 
 ```
@@ -133,7 +133,7 @@
 
 | 关注点 | 文件 |
 |---|---|
-| 核心解析（包 core 优先、内置兜底、按 id@version 缓存） | `backend/game-runtime/gameCoreResolver.js` |
+| 核心解析（只用包内 core，无内置兜底，按 id@version 缓存） | `backend/game-runtime/gameCoreResolver.js` |
 | 宿主运行、设备意图执行、状态文档进流 | `backend/game-runtime/gameHostService.js` |
 | rev / 合并窗口 | `backend/game-runtime/gameStateStream.js` |
 | diff / apply（后端与浏览器共用） | `backend/public/game-state-patch.js` |

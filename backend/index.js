@@ -242,9 +242,6 @@ app.use('/bridge-api', requireInternalBridgeAccess, express.static(path.join(__d
 app.use('/games/proxy', require('./routes/gameProxy'));
 app.use('/games/cache', express.static(gameCacheService.getCacheRoot()));
 app.use('/games', express.static(gameService.getGameRoot()));
-if (!process.env.BACKEND_GAMES_DIR) {
-  app.use('/games/surge-edging', express.static(gameService.bundledRenderer));
-}
 
 // Routes
 // 主控端远程模式过滤：设备接口只返回本会话投影来的设备、本机专属接口 423（不在远程模式时直接放行）

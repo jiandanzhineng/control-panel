@@ -184,6 +184,7 @@ import PlayCarrierShell from './PlayCarrierShell.vue'
 import GameRuntimeView from '../views/GameRuntimeView.vue'
 import { stopGameRuntime } from '../api/gameRuntime'
 import { readRemoteGame } from '../play/gamePagePath'
+import { paramOrderViolated } from '../play/paramOrder'
 import { releaseKey } from '../play/gameCatalog'
 import { remoteReleaseKey, remoteStartFields, sessionRemoteRelease, type RemoteRelease } from '../remote/remoteHostLaunch'
 import { friendlyMessage } from '../api/errorMessage'
@@ -304,9 +305,7 @@ const blocking = computed(() => {
       || (spec.min !== undefined && Number(value) < spec.min)
       || (spec.max !== undefined && Number(value) > spec.max))) items.push(t('playConfig.paramTypeNumber', { key: spec.label || spec.key }))
   }
-  if (gameId.value === 'pressure-edging-v2' && Number(params.midPressure) >= Number(params.criticalPressure)) {
-    items.push(t('remoteGame.thresholdOrder'))
-  }
+  if (paramOrderViolated(selectedGame.value.params || [], params)) items.push(t('remoteGame.thresholdOrder'))
   return items
 })
 

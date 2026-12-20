@@ -469,7 +469,11 @@
   if (metaEl) {
     try {
       var meta = JSON.parse(metaEl.textContent);
-      if (meta.id === 'vocab-game') window.DeviceAPI.speech.commands = createVocabCommands();
+      // 离线口令按清单声明开放；背单词旧包未声明，按 ID 兼容。
+      var perms = Array.isArray(meta.permissions) ? meta.permissions : [];
+      if (meta.id === 'vocab-game' || perms.indexOf('speech-commands') >= 0) {
+        window.DeviceAPI.speech.commands = createVocabCommands();
+      }
       if (meta.params) {
         var defaults = {};
         meta.params.forEach(function (p) { if (p.key && p.default !== undefined) defaults[p.key] = p.default; });

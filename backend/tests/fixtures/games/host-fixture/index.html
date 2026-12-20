@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>宿主契约假游戏</title>
+<!-- 客户端宿主契约测试用的最小游戏包：不是真实游戏，只按固定规则产出设备意图。 -->
+<script type="application/json" id="game-manifest">
+{
+  "id": "host-fixture", "title": "宿主契约假游戏", "version": "1.0.0",
+  "runtime": "host", "core": "game-core.js",
+  "devices": [
+    {"id": "sensor", "label": "气压传感器", "capabilities": ["sphincterPressure"], "required": true},
+    {"id": "motor", "label": "电机", "capabilities": ["strength"], "required": false},
+    {"id": "punish", "label": "电击", "capabilities": ["shock"], "required": false},
+    {"id": "lock", "label": "锁", "capabilities": ["lock"], "required": false}
+  ],
+  "params": [
+    {"key": "duration", "type": "number", "default": 10, "label": "时长", "unit": "分钟", "min": 1, "max": 180},
+    {"key": "shockAt", "type": "number", "default": 13, "label": "触发气压", "min": 1, "max": 100},
+    {"key": "motorValue", "type": "number", "default": 200, "label": "电机强度", "min": 0, "max": 255},
+    {"key": "shockVoltage", "type": "number", "default": 20, "label": "电击强度", "min": 1, "max": 100},
+    {"key": "shockDuration", "type": "number", "default": 3, "label": "电击时长", "unit": "秒", "min": 0.5, "max": 10},
+    {"key": "minSurgeMs", "type": "number", "default": 1000, "label": "折叠的高级参数", "group": "advanced", "required": false}
+  ],
+  "i18n": {"en": {"title": "Host fixture", "paramDescriptions": {"duration": "Session length"}, "paramUnits": {"duration": "min"}}}
+}
+</script>
+<script src="/bridge-api/game-runtime-bridge.js"></script>
+<body>host-fixture</body>
+</html>

@@ -61,7 +61,10 @@ export function titleOf(game: { title?: string; name?: string; id?: string }): s
   return String(game.title || game.name || game.id || '');
 }
 
-/** 内置的测试游戏（设备控制台等），按 id 强制归入「测试」。 */
+/**
+ * 兼容名单：测试身份以站点条目 / 清单的 test 标记为准（见 hasTestMark）。
+ * 旧缓存或本机包可能缺这个标记，仅为这些已知测试 ID 兜底。
+ */
 export const TEST_GAME_IDS = ['device-control'];
 
 /** 条目或 manifest 上的测试标记：test === true / category === 'test' / tags 含 'test'。 */

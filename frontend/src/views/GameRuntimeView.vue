@@ -162,7 +162,7 @@ function applyStatus(status: any) {
   localConnection.value = 'live'; failures = 0
   const gameId = status?.gameId || status?.snapshot?.gameId || ''
   if (gameId) void ensurePagePath(gameId, status?.gamePath, status?.release)
-  if (status?.running) setActivePlay({ carrierType: 'game', id: gameId || 'surge-edging', title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
+  if (status?.running && gameId) setActivePlay({ carrierType: 'game', id: gameId, title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
 }
 
 // 兜底拉取：SSE 不可用时由状态流客户端调用；也用于「延迟启动」后的立即刷新
@@ -173,7 +173,8 @@ async function poll() {
 async function beginDeferred() {
   waiting.value = false; stopWait?.(); stopWait = null
   voiceWaiting.value = false
-  const id = String(route.query.id || 'surge-edging')
+  const id = String(route.query.id || '')
+  if (!id) { pageError.value = t('gameRuntime.pageUnavailable'); return }
   const deviceMap = JSON.parse(String(route.query.deviceMap || '{}'))
   const params = JSON.parse(String(route.query.params || '{}'))
   try {

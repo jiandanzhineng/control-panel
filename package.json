@@ -47,7 +47,7 @@
       "!backend/games/device-control/**/*",
       "!backend/games/qa-*/**/*",
       "!backend/games/zz-*/**/*",
-      "play-registry/games/surge-edging/**/*",
+      "!backend/games/.gitkeep",
       "frontend/dist/**/*",
       "backend/node_modules/**/*",
       "node_modules/**/*",

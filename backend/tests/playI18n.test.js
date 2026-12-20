@@ -31,16 +31,12 @@ describe('play i18n passthrough', () => {
     expect(cloneI18n({})).toBeUndefined();
   });
 
-  it('keeps builtin game i18n.en packs', () => {
+  it('keeps i18n packs, paramDescriptions and paramUnits of installed game packages', () => {
+    require('./helpers/hostFixtureEnv').useHostFixtureGames();
     const gameService = require('../services/gameService');
-    const game = gameService.getGameById('device-control');
-    expect(game.i18n.en.title).toBe('Device console');
-  });
-
-  it('keeps paramDescriptions and paramUnits', () => {
-    const gameService = require('../services/gameService');
-    const game = gameService.getGameById('drink-pee-unlock');
-    expect(game.i18n.en.paramDescriptions.mode).toMatch(/Drink/);
-    expect(game.i18n.en.paramUnits.durationSec).toBe('s');
+    const game = gameService.getGameById('host-fixture');
+    expect(game.i18n.en.title).toBe('Host fixture');
+    expect(game.i18n.en.paramDescriptions.duration).toBe('Session length');
+    expect(game.i18n.en.paramUnits.duration).toBe('min');
   });
 });

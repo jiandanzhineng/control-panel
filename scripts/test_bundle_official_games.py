@@ -167,13 +167,44 @@ class BundleTests(unittest.TestCase):
         self.add("real", "1.0.2")
         self.assertEqual(self.bundle(), ["real"])
 
-    def test_auto_rejects_missing_legacy_core_and_duplicate_id(self):
-        self.add("surge-edging")
+    def test_auto_rejects_host_downgrade_and_duplicate_id(self):
+        old = self.games / "hosted/index.html"
+        old.parent.mkdir(parents=True)
+        old.write_text('<script id="game-manifest">{"id":"hosted","version":"1.0.0","runtime":"host"}</script>')
+        self.add("hosted")
         with self.assertRaisesRegex(ValueError, "missing matching"):
             self.bundle()
+        self.entries.clear()
+        self.add("surge-edging")
         self.add("surge-edging", official=False)
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             self.bundle()
+
+    def test_community_allowlist_needs_id_and_author(self):
+        self.add("surge-edging", official=False, authorName="DK")
+        self.add("other", official=False, authorName="DK")
+        self.assertEqual(self.bundle(), ["surge-edging"])
+        self.entries.clear()
+        self.add("real")
+        self.add("surge-edging", "1.0.2", official=False, authorName="someone")
+        self.assertEqual(self.bundle(), ["real"])
+
+    def test_platform_floor_overrides_legacy_floor(self):
+        floors = {"desktop": "1.0.44", "mobile": "9.0.0"}
+        self.add("pc-ok", minClientVersion="9.0.0", minClientVersions=floors)
+        self.add("pc-new", minClientVersions={"desktop": "1.0.45"})
+        self.add("no-key", minClientVersion="9.0.0", minClientVersions={"mobile": "9.0.0"})
+        self.add("embedded", manifest_fields={"minClientVersions": {"desktop": "2.0.0"}}, minClientVersions=None)
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            self.bundle()
+        self.entries.pop()
+        self.assertEqual(self.bundle(), ["pc-ok", "no-key"])
+
+    def test_missing_games_directory_is_created(self):
+        self.games.rmdir()
+        self.add("real")
+        self.assertEqual(self.bundle(), ["real"])
+        self.assertTrue((self.games / "real/index.html").exists())
 
     def test_auto_accepts_unsigned_official_release(self):
         # Approval and publication on the game site is the only trust requirement.
@@ -189,16 +220,17 @@ class BundleTests(unittest.TestCase):
             self.bundle()
         self.assertFalse((self.games / "demo").exists())
 
-    def test_legacy_renderer_is_baseline_not_upgrade_target(self):
-        old = self.root / "play-registry/games/surge-edging/index.html"
-        old.parent.mkdir(parents=True)
-        old.write_text('<script id="game-manifest">{"id":"surge-edging","version":"1.0.0"}</script>')
-        self.add("surge-edging", manifest_fields={"runtime": "host"},
+    def test_hosted_package_carries_its_core(self):
+        self.add("surge-edging", manifest_fields={"runtime": "host"}, official=False, authorName="DK",
                  html='<script src="/bridge-api/game-runtime-bridge.js"></script>',
                  extra={"game-core.js": b"new core"})
         self.bundle()
         self.assertEqual((self.games / "surge-edging/game-core.js").read_bytes(), b"new core")
-        self.assertIn("1.0.0", old.read_text())
+        self.entries.clear()
+        self.add("plain", manifest_fields={"runtime": "host"},
+                 html='<script src="/bridge-api/game-runtime-bridge.js"></script>')
+        with self.assertRaisesRegex(ValueError, "hosted game core"):
+            self.bundle()
 
     def test_flutter_refreshes_hosted_resources(self):
         shared = self.root / "assets/games/_shared"

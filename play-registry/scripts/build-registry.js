@@ -2,7 +2,8 @@
 // build-registry.js — 扫描游戏目录，生成 registry.json 和离线 zip 包。
 // 设计要点：
 //  - 内联 <script id="game-manifest"> 为唯一真相源
-//  - 默认游戏来自 ../backend/games，网站扩展游戏来自 play-registry/games
+//  - 默认只扫 play-registry/games；客户端仓库不再存放游戏（源码在 undersilicon-games 仓库），
+//    需要别的目录时由调用方传 sourceRoots
 //  - 资源引用 lint 只允许相对路径、/bridge-api/ 或 manifest.allowedOrigins 显式声明的外部源
 //  - registry schema v2 保留 v1 聚合字段，并新增 files[] 逐文件清单
 'use strict';
@@ -14,7 +15,6 @@ const AdmZip = require('adm-zip');
 
 const ROOT = path.resolve(__dirname, '..');
 const DEFAULT_SOURCE_ROOTS = [
-  { source: 'builtin', dir: path.resolve(ROOT, '..', 'backend', 'games') },
   { source: 'online', dir: path.join(ROOT, 'games') },
 ];
 const DEFAULT_PACKAGES_DIR = path.join(ROOT, 'packages');

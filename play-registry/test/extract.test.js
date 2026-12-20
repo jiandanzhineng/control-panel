@@ -52,9 +52,17 @@ function sha256(buffer) {
 }
 
 test('build 生成 schema v2 registry、逐文件清单和内容寻址 zip 包', async () => {
-  await build({ checkVersionDrift: false });
+  // 客户端仓库不再存放游戏：用临时目录里的假游戏跑一遍真实构建。
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'registry-build-'));
+  const gamesRoot = path.join(tmp, 'games');
+  writeFixtureGame(gamesRoot, 'fixture-a', { id: 'fixture-a', title: 'A', version: '1.0.0', devices: [], params: [] },
+    { extraFiles: { 'voices/TESTING.md': 'x', 'assets/a.png': 'png' } });
+  writeFixtureGame(gamesRoot, 'fixture-b', { id: 'fixture-b', title: 'B', version: '2.1.0', devices: [], params: [] });
+  const OUT = tmp;
+  await build({ checkVersionDrift: false, sourceRoots: [{ source: 'online', dir: gamesRoot }],
+    outFile: path.join(OUT, 'registry.json'), packagesDir: path.join(OUT, 'packages') });
 
-  const registryPath = path.join(ROOT, 'registry.json');
+  const registryPath = path.join(OUT, 'registry.json');
   const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
   assert.strictEqual(registry.schemaVersion, 2);
   assert.ok(Array.isArray(registry.games));
@@ -76,11 +84,11 @@ test('build 生成 schema v2 registry、逐文件清单和内容寻址 zip 包',
     assert.deepStrictEqual(game.manifest.params, game.params);
     assert.deepStrictEqual(game.manifest.permissions, game.permissions);
 
-    const packagePath = path.join(ROOT, game.packageUrl);
+    const packagePath = path.join(OUT, game.packageUrl);
     assert.ok(fs.existsSync(packagePath), `${game.packageUrl} must exist`);
     assert.strictEqual(fs.statSync(packagePath).size, game.packageSize);
     assert.strictEqual(sha256(fs.readFileSync(packagePath)), game.packageSha256);
-    const legacyPackagePath = path.join(ROOT, 'packages', `${game.id}-${game.version}.zip`);
+    const legacyPackagePath = path.join(OUT, 'packages', `${game.id}-${game.version}.zip`);
     assert.ok(fs.existsSync(legacyPackagePath), `${game.id} legacy package must be retained for one release cycle`);
     assert.strictEqual(sha256(fs.readFileSync(legacyPackagePath)), game.packageSha256);
 
