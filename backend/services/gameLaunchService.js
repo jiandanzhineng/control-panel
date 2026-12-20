@@ -4,6 +4,7 @@ const bridgeService = require('./bridgeService');
 const gameHost = require('../game-runtime/gameHostService');
 const remoteSession = require('./remoteSessionService');
 const gameLaunchTokenService = require('./gameLaunchTokenService');
+const roomGameTrust = require('./roomGameTrust');
 const localAppProcessService = require('./localAppProcessService');
 const releases = require('./gameReleaseService');
 
@@ -112,7 +113,8 @@ async function startGame({
   if (game?.release) releases.resolveLocal(id, game.release, game);
   // 页面游戏云存档的 gameId 由宿主持有：签发一次启动令牌，前端拼进 iframe URL。
   // 只给已登记的游戏签令牌（未登记的外部页面不带云存档身份），与原路由一致。
-  const gameToken = gameLaunchTokenService.issue(game?.id, { agentClientId });
+  // 联机房间身份按实际启动的版本写进令牌：gameId/gameVersion 由宿主定，页面不能指定。
+  const gameToken = gameLaunchTokenService.issue(game?.id, { agentClientId, room: roomGameTrust.describe(game) });
   return {
     ok: true,
     version: game?.version,

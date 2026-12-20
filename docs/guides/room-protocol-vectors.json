@@ -183,6 +183,15 @@
     {
      "receive": {
       "topic": "rooms/r1/events",
+      "payload": "{\"protocolVersion\":1,\"roomSessionId\":\"r1:1\",\"messageId\":\"m-nonISO\",\"type\":\"state\",\"senderConnectionEpoch\":\"e1\",\"sequence\":1,\"timestamp\":\"Dec 20 2026\",\"payload\":{\"n\":1}}"
+     },
+     "expect": {
+      "deliver": null
+     }
+    },
+    {
+     "receive": {
+      "topic": "rooms/r1/events",
       "payload": "{\"protocolVersion\":1,\"roomSessionId\":\"r1:0\",\"messageId\":\"\",\"type\":\"state\",\"senderConnectionEpoch\":\"e1\",\"sequence\":1,\"timestamp\":\"2026-12-20T00:00:00.000Z\",\"payload\":{\"n\":1}}"
      },
      "expect": {
