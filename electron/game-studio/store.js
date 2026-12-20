@@ -159,7 +159,8 @@ function createStore(directory, secureStorage, completion = complete, record = (
           if (error instanceof TypeError) throw new Error('无法连接模型服务，请检查地址和网络');
           throw error;
         }
-        project.turns.push({ prompt, reply: result.reply, base: project.current });
+        project.turns.push({ prompt, reply: result.reply, base: project.current,
+          ...(result.questions && { questions: result.questions }) });
         project.title ||= prompt.slice(0, 36);
       } else if (method === 'import' && !data.id) {
         result = { game: checkGame(data.html) };

@@ -1,3 +1,4 @@
+export interface Question { question: string; options: string[] }
 export interface Role { id: string; capability: string; model?: string }
 export interface Version {
   title: string
@@ -7,7 +8,7 @@ export interface Version {
 }
 export interface Summary { id: string; title: string; current: number }
 export interface Project extends Summary {
-  turns: { prompt: string; reply: string; base: number; version?: number }[]
+  turns: { prompt: string; reply: string; base: number; version?: number; questions?: Question[] }[]
   versions: Version[]
 }
 export interface Config { baseUrl: string; model: string; hasKey: boolean }

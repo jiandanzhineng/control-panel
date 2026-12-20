@@ -12,7 +12,13 @@ const modelCapabilities = Object.fromEntries(Object.entries(getTypeCapabilityMap
 const MAX_HTML = 256 * 1024;
 
 const instructions = `你是硅基之下游戏工坊的游戏开发者。按用户当前要求制作可反复玩的完整游戏。
-需要用户做关键选择、或用户只想讨论时只回简短文字；否则一句话说明本次变化，接一个完整的 html 代码块。
+开始制作新游戏前，如果玩法、难度、时长、使用的设备或反馈方式等有你不确定、会明显影响结果的地方，先只提问，不写代码：
+一句话说明你的理解，接一个 questions 代码块，内容为 JSON 数组，最多 5 个问题，每个问题 2~4 个简短选项，第一个选项是你的推荐，例如
+\`\`\`questions
+[{"question":"每局玩多久？","options":["3 分钟","1 分钟","5 分钟"]}]
+\`\`\`
+需求已经清楚、只是小改动、用户已回答过问题或让你直接做时，不要提问，直接制作；同一需求最多问一轮。用户只想讨论时只回简短文字。
+制作时一句话说明本次变化，接一个完整的 html 代码块。
 修改时保留用户未要求改变的内容，始终返回完整文件，不要省略旧代码。使用用户的语言。
 输出 <!doctype html> 到 </html> 的单文件页面，包含内联 CSS、普通内联 JS、响应式布局、计分、开始和重玩。
 必须在 head 内含清单，例如 <script id="game-manifest" type="application/json">{"title":"节奏挑战","devices":[{"id":"key","capabilities":["buttonInput"]},{"id":"motor","capabilities":["strength"]}]}</script>。
@@ -62,24 +68,54 @@ function checkGame(html) {
   return { html, title: manifest.title.trim(), devices };
 }
 
-function parseReply(raw) {
-  const text = raw.trim();
-  const fenced = /```(?:html|htm)?\s*\r?\n([\s\S]*?)```/i.exec(text);
-  const start = text.search(/<!doctype\s+html\b|<html\b/i);
-  if (!fenced && start < 0 && !/```|<script\b/i.test(text)) {
-    if (!text || text.length > 4000) throw new Error('模型未返回有效内容');
-    return { reply: text };
-  }
+const MAX_QUESTIONS = 5;
+function parseQuestions(body) {
+  let rows;
+  try { rows = JSON.parse(body); } catch { return null; }
+  if (!Array.isArray(rows)) return null;
+  const clean = value => typeof value === 'string' ? value.trim().slice(0, 120) : '';
+  const questions = rows.slice(0, MAX_QUESTIONS).map(row => ({
+    question: clean(row?.question),
+    options: [...new Set((Array.isArray(row?.options) ? row.options : []).map(clean).filter(Boolean))].slice(0, 4),
+  })).filter(row => row.question && row.options.length >= 2);
+  return questions.length ? questions : null;
+}
+
+// A finished game always wins. Only replies without a game are read as questions or plain text.
+function parseGame(text) {
+  // The game block ends at the first fence after </html>, so fences inside the game do not end it.
+  const fenced = /```(?:html|htm)[ \t]*\r?\n([\s\S]*?<\/html>\s*)```/i.exec(text)
+    || /```[ \t]*\r?\n(\s*<(?:!doctype\s+html|html)\b[\s\S]*?<\/html>\s*)```/i.exec(text)
+    || /```(?:html|htm)[ \t]*\r?\n([\s\S]*?)```/i.exec(text);
+  const start = fenced ? -1 : text.search(/^[ \t]*<(?:!doctype\s+html|html)\b/im);
+  if (!fenced && start < 0) return null;
   const html = fenced ? fenced[1].trim() : text.slice(start).trim();
-  const note = text.slice(0, fenced ? fenced.index : Math.max(0, start)).trim();
+  const note = text.slice(0, fenced ? fenced.index : start).replace(/```questions[\s\S]*?(?:```|$)/gi, '').trim();
   const game = checkGame(html);
   return { reply: note.slice(0, 2000) || game.title, game };
+}
+
+function parseReply(raw) {
+  const text = raw.trim();
+  const game = parseGame(text);
+  if (game) return game;
+  const asked = /```questions[ \t]*\r?\n?([\s\S]*?)(?:```|$)/i.exec(text);
+  if (asked) {
+    const questions = parseQuestions(asked[1]);
+    if (!questions) throw new Error('模型的提问格式有误，请重试');
+    const note = (text.slice(0, asked.index) + text.slice(asked.index + asked[0].length)).trim();
+    return { reply: note.slice(0, 2000) || '先确认几个问题', questions };
+  }
+  if (/```|<script\b|<html\b|<!doctype/i.test(text)) throw new Error('游戏文件不完整或过大');
+  if (!text || text.length > 4000) throw new Error('模型未返回有效内容');
+  return { reply: text };
 }
 
 function buildMessages(project, prompt) {
   const messages = [{ role: 'system', content: instructions }];
   for (const turn of project?.turns.slice(-6) || []) {
-    messages.push({ role: 'user', content: turn.prompt }, { role: 'assistant', content: turn.reply });
+    const asked = turn.questions ? `\n\`\`\`questions\n${JSON.stringify(turn.questions)}\n\`\`\`` : '';
+    messages.push({ role: 'user', content: turn.prompt }, { role: 'assistant', content: turn.reply + asked });
   }
   const base = project?.versions.find(v => v.version === project.current);
   messages.push({ role: 'user', content: base

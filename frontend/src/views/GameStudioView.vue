@@ -42,11 +42,15 @@
           <template v-for="(turn, i) in project?.turns" :key="i">
             <p class="question">{{ turn.prompt }}</p>
             <p class="reply">{{ turn.reply }}</p>
+            <!-- Only the latest questions, asked about the version now selected, can be answered. -->
+            <StudioQuestions v-if="turn.questions && i === project!.turns.length - 1 && turn.base === project!.current"
+              :key="`${project!.id}:${i}`" :questions="turn.questions" :disabled="busy" @answer="answer" />
+            <ol v-else-if="turn.questions" class="asked"><li v-for="q in turn.questions" :key="q.question">{{ q.question }}</li></ol>
             <button v-if="turn.version" class="version" :disabled="busy || current?.version === turn.version"
               @click="checkout(turn.version)">v{{ turn.version }} · {{ turn.version === current?.version ? tr('当前版本', 'Current') : tr('恢复这版', 'Restore') }}</button>
           </template>
           <template v-if="generating">
-            <p class="question">{{ draft }}</p>
+            <p class="question">{{ pending }}</p>
             <p class="reply"><el-icon class="is-loading"><Loading /></el-icon> {{ tr('正在生成…', 'Generating…') }}</p>
           </template>
           <p v-if="error" role="alert">{{ error }}</p>
@@ -58,7 +62,7 @@
           <div>
             <button class="model" :disabled="busy || player?.isLive()" @click="configure">{{ config.model || tr('配置 API', 'Set up API') }}</button>
             <el-button v-if="generating" :icon="VideoPause" @click="cancel">{{ tr('取消', 'Cancel') }}</el-button>
-            <el-button v-else type="primary" :disabled="busy || !draft.trim()" :icon="Promotion" @click="send">{{ tr('发送', 'Send') }}</el-button>
+            <el-button v-else type="primary" :disabled="busy || !draft.trim()" :icon="Promotion" @click="send()">{{ tr('发送', 'Send') }}</el-button>
           </div>
         </div>
       </section>
@@ -116,6 +120,7 @@ import { ArrowLeft, ChatLineRound, Check, Delete, Download, Loading, MoreFilled,
 import { call, type Config, type Project, type Summary } from '../game-studio/api'
 import StudioPlayer from '../game-studio/StudioPlayer.vue'
 import StudioLog from '../game-studio/StudioLog.vue'
+import StudioQuestions from '../game-studio/StudioQuestions.vue'
 import sample from '../game-studio/reaction.html?raw'
 
 const { locale, t } = useI18n()
@@ -128,7 +133,7 @@ const player = ref<InstanceType<typeof StudioPlayer>>()
 const settings = ref(false), busy = ref(false), generating = ref(false)
 const config = ref<Config>({ baseUrl: '', model: '', hasKey: false })
 const form = ref({ baseUrl: '', model: '', key: '' })
-const draft = ref(''), error = ref(''), formError = ref('')
+const draft = ref(''), pending = ref(''), error = ref(''), formError = ref('')
 const history = ref<HTMLElement>(), picker = ref<HTMLInputElement>(), composer = ref<HTMLTextAreaElement>()
 const ideas = computed(() => current.value ? [
   tr('改成十轮，每轮时间逐渐缩短', 'Make it ten rounds, gradually faster'),
@@ -224,16 +229,23 @@ async function fileAction(action: string) {
 function keyDown(event: KeyboardEvent) {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void send() }
 }
-function send() {
-  if (!draft.value.trim() || busy.value) return
+// The draft is cleared only once its text was sent successfully. Cancel or failure keeps it.
+function send(prompt = draft.value.trim(), clearsDraft = true) {
+  if (!prompt || busy.value) return
   if (!config.value.model) return configure()
+  const sent = draft.value
   return run(async () => {
     generating.value = true
+    pending.value = prompt
     void scroll()
-    project.value = await call<Project>('chat', { prompt: draft.value, id: project.value?.id })
-    draft.value = ''
+    project.value = await call<Project>('chat', { prompt, id: project.value?.id })
+    if (clearsDraft && draft.value === sent) draft.value = ''
     await refresh()
   })
+}
+function answer(prompt: string) {
+  const extra = draft.value.trim()
+  return send(extra ? `${prompt}\n${tr('补充：', 'Also: ')}${extra}` : prompt, !!extra)
 }
 async function cancel() {
   try { await call('cancel') } catch (e) { error.value = message(e) }
@@ -271,6 +283,7 @@ button { cursor:pointer; border:0; background:none; font:inherit; text-align:lef
 .history p { white-space:pre-wrap; overflow-wrap:anywhere; margin:0 0 10px }
 .history .question { margin:16px 0 12px auto; padding:9px 13px; border-radius:8px; background:var(--accent-glow); max-width:92%; width:fit-content }
 .version { font-size:13px }
+.asked { margin:0 0 10px; padding-left:20px; font-size:13px; color:var(--text-secondary) }
 .version:disabled { color:var(--text-muted); cursor:default }
 .composer { margin:14px; border:1px solid var(--border-strong); border-radius:8px; padding:12px }
 .composer:focus-within { border-color:var(--accent) }

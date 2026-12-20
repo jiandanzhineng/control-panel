@@ -68,6 +68,35 @@ test('supports clarifying questions, protects the current version on invalid out
   await expect(store('chat', { id, prompt: 'fail' })).rejects.toThrow();
   expect(await store('get', { id })).toEqual(ready);
 });
+test('clarifying questions are parsed, saved and sent back to the model as context', async () => {
+  await store('configure', config);
+  const asked = '你想做节奏游戏。\n```questions\n[{"question":"玩多久？","options":["3 分钟","1 分钟","3 分钟",""]},{"question":"","options":["x"]}]\n```';
+  completion.mockResolvedValueOnce(asked);
+  const { id, current, turns } = await store('chat', { prompt: '节奏游戏' });
+  expect(current).toBe(0);
+  expect(turns[0]).toMatchObject({ reply: '你想做节奏游戏。', questions: [{ question: '玩多久？', options: ['3 分钟', '1 分钟'] }] });
+  expect(completion.mock.calls[0][2][0].content).toContain('```questions');
+  const built = await store('chat', { id, prompt: '我的回答：\n1. 玩多久？ 3 分钟' });
+  expect(built.current).toBe(1);
+  expect(completion.mock.calls[1][2][2].content).toContain('"question":"玩多久？"');
+  expect(() => parseReply('```questions\nnot json\n```')).toThrow('提问格式');
+  expect(parseReply(`${asked}\n\`\`\`html\n${example}\n\`\`\``).game.title).toBe('绿灯挑战');
+});
+
+test('reply parsing prefers a complete game and tolerates sloppy question blocks', () => {
+  const q = (rows, before = '', after = '') => `${before}\`\`\`questions\n${JSON.stringify(rows)}\n\`\`\`${after}`;
+  const html = `\`\`\`html\n${example}\n\`\`\``;
+  expect(parseReply(q([{ question: '要不要 <html> 风格？', options: ['要', '不要'] }])).questions).toHaveLength(1);
+  const sample = example.replace('<body>', '<body><pre>```questions\n[]\n```</pre>');
+  expect(parseReply(`\`\`\`html\n${sample}\n\`\`\``).game.html).toContain('```questions');
+  expect(parseReply(`\`\`\`questions[{"question":"x"}]\n${html}`).game.title).toBe('绿灯挑战');
+  expect(parseReply(`\`\`\`questions\n[1,\n${html}`).game.title).toBe('绿灯挑战');
+  expect(parseReply('```questions [{"question":"多久？","options":["1","2"]}]```').questions).toHaveLength(1);
+  expect(() => parseReply(q([{ question: '多久？', options: ['一分钟', '一分钟', ''] }]))).toThrow('提问格式');
+  expect(() => parseReply('<html><body>半截')).toThrow();
+  expect(parseReply('多少轮？').reply).toBe('多少轮？');
+});
+
 test('cancel and concurrent edits cannot overwrite an existing version', async () => {
   await store('configure', config);
   let release;
