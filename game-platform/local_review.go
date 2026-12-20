@@ -41,6 +41,8 @@ type reviewRequest struct {
 	Note     string `json:"note"`
 	Archive  []byte `json:"archive"`
 	Apply    bool   `json:"apply"`
+	// NewOfficial lets stage claim an entirely unused ID as a new official game.
+	NewOfficial bool `json:"newOfficial"`
 }
 
 // Include the actor, metadata and monotonic resubmission timestamp, but return only the digest.
@@ -151,6 +153,9 @@ func (a *App) runReview(ctx context.Context, req reviewRequest) (any, error) {
 		}
 		return a.stageOfficial(ctx, req)
 	}
+	if req.NewOfficial {
+		return nil, errors.New("newOfficial only applies to stage")
+	}
 	if !submissionIDPattern.MatchString(req.ID) || len(req.Archive) > 0 {
 		return nil, errors.New("invalid submission request")
 	}
@@ -222,7 +227,7 @@ func (a *App) runReview(ctx context.Context, req reviewRequest) (any, error) {
 	return reviewSummary(updated), nil
 }
 
-// Staging cannot claim new IDs or update a community-owned game.
+// Staging never updates a community-owned game; new IDs need an explicit newOfficial.
 func (a *App) stageOfficial(ctx context.Context, req reviewRequest) (any, error) {
 	game, err := prepareGameArchive(req.Archive, a.config)
 	if err != nil {
@@ -237,7 +242,14 @@ func (a *App) stageOfficial(ctx context.Context, req reviewRequest) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	if !owner.Official {
+	if req.NewOfficial {
+		if owner.exists() {
+			return nil, errors.New("game ID already exists; stage without newOfficial")
+		}
+		if err := a.requireUnclaimedGameID(ctx, game.ID); err != nil {
+			return nil, err
+		}
+	} else if !owner.Official {
 		return nil, errors.New("only existing, unassigned official IDs can be staged")
 	}
 	if err := requireHigherVersion(game.Version, owner); err != nil {
@@ -269,6 +281,51 @@ func (a *App) stageOfficial(ctx context.Context, req reviewRequest) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("review staged id=%s game=%s version=%s sha=%s", id, game.ID, game.Version, req.SHA256)
+	log.Printf("review staged id=%s game=%s version=%s sha=%s new=%t", id, game.ID, game.Version, req.SHA256, req.NewOfficial)
 	return map[string]string{"id": id, "status": "pending", "sha256": req.SHA256}, nil
+}
+
+// A new official ID must not be in use by anyone else: no approval or partial
+// publication, and no other author's open ZIP submission declaring this ID.
+// Git submissions are not cloned here; publication still enforces ownership.
+func (a *App) requireUnclaimedGameID(ctx context.Context, gameID string) error {
+	var approvals int
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM publication_approvals WHERE game_id=?`, gameID).Scan(&approvals); err != nil {
+		return err
+	}
+	if approvals != 0 {
+		return errors.New("game ID has a recorded approval; check releases first")
+	}
+	rows, err := a.db.QueryContext(ctx, `SELECT id, status, zip_key FROM submissions
+		WHERE kind='zip' AND status IN ('draft','pending','changes_requested') AND author_id<>?`, reviewActor)
+	if err != nil {
+		return err
+	}
+	type openZip struct{ id, status, key string }
+	var open []openZip
+	for rows.Next() {
+		var item openZip
+		if err := rows.Scan(&item.id, &item.status, &item.key); err != nil {
+			rows.Close()
+			return err
+		}
+		open = append(open, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, item := range open {
+		source, err := a.store.Get(ctx, item.key, a.config.MaxUploadBytes)
+		if err != nil {
+			if item.status == "draft" {
+				continue // Not uploaded yet, so it declares no ID.
+			}
+			return fmt.Errorf("cannot verify open submission %s; review it first", item.id)
+		}
+		if game, err := prepareGameArchive(source, a.config); err == nil && game.ID == gameID {
+			return fmt.Errorf("game ID is claimed by open submission %s", item.id)
+		}
+	}
+	return nil
 }
