@@ -16,11 +16,16 @@
     </div>
     <div v-else-if="mockOnly" class="notice">{{ tr('电击仅模拟，不连接真实设备', 'Simulated electric feedback only. Hardware is off.') }}</div>
     <div class="stage">
-      <iframe v-if="mounted" :key="generation" ref="frame" sandbox="allow-scripts"
+      <div v-if="!live && !simulationReady" class="stopped">
+        <el-button v-if="catalogError" @click="loadModels">{{ tr('设备型号加载失败，重试', 'Retry loading device models') }}</el-button>
+        <span v-else>{{ tr('正在读取设备型号…', 'Loading device models…') }}</span>
+      </div>
+      <iframe v-else-if="mounted" :key="generation" ref="frame" sandbox="allow-scripts"
         :title="game.title" :srcdoc="source" referrerpolicy="no-referrer" @load="attach" />
       <div v-else class="stopped">{{ tr('试玩已停止', 'Preview stopped') }}</div>
-      <SimulationMonitor v-if="mounted && !live && game.devices.length" :roles="game.devices"
-        :values="values" :history="history" :label="label" @input="input" />
+      <SimulationMonitor v-if="mounted && !live && simulationReady && game.devices.length"
+        :devices="simulated" :models="models" :disabled="busy || switching || choosing"
+        :values="values" :history="history" :label="label" @input="input" @apply="applyModels" />
     </div>
     <div v-if="fault" role="alert" class="fault">{{ fault }}</div>
     <section v-if="live" class="dock">
@@ -63,7 +68,9 @@ import { useI18n } from 'vue-i18n'
 import { RefreshRight, SwitchButton } from '@element-plus/icons-vue'
 import { useActivePlay } from '../composables/useActivePlay'
 import { useRemoteSession } from '../composables/useRemoteSession'
+import { getDeviceTypeConfigs } from '../api/devices'
 import { call, type Device, type Snapshot, type Version } from './api'
+import { defaultMapping, groupDevices, modelList, preferenceKey, unitKey, type Mapping, type Model } from './simulation'
 import SimulationMonitor from './SimulationMonitor.vue'
 import bridge from './page-bridge.js?raw'
 
@@ -85,6 +92,43 @@ const devices = ref<Device[]>([]), binding = ref<Record<string,string>>({})
 const frame = ref<HTMLIFrameElement>()
 const values = ref<Record<string,number | null>>({})
 const history = ref<Record<string,{ count: number; value: number; time: string }>>({})
+const models = ref<Model[]>([]), mapping = ref<Mapping>({})
+const catalogError = ref(false)
+const simulated = computed(() => groupDevices(props.game.devices, models.value, mapping.value))
+const simulationReady = computed(() => simulated.value.reduce((sum, d) => sum + d.roles.length, 0) === props.game.devices.length)
+const storageKey = `studio:models:${props.projectId}:v${props.game.version}`
+function preferences(): Mapping {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey) || '{}')
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) return saved
+  } catch { /* Defaults remain usable without storage. */ }
+  return {}
+}
+async function loadModels() {
+  if (!props.game.devices.length) return
+  catalogError.value = false
+  try {
+    let catalog: Model[]
+    try { catalog = modelList(await getDeviceTypeConfigs()) } catch { catalog = [] }
+    if (props.game.devices.some(role => !catalog.some(m => m.capabilities.includes(role.capability))))
+      catalog = await call<Model[]>('models')
+    if (leaving) return
+    models.value = catalog
+    mapping.value = defaultMapping(props.game.devices, catalog, preferences())
+    catalogError.value = !simulationReady.value
+  } catch { catalogError.value = true }
+}
+function applyModels(next: Mapping) {
+  if (live.value || switching.value || choosing.value || session || props.busy) return
+  const saved = preferences()
+  for (const role of props.game.devices) {
+    saved[preferenceKey(role)] = next[role.id]!
+    saved[unitKey(role)] = next[unitKey(role)]!
+  }
+  mapping.value = defaultMapping(props.game.devices, models.value, saved)
+  try { localStorage.setItem(storageKey, JSON.stringify(saved)) } catch { /* Session only. */ }
+  restart()
+}
 const keyOf = (d: Device) => JSON.stringify([d.id, d.epoch])
 const selected = computed(() => props.game.devices.map(role => devices.value.find(d =>
   keyOf(d) === binding.value[role.id] && d.capabilities.includes(role.capability))))
@@ -111,16 +155,20 @@ function deviceEvent(event: string, id: string, value?: number) {
   const now = performance.now()
   if (capability !== 'buttonInput' && now - (lastTrace.get(key) ?? -Infinity) < 100) return
   lastTrace.set(key, now)
-  trace(event, { slot: i + 1, capability, value: live.value ? undefined : value })
+  trace(event, { slot: i + 1, capability, model: live.value ? undefined : mapping.value[id], value: live.value ? undefined : value })
 }
 function setValue(id: string, value: number) {
   values.value[id] = value
   port?.postMessage({ values: { [id]: value } })
 }
-function input(id: string, value: number) {
+function input(updates: Record<string, number>) {
   if (live.value || !mounted.value) return
-  setValue(id, value)
-  deviceEvent('device.input', id, value)
+  for (const [id, value] of Object.entries(updates)) {
+    if (values.value[id] === value) continue
+    values.value[id] = value
+    deviceEvent('device.input', id, value)
+  }
+  port?.postMessage({ values: updates })
 }
 function detach() {
   port?.close()
@@ -183,7 +231,7 @@ function attach() {
   }
   frame.value.contentWindow.postMessage('game-studio', '*', [port2])
   port1.postMessage({ values: { ...values.value } })
-  trace('game.ready', { count: props.game.devices.length })
+  trace('game.ready', { count: live.value ? new Set(Object.values(binding.value)).size : simulated.value.length })
 }
 async function release() {
   clearTimeout(timer)
@@ -275,6 +323,7 @@ onBeforeUnmount(() => {
   void release().catch(() => {})
 })
 restart()
+void loadModels()
 defineExpose({ stop, isLive: () => live.value || switching.value || choosing.value || !!session })
 </script>
 

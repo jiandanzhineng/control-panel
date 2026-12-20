@@ -1,6 +1,7 @@
 const { createStore } = require('./store');
 const { createDevices } = require('./devices');
 const { createDiagnostics } = require('./diagnostics');
+const { getDeviceTypeName, getTypeCapabilityMap } = require('../../backend/devices/registry');
 
 function trusted(event, win, method) {
   const frame = event.senderFrame;
@@ -21,6 +22,8 @@ module.exports = function register({ electron, getWindow, hardware, directory, s
     try {
       if (!trusted(event, getWindow(), method)) throw new Error('请在本机游戏工坊操作');
       if (method === 'diagnostics') return { value: await recent() };
+      if (method === 'models') return { value: Object.entries(getTypeCapabilityMap())
+        .map(([type, capabilities]) => ({ type, name: getDeviceTypeName(type), capabilities })) };
       if (method === 'trace') {
         if (/^(game\.(ready|error)|device\.)/.test(data.event)) record(data.event, data);
         return {};

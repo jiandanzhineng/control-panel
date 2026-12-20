@@ -53,11 +53,11 @@
         else waiter?.done({ ok: true })
         return
       }
-      for (const [id, value] of Object.entries(data.values)) {
-        const changed = values.has(id) && value !== values.get(id)
-        values.set(id, value)
-        if (changed && value !== null) listeners.get(id)?.forEach(fn => fn(value))
-      }
+      // Apply a device's whole sample before notifying any of its role listeners.
+      const sample = Object.entries(data.values)
+      const changes = sample.filter(([id, value]) => values.has(id) && value !== values.get(id) && value !== null)
+      for (const [id, value] of sample) values.set(id, value)
+      for (const [id, value] of changes) listeners.get(id)?.forEach(fn => fn(value))
       resolve()
     }
   })

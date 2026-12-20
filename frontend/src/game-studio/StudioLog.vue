@@ -28,7 +28,7 @@ defineProps<{ disabled?: boolean }>()
 type Entry = {
   at: string; event: string; project?: string; trace?: string; mode?: string; capability?: string; reason?: string
   version?: number; base?: number; ms?: number; status?: number; chars?: number; slot?: number
-  count?: number; line?: number; column?: number; value?: number
+  count?: number; line?: number; column?: number; value?: number; model?: string
 }
 const { locale } = useI18n()
 const tr = (zh: string, en: string) => locale.value === 'en' ? en : zh
@@ -53,7 +53,7 @@ function details(row: Entry) {
     row.mode && (row.mode === 'mock' ? tr('模拟', 'Sim') : tr('真机', 'Live')),
     row.status && `HTTP ${row.status}`, row.ms != null && `${row.ms} ms`,
     row.chars != null && `${row.chars} ${tr('字符', 'chars')}`, row.line && `L${row.line}:${row.column || 0}`,
-    row.count != null && `${row.count} ${tr('个设备', 'devices')}`, row.slot && `#${row.slot}`, row.capability,
+    row.count != null && `${row.count} ${tr('个设备', 'devices')}`, row.model, row.slot && `#${row.slot}`, row.capability,
     row.value != null && `= ${row.value}`,
   ].filter(Boolean).join(' · ')
 }

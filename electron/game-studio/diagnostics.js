@@ -1,6 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { capabilities } = require('./game');
+const { isValidDeviceType, hasCapability } = require('../../backend/devices/registry');
 
 const events = new Set([
   'chat.begin', 'chat.http', 'chat.reply', 'chat.saved', 'chat.failed', 'chat.cancelled',
@@ -26,6 +27,8 @@ function entry(event, data) {
     if (Number.isSafeInteger(data[key]) && data[key] >= 0) row[key] = data[key];
   }
   if (row.mode === 'mock' && Number.isFinite(data.value)) row.value = data.value;
+  if (row.mode === 'mock' && row.capability && isValidDeviceType(data.model) && hasCapability(data.model, row.capability))
+    row.model = data.model;
   return row;
 }
 

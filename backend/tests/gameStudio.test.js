@@ -90,6 +90,25 @@ test('validates device contract, script syntax and offline resources without exe
     expect(() => checkGame(example.replace(from, to))).toThrow();
 });
 
+test('the prompt and manifest use registered models; invalid model/capability pairs are rejected', async () => {
+  const html = example.replace('"motor","capabilities"', '"motor","model":"cunzhi01","capabilities"');
+  expect(checkGame(html).devices[1].model).toBe('CUNZHI01');
+  expect(() => checkGame(html.replace('cunzhi01', 'unknown'))).toThrow('型号');
+  expect(() => checkGame(html.replace('cunzhi01', 'HRM'))).toThrow('型号');
+  await store('configure', config);
+  await store('chat', { prompt: 'play' });
+  expect(completion.mock.calls[0][2][0].content).toContain('"CUNZHI01":["sphincterPressure","tiptoePressure","strength","shock"]');
+  const old = html.replace('cunzhi01', 'TD01').replace('绿灯挑战', '电击');
+  expect(convertLegacyFeedback(old).devices[1]).toEqual({ id: 'motor', capability: 'shock' });
+});
+
+test('logs only known compatible simulation models and no hardware identifiers', async () => {
+  const log = createDiagnostics(dir);
+  for (const [mode, model] of [['mock', 'CUNZHI01'], ['mock', 'QTZ'], ['mock', config.key], ['live', 'CUNZHI01']])
+    log.record('device.output', { mode, model, capability: 'shock' });
+  expect((await log.recent()).map(row => row.model)).toEqual([undefined, undefined, undefined, 'CUNZHI01']);
+});
+
 test('legacy electric feedback is saved offline in a separate version, with the same input and no motor output', async () => {
   const html = example.replaceAll('绿灯挑战', '电击挑战');
   const { id } = await store('import', { html });

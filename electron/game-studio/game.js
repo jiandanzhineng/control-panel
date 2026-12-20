@@ -1,11 +1,15 @@
 const { Script } = require('node:vm');
 const { parse } = require('acorn');
+const { getTypeCapabilityMap } = require('../../backend/devices/registry');
 
 const inputs = {
   buttonInput: 'button0', heartRate: 'heart_rate', sphincterPressure: 'pressure',
   tiptoePressure: 'pressure1', distance: 'distance', weight: 'weight',
 };
 const capabilities = [...Object.keys(inputs), 'strength', 'shock'];
+const modelCapabilities = Object.fromEntries(Object.entries(getTypeCapabilityMap())
+  .map(([type, supported]) => [type, supported.filter(cap => capabilities.includes(cap))])
+  .filter(([, supported]) => supported.length));
 const MAX_HTML = 256 * 1024;
 
 const instructions = `你是硅基之下游戏工坊的游戏开发者。按用户当前要求制作可反复玩的完整游戏。
@@ -14,6 +18,8 @@ const instructions = `你是硅基之下游戏工坊的游戏开发者。按用�
 输出 <!doctype html> 到 </html> 的单文件页面，包含内联 CSS、普通内联 JS、响应式布局、计分、开始和重玩。
 必须在 head 内含清单，例如 <script id="game-manifest" type="application/json">{"title":"节奏挑战","devices":[{"id":"key","capabilities":["buttonInput"]},{"id":"motor","capabilities":["strength"]}]}</script>。
 纯屏幕游戏 devices 为 []。仅声明需要的角色，最多 8 个，每个 id 为唯一英文标识符，每角色只有一种能力。
+用户指定型号时在相应角色加 model 字段，如 {"id":"pressure","model":"CUNZHI01","capabilities":["sphincterPressure"]}。同一设备的不同功能用相同型号、不同 id。未指定型号时可省略 model。
+工坊支持的型号和对应能力：${JSON.stringify(modelCapabilities)}。不要虚构型号或功能，屏幕按钮不需要设备。CUNZHI01 不支持 buttonInput。
 全局已注入 DeviceAPI，不要导入任何脚本。const d=DeviceAPI.device("key"); await DeviceAPI.ready;
 传感器用 d.onValue("buttonInput", value=>{}) 监听数值变化，或 await d.readValue("buttonInput") 取当前数值（可能 null）。
 输入支持 buttonInput(0松开/1按下)、heartRate(bpm)、sphincterPressure(kPa)、tiptoePressure(kPa)、distance(mm)、weight(g)。
@@ -48,7 +54,9 @@ function checkGame(html) {
     if (typeof id !== 'string' || !/^[a-z][\w-]{0,39}$/i.test(id) || id in Object.prototype || ids.has(id)
       || !Array.isArray(caps) || caps.length !== 1 || !capabilities.includes(caps[0])) throw new Error('游戏包含重复角色或不支持的设备能力');
     ids.add(id);
-    return { id, capability: caps[0] };
+    const model = typeof row.model === 'string' ? row.model.trim().toUpperCase() : '';
+    if (row.model != null && !modelCapabilities[model]?.includes(caps[0])) throw new Error('游戏设备型号不存在或不支持所选功能');
+    return { id, capability: caps[0], ...(model && { model }) };
   });
   return { html, title: manifest.title.trim(), devices };
 }
@@ -114,7 +122,9 @@ function convertLegacyFeedback(html) {
   const next = html.replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)/gi, (_, open, body, close) => {
     if (/\bid\s*=\s*["']game-manifest["']/i.test(open)) {
       const manifest = JSON.parse(body);
-      manifest.devices.find(d => d.id === outputs[0].id).capabilities = ['shock'];
+      const role = manifest.devices.find(d => d.id === outputs[0].id);
+      role.capabilities = ['shock'];
+      if (role.model && !modelCapabilities[outputs[0].model]?.includes('shock')) delete role.model;
       return open + JSON.stringify(manifest).replace(/</g, '\\u003c') + close;
     }
     const script = rewriteMotorCalls(body, outputs[0].id);

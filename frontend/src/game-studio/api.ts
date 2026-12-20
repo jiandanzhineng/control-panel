@@ -1,4 +1,4 @@
-export interface Role { id: string; capability: string }
+export interface Role { id: string; capability: string; model?: string }
 export interface Version {
   title: string
   devices: Role[]
