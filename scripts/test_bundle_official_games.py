@@ -1,7 +1,6 @@
 import hashlib
 import io
 import json
-import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,13 +10,6 @@ from bundle_official_games import prepare, safe_name, version
 
 
 class BundleTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        temp = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(temp.cleanup)
-        cls.key = Path(temp.name) / "testkey"
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(cls.key)], check=True)
-
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -25,25 +17,17 @@ class BundleTests(unittest.TestCase):
         self.games = self.root / "backend/games"
         self.games.mkdir(parents=True)
         (self.root / "scripts").mkdir()
-        (self.root / "scripts/official-game-signers").write_text(
-            "release " + self.key.with_suffix(".pub").read_text(), encoding="utf-8")
         self.entries = []
         self.packages = {}
         self.requested = []
 
-    def add(self, gid, version="1.0.1", *, manifest_fields=None, extra=None, html="", sign=True, **fields):
+    def add(self, gid, version="1.0.1", *, manifest_fields=None, extra=None, html="", **fields):
         meta = {"id": gid, "version": version, **(manifest_fields or {})}
         files = {
             "index.html": f'<script id="game-manifest">{json.dumps(meta)}</script>{html}'.encode(),
             "audio/sound.wav": b"sound",
             **(extra or {}),
         }
-        if sign:
-            inventory = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
-            files["release.sig"] = subprocess.run(
-                ["ssh-keygen", "-Y", "sign", "-n", "undersilicon-game-v1", "-f", str(self.key)],
-                input=json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode(),
-                capture_output=True, check=True).stdout
         data = io.BytesIO()
         with ZipFile(data, "w") as archive:
             for key, value in files.items():
@@ -191,28 +175,19 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             self.bundle()
 
-    def test_auto_rejects_unsigned_and_forged_inventory(self):
-        self.add("demo", sign=False)
-        with self.assertRaisesRegex(ValueError, "signature"):
-            self.bundle()
-        self.entries.clear()
-        self.add("demo")
-        with ZipFile(io.BytesIO(self.packages["packages/demo.zip"])) as z:
-            signature = z.read("release.sig")
-        self.entries.clear()
-        self.add("demo", sign=False, extra={"other.js": b"modified", "release.sig": signature})
-        with self.assertRaisesRegex(ValueError, "signature"):
+    def test_auto_accepts_unsigned_official_release(self):
+        # Approval and publication on the game site is the only trust requirement.
+        self.add("rc-car", "1.0.3")
+        self.add("demo", extra={"release.sig": b"ignored"})
+        self.assertEqual(self.bundle(), ["rc-car", "demo"])
+        self.assertEqual((self.games / "demo/release.sig").read_bytes(), b"ignored")
+
+    def test_auto_rejects_member_outside_published_inventory(self):
+        row = self.add("demo", extra={"other.js": b"modified"})
+        row["files"] = [f for f in row["files"] if f["path"] != "other.js"]
+        with self.assertRaisesRegex(ValueError, "Unexpected file"):
             self.bundle()
         self.assertFalse((self.games / "demo").exists())
-
-    def test_legacy_allowance_never_trusts_a_name_or_version_alone(self):
-        self.add("rc-car", "1.0.3", sign=False)
-        with self.assertRaisesRegex(ValueError, "historical release digest"):
-            self.bundle()
-        self.entries.clear()
-        self.add("rc-car", "1.0.4", sign=False)
-        with self.assertRaisesRegex(ValueError, "signature"):
-            self.bundle()
 
     def test_legacy_renderer_is_baseline_not_upgrade_target(self):
         old = self.root / "play-registry/games/surge-edging/index.html"

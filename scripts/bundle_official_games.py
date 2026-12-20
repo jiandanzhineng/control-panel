@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import subprocess
 import tempfile
 from urllib.request import HTTPRedirectHandler, build_opener
 from zipfile import ZipFile
@@ -22,10 +21,6 @@ VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?")
 SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?")
 MANIFEST = re.compile(r"""<script[^>]*\bid\s*=\s*["']game-manifest["'][^>]*>(.*?)</script>""", re.I | re.S)
 RESERVED = {"cores", "cache", "proxy", "node_modules", "manifest_index"}
-# Published before package signing. All 37 files matched control-panel@7bfc9ec.
-LEGACY_DIGESTS = {
-    ("rc-car", "1.0.3"): "3231ed324198a8448adfe94940f6eed30d332dafe9a55108747962e321186dd6",
-}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -118,24 +113,6 @@ def unpack(row, read):
     return content
 
 
-def verify_release(files, signers):
-    signature = files.get("release.sig")
-    if not signature or len(signature) > 4096:
-        raise ValueError("Missing or invalid official release signature")
-    inventory = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()
-                 if name != "release.sig"}
-    message = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode("ascii")
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "release.sig"
-        path.write_bytes(signature)
-        result = subprocess.run(
-            ["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "release",
-             "-n", "undersilicon-game-v1", "-s", str(path)],
-            input=message, capture_output=True, timeout=15)
-        if result.returncode:
-            raise ValueError("Invalid official release signature")
-
-
 def prepare(root, client_version, apply=False, read=fetch, *, lock=False, snapshot=None):
     mobile = (root / "pubspec.yaml").is_file()
     games = root / ("assets/games" if mobile else "backend/games")
@@ -189,11 +166,6 @@ def prepare(root, client_version, apply=False, read=fetch, *, lock=False, snapsh
         needs_core = gid in ("pressure-edging-v2", "surge-edging") or local.get("runtime") == "host"
         if needs_core and actual.get("runtime") != "host":
             raise ValueError(f"{gid}: missing matching client core")
-        legacy = LEGACY_DIGESTS.get((gid, row["version"]))
-        if legacy and legacy != pin["sha256"]:
-            raise ValueError(f"{gid}: historical release digest changed")
-        if not legacy and (snapshot is not None or not (apply or lock)):
-            verify_release(files, root / "scripts/official-game-signers")
         selected[gid] = (directory, files)
         print(f"Verified {gid} {row['version']} {row['packageSha256']}")
     print(f"Registry {hashlib.sha256(raw).hexdigest()}: {len(seen)} official, {len(selected)} new/upgraded")
