@@ -108,7 +108,8 @@ class GameCoreResolver {
         continue;
       }
       if (!pkg) continue;
-      const row = this._rowFromManifest(pkg.manifest, 'package', game.folder || '');
+      // 来源跟随包位置：随客户端内置的包是 builtin，前端远程身份比对依赖它
+      const row = this._rowFromManifest(pkg.manifest, pkg.source, game.folder || '');
       if (row) rows.push({ ...row, ...(game.release && { release: game.release }),
         ...(game.release?.packageSha256 && { packageSha256: game.release.packageSha256 }) });
     }

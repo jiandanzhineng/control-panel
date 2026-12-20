@@ -192,14 +192,14 @@ describe('包内宿主核心', () => {
     expect(resolved.dir).toBe(path.join(gameRoot, 'local-pkg'));
   });
 
-  test('listHostGames 只列出已安装的托管包，缓存包 source 为 package', () => {
+  test('listHostGames 只列出已安装的托管包，内置包 source 为 builtin、缓存包为 package', () => {
     const local = pkgGame({ id: 'local-pkg', extra: { params: [{ key: 'duration', default: 5 }] } });
     local.cached = false;
     const { resolver } = makeResolver({ packages: [pkgGame(), local] });
     const rows = resolver.listHostGames();
     expect(rows.map((row) => row.id).sort()).toEqual(['local-pkg', 'pkg-game']);
     const builtin = rows.find((row) => row.id === 'local-pkg');
-    expect(builtin.source).toBe('package');
+    expect(builtin.source).toBe('builtin');
     expect(builtin.runtimeMode).toBe('host');
     expect(builtin.params).toEqual([{ key: 'duration', default: 5 }]);
     const pkg = rows.find((row) => row.id === 'pkg-game');

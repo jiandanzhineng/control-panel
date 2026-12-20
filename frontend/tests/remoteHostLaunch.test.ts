@@ -67,3 +67,11 @@ test('mobile rows use version for builtins and require matching package digests 
   assert.equal(matchesRemoteRelease(cache, sessionRemoteRelease('demo', { games: [pkg], snapshot: {} })!), true)
   assert.equal(sessionRemoteRelease('missing', { games: [pkg], snapshot: {} }), undefined)
 })
+
+test('PC 对 PC：被控端内置托管包的行带 builtin 来源和发行身份时可以开局', () => {
+  const version = '2.2.7'
+  const builtin = { kind: 'builtin', version } as const
+  const pcRow = { id: 'pressure-edging-v2', runtimeMode: 'host', version, source: 'builtin', release: builtin }
+  assert.equal(matchesRemoteRelease(builtin, pcRow), true)
+  assert.equal(matchesRemoteRelease(builtin, { ...pcRow, source: 'package' }), false)
+})
