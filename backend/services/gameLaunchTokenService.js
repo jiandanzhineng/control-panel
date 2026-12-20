@@ -16,7 +16,8 @@ function prune(now = Date.now()) {
 }
 
 /** 按游戏 id 签发一次令牌；id 不合法（如外部游戏的稳定 id）返回 null。 */
-function issue(gameId, { agentClientId = null } = {}) {
+// room：联机房间身份 { gameId, gameVersion, gamePath }，仅受信且声明 room 权限的游戏有（见 roomGameTrust）。
+function issue(gameId, { agentClientId = null, room = null } = {}) {
   const id = typeof gameId === 'string' ? gameId : '';
   if (!GAME_ID_RE.test(id)) return null;
   const token = crypto.randomBytes(24).toString('base64url');
@@ -25,6 +26,7 @@ function issue(gameId, { agentClientId = null } = {}) {
   tokens.set(token, {
     gameId: id,
     agentClientId: typeof agentClientId === 'string' && agentClientId ? agentClientId : null,
+    room: room && room.gameId === id ? { ...room } : null,
     expiresAt: now + TOKEN_TTL_MS,
   });
   return token;
@@ -47,6 +49,12 @@ function resolve(token) {
   return resolveEntry(token)?.gameId || null;
 }
 
+/** 仍有效、带房间身份的令牌条目（room-sdk.js 按游戏页目录放行时用）。 */
+function liveRoomEntries() {
+  prune();
+  return Array.from(tokens.values()).filter((entry) => entry.room);
+}
+
 function _resetForTests() {
   tokens = new Map();
 }
@@ -55,6 +63,7 @@ module.exports = {
   issue,
   resolve,
   resolveEntry,
+  liveRoomEntries,
   _resetForTests,
   GAME_ID_RE,
   TOKEN_TTL_MS,

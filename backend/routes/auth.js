@@ -88,9 +88,16 @@ router.post('/login', async (req, res) => {
   }
 });
 
+// 退出登录前先离开联机房间：等账号 token 被撤销后就离不开了（最多等 3 秒，不挡退出）。
+function leaveRoomsBeforeLogout() {
+  const leaving = require('../services/roomGameService').leaveAll('logout').catch(() => {});
+  return Promise.race([leaving, new Promise((resolve) => setTimeout(resolve, 3000).unref?.())]);
+}
+
 router.post('/logout', async (req, res) => {
   const token = requireToken(req, res);
   if (!token) return;
+  await leaveRoomsBeforeLogout();
   try {
     await accountService.logout(token);
     res.status(204).end();

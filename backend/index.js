@@ -22,6 +22,8 @@ const serialConnectionService = require('./services/serialConnectionService');
 const remoteProjectionService = require('./services/remoteProjectionService');
 const remoteGameService = require('./services/remoteGameService');
 const remoteSessionService = require('./services/remoteSessionService');
+const roomGameService = require('./services/roomGameService');
+const roomBridgeService = require('./services/roomBridgeService');
 const { remoteSessionFilter } = require('./middleware/remoteSessionFilter');
 const { agentRequestFilter } = require('./middleware/agentRequestFilter');
 const gameHostService = require('./game-runtime/gameHostService');
@@ -193,6 +195,8 @@ function shutdownBackend(reason = 'backend-shutdown', {
     await localAppProcessService.stopAll().catch(() => ({ ok: false }));
     await remoteSessionService.shutdown();
     await remoteGameService.shutdown();
+    // 联机游戏房间：客户端退出即离开（房主即关房），停心跳、断 MQTT
+    await roomGameService.shutdown().catch(() => {});
     await gameHostService.shutdown();
     await remoteProjectionService.shutdown();
     voiceTriggerWs.closeAll();
@@ -230,6 +234,8 @@ function requireInternalBridgeAccess(req, res, next) {
   res.status(403).json({ error: 'Bridge script access denied' });
 }
 
+// 联机房间脚本单独把关（开发放行的外部来源拿不到），必须在通用 /bridge-api 静态目录之前
+app.get('/bridge-api/room-sdk.js', roomBridgeService.serveRoomSdk);
 // Static: bridge script and game files
 app.use('/bridge-api', requireInternalBridgeAccess, express.static(path.join(__dirname, 'public')));
 // 第三方游戏前缀反向代理（须在静态 /games 之前，避免被 static 捕获）
@@ -290,6 +296,9 @@ app.use((err, req, res, next) => {
 
 const server = http.createServer(app);
 bridgeService.init(server);
+// 联机游戏房间通道 /bridge/room（与 /bridge 共用 upgrade 分发）
+roomBridgeService.init(server, roomGameService);
+roomGameService.attachLifecycle(roomGameService);
 // 「语音开始」WS 与 /bridge 共用同一 server：各自 noServer，在 upgrade 里按路径分发
 voiceTriggerWs.init(server);
 server.on('listening', () => {
