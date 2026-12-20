@@ -15,7 +15,10 @@
         <template #dropdown>
           <el-dropdown-menu>
             <el-dropdown-item :icon="Upload" command="import">{{ tr('导入游戏', 'Import game') }}</el-dropdown-item>
-            <el-dropdown-item :icon="Download" command="export" :disabled="!current">{{ tr('导出当前版本', 'Export version') }}</el-dropdown-item>
+            <el-dropdown-item :icon="Box" command="package" :disabled="!current || !official">
+              {{ tr('导出游戏包（ZIP）', 'Export game package (ZIP)') }}
+            </el-dropdown-item>
+            <el-dropdown-item :icon="Download" command="export" :disabled="!current">{{ tr('导出工坊存档', 'Export studio archive') }}</el-dropdown-item>
             <el-dropdown-item :icon="Delete" divided command="delete" :disabled="!project">{{ tr('删除作品', 'Delete game') }}</el-dropdown-item>
           </el-dropdown-menu>
         </template>
@@ -73,6 +76,8 @@
             <el-option v-for="v in project?.versions.slice().reverse()" :key="v.version"
               :value="v.version" :label="`v${v.version} · ${v.title}`" />
           </el-select>
+          <el-button type="primary" plain :icon="Promotion" :disabled="busy || !official"
+            :title="official ? '' : legacyHint" @click="publishing = true">{{ tr('发布', 'Publish') }}</el-button>
         </div>
         <StudioPlayer v-if="current && project" :key="`${project.id}:${current.version}`" ref="player"
           :game="current" :project-id="project.id" :busy="busy" />
@@ -86,6 +91,8 @@
         </div>
       </section>
     </main>
+    <StudioPublish v-if="project && current" :open="publishing" :project="project" :game="current"
+      @close="publishing = false" @published="published" />
     <el-dialog v-model="settings" :title="tr('模型设置', 'Model settings')" width="min(470px,94vw)"
       append-to-body :close-on-click-modal="false" @closed="form.key = ''">
       <el-form label-position="top" @submit.prevent>
@@ -115,12 +122,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
-import { ElMessageBox } from 'element-plus'
-import { ArrowLeft, ChatLineRound, Check, Delete, Download, Loading, MoreFilled, Plus, Promotion, Setting, TopRight, Upload, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { ArrowLeft, Box, ChatLineRound, Check, Delete, Download, Loading, MoreFilled, Plus, Promotion, Setting, TopRight, Upload, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import { call, type Config, type Project, type Summary } from '../game-studio/api'
 import StudioPlayer from '../game-studio/StudioPlayer.vue'
 import StudioLog from '../game-studio/StudioLog.vue'
 import StudioQuestions from '../game-studio/StudioQuestions.vue'
+import StudioPublish from '../game-studio/StudioPublish.vue'
+import { isOfficial } from '../game-studio/official'
 import sample from '../game-studio/reaction.html?raw'
 
 const { locale, t } = useI18n()
@@ -130,6 +139,9 @@ const library = ref<Summary[]>([])
 const project = ref<Project>()
 const current = computed(() => project.value?.versions.find(v => v.version === project.value?.current))
 const player = ref<InstanceType<typeof StudioPlayer>>()
+const official = computed(() => !!current.value && isOfficial(current.value))
+const publishing = ref(false)
+const legacyHint = computed(() => tr('这版用的是旧接口，请让 AI 更新到新接口后再发布', 'This version uses the old API. Ask the AI to update it before publishing.'))
 const settings = ref(false), busy = ref(false), generating = ref(false)
 const config = ref<Config>({ baseUrl: '', model: '', hasKey: false })
 const form = ref({ baseUrl: '', model: '', key: '' })
@@ -204,8 +216,21 @@ async function importFile() {
     await importGame(game.html)
   } catch { error.value = tr('无效的游戏文件', 'Invalid game file') }
 }
+function published(next: Project) {
+  if (project.value?.id === next.id) project.value = next
+}
 async function fileAction(action: string) {
   if (action === 'import') return picker.value?.click()
+  if (action === 'package' && current.value && project.value) {
+    if (!official.value) { error.value = legacyHint.value; return }
+    const { id } = project.value
+    const version = current.value.version
+    return run(async () => {
+      const result = await call<{ project: Project; saved: boolean }>('export', { id, version })
+      if (project.value?.id === id) project.value = result.project
+      if (result.saved) ElMessage.success(tr('游戏包已导出', 'Game package exported'))
+    })
+  }
   if (action === 'export' && current.value) {
     const data = JSON.stringify({ format: 'undersilicon.game.v1', html: current.value.html })
     const link = document.createElement('a')

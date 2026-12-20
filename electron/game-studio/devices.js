@@ -1,8 +1,18 @@
 const { inputs } = require('./game');
 const { getDeviceType } = require('../../backend/devices/registry');
 
-// Game-requested hold time per output, in seconds. Shock channels are short by protocol.
+// Legacy studio games request a hold time per output, in seconds. Shock channels are short by protocol.
 const MAX_SECONDS = { strength: 60, shock: 10 };
+// Free-console channel limits. v2 outputs last until stop, so the host renews them while the session lives.
+const CHANNEL_SECONDS = { strength: 900, shock: 10 };
+// Renew this long before the channel limit. A dead renderer stops syncing, which ends the session and its outputs.
+const RENEW_MS = 3000;
+
+// Official DeviceAPI values to free-console percent: strength 0~255, shock voltage 0~100.
+function officialLevel(capability, value) {
+  if (capability === 'shock') return value;
+  return value ? Math.max(1, Math.round(value * 100 / 255)) : 0;
+}
 
 function sensor(row, cap) {
   const raw = cap === 'buttonInput' ? row.data.button0 ?? 0 :
@@ -79,7 +89,8 @@ function createDevices(hardware, now = () => performance.now(), subscribe) {
   }
   // One physical device takes one write at a time. A newer request for a role replaces its queued one.
   // Each role's timer starts when its write is dispatched, not while it waits in the queue.
-  function output(run, role, value, seconds) {
+  // hold: a v2 output that lasts until stop. It is rewritten before the channel limit instead of ending.
+  function output(run, role, value, seconds, hold = false) {
     clearTimeout(role.timer);
     const ticket = role.ticket = (role.ticket || 0) + 1;
     role.value = value;
@@ -90,16 +101,17 @@ function createDevices(hardware, now = () => performance.now(), subscribe) {
       if (value) {
         role.until = now() + seconds * 1000;
         role.timer = setTimeout(() => {
-          if (run === active && role.ticket === ticket) void output(run, role, 0, 0).catch(() => { run.failed = true; });
-        }, seconds * 1000);
+          if (run === active && role.ticket === ticket)
+            void output(run, role, hold ? value : 0, hold ? seconds : 0, hold).catch(() => { run.failed = true; });
+        }, hold ? seconds * 1000 - RENEW_MS : seconds * 1000);
         role.timer.unref?.();
       }
-      const hold = holdMs(run, role.target);
-      if (!hold) return hardware.finishPulse(run.token, role.target);
+      const deadline = holdMs(run, role.target);
+      if (!deadline) return hardware.finishPulse(run.token, role.target);
       // Low percentages must not round down to a stop on coarse channels (shock voltage is 0~36).
       const level = Math.max(Math.min(value, run.limit), value && role.capability === 'shock' ? 2 : 0);
       await hardware.send({ session: run.token, id: role.target, epoch: role.epoch, seq: ++seq, kind: 'set',
-        seconds: Math.max(1, seconds), levels: Object.fromEntries(role.fields.map(k => [k, level])) }, hold);
+        seconds: Math.max(1, seconds), levels: Object.fromEntries(role.fields.map(k => [k, level])) }, deadline);
       // Other roles may have changed during the write. Stops queued behind this task end the device.
       const after = run === active && holdMs(run, role.target);
       if (after) hardware.holdOutput(run.token, role.target, after);
@@ -126,6 +138,13 @@ function createDevices(hardware, now = () => performance.now(), subscribe) {
       run.limit = data.limit;
       return sync(run);
     }
+    if (method === 'devices.output') {
+      const role = run.roles?.find(r => r.id === data.id && r.capability in CHANNEL_SECONDS);
+      const { value } = data;
+      if (!role?.fields?.length || !Number.isInteger(value) || value < 0 || value > (role.capability === 'shock' ? 100 : 255))
+        throw new Error('无效的反馈请求');
+      return output(run, role, officialLevel(role.capability, value), CHANNEL_SECONDS[role.capability], true);
+    }
     if (method !== 'devices.pulse') throw new Error('未知设备操作');
     const role = run.roles?.find(r => r.id === data.id && r.capability in MAX_SECONDS);
     const { value, seconds = 1 } = data;
@@ -135,4 +154,4 @@ function createDevices(hardware, now = () => performance.now(), subscribe) {
   };
 }
 
-module.exports = { createDevices, MAX_SECONDS };
+module.exports = { createDevices, MAX_SECONDS, CHANNEL_SECONDS, officialLevel };

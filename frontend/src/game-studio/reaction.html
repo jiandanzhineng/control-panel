@@ -2,7 +2,8 @@
 <html lang="zh">
 <head>
 <meta charset="UTF-8">
-<script type="application/json" id="game-manifest">{"title":"绿灯挑战","devices":[{"id":"key","capabilities":["buttonInput"]},{"id":"motor","capabilities":["strength"]}]}</script>
+<script src="/bridge-api/device-api-bridge.js"></script>
+<script type="application/json" id="game-manifest">{"title":"绿灯挑战","description":"5 轮反应力挑战，绿灯亮起时按键，命中时电机反馈","howTo":"1. 点开始挑战\n2. 绿灯亮起时按设备按键或屏幕按钮\n3. 抢跑不得分，反应越快分越高","devices":[{"id":"key","label":"按键","capabilities":["buttonInput"],"required":false},{"id":"motor","label":"电机","capabilities":["strength"],"required":false}]}</script>
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#101c22;color:#f6fbf3;font:15px system-ui;text-align:center}
 main{padding:24px 10px;width:min(380px,100%)}header{display:flex;justify-content:space-between;color:#b3c7c4;font:14px monospace}
@@ -46,9 +47,17 @@ function press() {
     const ms = Math.round(performance.now() - start)
     points += Math.max(1, 1600 - ms)
     finish(`${ms} ms`)
-    DeviceAPI.device('motor').invoke('strength', 'set', { value: 12 })
+    buzz()
   }
 }
+const motor = DeviceAPI.device('motor'), key = DeviceAPI.device('key')
+let buzzTimer
+function buzz() {
+  if (!motor.isMapped()) return
+  clearTimeout(buzzTimer)
+  motor.invoke('strength', 'set', { value: 30 }).catch(() => {})
+  buzzTimer = setTimeout(() => motor.invoke('strength', 'stop').catch(() => {}), 1000)
+}
 button.onclick = press
-DeviceAPI.device('key').onValue('buttonInput', value => { if (value === 1) press() })
+DeviceAPI.ready.then(() => { if (key.isMapped()) key.onValue('buttonInput', value => { if (value === 1) press() }) })
 </script></body></html>

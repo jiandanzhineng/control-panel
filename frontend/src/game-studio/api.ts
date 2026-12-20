@@ -1,15 +1,24 @@
 export interface Question { question: string; options: string[] }
-export interface Role { id: string; capability: string; model?: string }
+export interface Role { id: string; capability: string; model?: string; label?: string; required?: boolean }
+export interface Param { key: string; type: string; default: unknown; label?: string }
 export interface Version {
   title: string
   devices: Role[]
   version: number
   html: string
+  // 2: uses the game site's official DeviceAPI. Missing: an old studio-only version.
+  api?: 2
+  description?: string
+  params?: Param[]
 }
+export interface Publish { version: number; gameVersion: string; submissionId: string; status: string; at: number }
 export interface Summary { id: string; title: string; current: number }
 export interface Project extends Summary {
   turns: { prompt: string; reply: string; base: number; version?: number; questions?: Question[] }[]
   versions: Version[]
+  gameId?: string
+  author?: string
+  publishes?: Publish[]
 }
 export interface Config { baseUrl: string; model: string; hasKey: boolean }
 export interface Device { id: string; name: string; epoch: string; capabilities: string[] }
@@ -21,12 +30,12 @@ export interface Snapshot {
 
 declare global {
   interface Window {
-    gameStudio?: (method: string, payload: object) => Promise<{ value?: unknown; error?: string }>
+    gameStudio?: (method: string, payload: object) => Promise<{ value?: unknown; error?: string; code?: string }>
   }
 }
 export async function call<T = void>(method: string, payload: object = {}): Promise<T> {
   if (!window.gameStudio) throw new Error('请使用桌面客户端打开工坊')
   const response = await window.gameStudio(method, JSON.parse(JSON.stringify(payload)))
-  if (response.error) throw new Error(response.error)
+  if (response.error) throw Object.assign(new Error(response.error), { code: response.code })
   return response.value as T
 }

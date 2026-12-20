@@ -2,6 +2,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { checkGame, parseReply, buildMessages } = require('./game');
+const { buildPackage, newGameId, GAME_ID } = require('./package');
+const { submit } = require('./publish');
 
 const projectId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 
@@ -53,7 +55,7 @@ async function atomicWrite(file, data) {
   } finally { await fs.unlink(temp).catch(() => {}); }
 }
 
-function createStore(directory, secureStorage, completion = complete, record = () => {}) {
+function createStore(directory, secureStorage, completion = complete, record = () => {}, publisher = submit) {
   const configFile = path.join(directory, 'model.json');
   const projects = path.join(directory, 'projects');
   let generation;
@@ -110,6 +112,42 @@ function createStore(directory, secureStorage, completion = complete, record = (
     await atomicWrite(configFile, next);
     return publicConfig(next);
   }
+  // Builds the official package. The gameId is created once and saved before anything is sent.
+  async function release(method, project, data, attempt) {
+    const chosen = project.versions.find(v => v.version === data.version);
+    if (!chosen) throw new Error('版本不存在');
+    if (!GAME_ID.test(project.gameId || '')) {
+      project.gameId = newGameId();
+      await atomicWrite(file(project.id), project);
+    }
+    const pack = buildPackage(chosen, project.gameId);
+    const trace = { project: project.id, version: chosen.version, trace: attempt.trace };
+    if (method === 'export') {
+      record('game.export', { ...trace, ms: Date.now() - attempt.start });
+      return { project, name: pack.name, zip: pack.zip };
+    }
+    // game-platform createSubmission counts UTF-8 bytes: author 2~40, title 2~100, description up to 2000.
+    const field = value => typeof value === 'string' ? value.trim() : '';
+    const bytes = value => Buffer.byteLength(value, 'utf8');
+    const meta = { title: field(data.title) || chosen.title, description: field(data.description), authorName: field(data.authorName) };
+    if (bytes(meta.authorName) < 2 || bytes(meta.authorName) > 40) throw new Error('作者名需为 2~40 字节（约 1~13 个汉字）');
+    if (bytes(meta.title) < 2 || bytes(meta.title) > 100) throw new Error('标题需为 2~100 字节（约 1~33 个汉字）');
+    if (bytes(meta.description) > 2000) throw new Error('简介过长（最多约 660 个汉字）');
+    let result;
+    try {
+      result = await publisher({ ...meta, token: data.token, zip: pack.zip, name: pack.name });
+    } catch (error) {
+      record('publish.failed', { ...trace, status: error.status, ms: Date.now() - attempt.start });
+      throw error;
+    }
+    project.publishes = [...(project.publishes || []), { version: chosen.version, gameVersion: pack.manifest.version,
+      submissionId: result.submissionId, status: result.status, at: Date.now() }];
+    project.author = meta.authorName;
+    project.updated = Date.now();
+    await atomicWrite(file(project.id), project);
+    record('game.publish', { ...trace, ms: Date.now() - attempt.start });
+    return { project, submission: result };
+  }
   async function update(method, data, attempt) {
     if (method === 'configure') return configure(data);
     if (method === 'clear') {
@@ -122,6 +160,7 @@ function createStore(directory, secureStorage, completion = complete, record = (
       return;
     }
     const project = data.id ? await read(data.id) : { id: randomUUID(), versions: [], turns: [], current: 0 };
+    if (method === 'export' || method === 'publish') return release(method, project, data, attempt);
     if (method === 'checkout') {
       const chosen = project.versions.find(v => v.version === data.version);
       if (!chosen) throw new Error('版本不存在');

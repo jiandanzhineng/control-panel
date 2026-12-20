@@ -120,7 +120,7 @@ test('validates device contract, script syntax and offline resources without exe
 });
 
 test('the prompt and manifest use registered models; invalid model/capability pairs are rejected', async () => {
-  const html = example.replace('"motor","capabilities"', '"motor","model":"cunzhi01","capabilities"');
+  const html = example.replace('"motor","label":"电机","capabilities"', '"motor","model":"cunzhi01","capabilities"');
   expect(checkGame(html).devices[1].model).toBe('CUNZHI01');
   expect(() => checkGame(html.replace('cunzhi01', 'unknown'))).toThrow('型号');
   expect(() => checkGame(html.replace('cunzhi01', 'HRM'))).toThrow('型号');
@@ -229,7 +229,7 @@ test('a slow shock write does not cut the motor short on the same device', async
 test('generation events retain timing, status, trace and failure stage, never the conversation or key', async () => {
   const log = createDiagnostics(dir);
   const call = createStore(dir, secure, async (_cfg, _key, messages, _signal, onStatus) => {
-    expect(messages[0].content).toContain('"shock","pulse"');
+    expect(messages[0].content).toContain('"shock","start"');
     onStatus(200);
     return messages.at(-1).content.includes('fail') ? '<html>broken' : example;
   }, log.record);
@@ -364,5 +364,182 @@ test('unconfirmed pulse stop remains an error even after automatic cleanup', asy
   await jest.advanceTimersByTimeAsync(1000);
   await expect(api('devices.close', { session })).rejects.toThrow('停止未确认');
   expect(service.ownsOutputs()).toBe(true);
+  await service.shutdown();
+});
+
+const AdmZip = require('adm-zip');
+const { buildPackage, platformCheck } = require('../../electron/game-studio/package');
+const { submit, apiBase } = require('../../electron/game-studio/publish');
+const BRIDGE = '<script src="/bridge-api/device-api-bridge.js"></script>';
+// Old studio games: no official bridge, and no v2 manifest fields.
+const legacyOf = html => html.replace(/<script src="\/bridge-api\/device-api-bridge\.js"><\/script>\r?\n?/, '')
+  .replace(/,"required":false/g, '');
+
+test('v2 games load only the official bridge and declare the full manifest; old ones stay usable', () => {
+  const game = checkGame(example);
+  expect(game).toMatchObject({ api: 2, description: expect.any(String), howTo: expect.any(String) });
+  expect(game.devices[0]).toEqual({ id: 'key', capability: 'buttonInput', required: false, label: '按键' });
+  const legacy = checkGame(legacyOf(example));
+  expect(legacy.api).toBeUndefined();
+  expect(legacy.devices.every(d => d.required)).toBe(true);
+  const params = example.replace('"devices":', '"params":[{"key":"rounds","label":"轮数","type":"number","default":5,"min":1}],"devices":');
+  expect(checkGame(params).params[0]).toMatchObject({ key: 'rounds', default: 5 });
+  for (const bad of [
+    example.replace(BRIDGE, '<script src="/bridge-api/other.js"></script>'),
+    example.replace(BRIDGE, '<script src="https://cdn.test/device-api-bridge.js"></script>'),
+    example.replace('</head>', `${BRIDGE}</head>`),
+    example.replace('<body>', `<body>${BRIDGE}`),
+    example.replace('<body>', '<body><img src="/logo.png">'),
+    example.replace('<body>', '<body><a href="https://example.org">x</a>'),
+    params.replace('"default":5', '"default":"5"'),
+    params.replace('"type":"number"', '"type":"color"'),
+    example.replace('"required":false', '"required":"no"'),
+  ]) expect(() => checkGame(bad)).toThrow();
+});
+
+test('export builds an official package with a stable gameId; old versions cannot be exported', async () => {
+  const project = await store('import', { html: example });
+  const first = await store('export', { id: project.id, version: 1 });
+  expect(first.project.gameId).toMatch(/^studio-[0-9a-f]{8}$/);
+  const again = await store('export', { id: project.id, version: 1 });
+  expect(again.project.gameId).toBe(first.project.gameId);
+  expect((await store('get', { id: project.id })).gameId).toBe(first.project.gameId);
+  const entries = new AdmZip(first.zip).getEntries();
+  expect(entries.map(e => e.entryName)).toEqual(['index.html']);
+  const html = entries[0].getData().toString('utf8');
+  const manifest = platformCheck(html);
+  expect(manifest).toMatchObject({ id: first.project.gameId, version: '1.0.1', title: '绿灯挑战',
+    devices: [{ id: 'key', required: false, capabilities: ['buttonInput'] }, { id: 'motor', required: false }] });
+  expect(html).toContain(BRIDGE);
+  expect(first.name).toBe(`${first.project.gameId}-1.0.1.zip`);
+  // Defaults: required is true and the description falls back to the title.
+  const bare = example.replace(/"description":"[^"]*",/, '').replace(/,"required":false/g, '');
+  const pack = buildPackage({ html: bare, version: 3 }, 'studio-0123abcd');
+  expect(pack.manifest).toMatchObject({ version: '1.0.3', description: '绿灯挑战', devices: [{ required: true }, { required: true }] });
+  expect(pack.html).not.toMatch(/"<\//);
+  const old = await store('import', { html: legacyOf(example) });
+  await expect(store('export', { id: old.id, version: 1 })).rejects.toThrow('旧接口');
+  expect((await store('get', { id: old.id })).gameId).toMatch(/^studio-/);
+  expect(() => platformCheck(pack.html.replace('<body>', '<body><img src="/x.png">'))).toThrow();
+});
+
+// A fake game API: records every request and answers like game-platform api.go.
+function fakeApi(mode, fail = {}) {
+  const calls = [];
+  const fetcher = jest.fn(async (url, options) => {
+    calls.push({ url, ...options });
+    const path = new URL(url).pathname;
+    const reply = (status, body) => new Response(JSON.stringify(body), { status });
+    if (fail[path]) return reply(fail[path][0], { error: { code: 'X', message: fail[path][1] } });
+    if (path === '/api/submissions') return reply(201, { submission: { id: 'sub_1' },
+      upload: mode === 'local' ? { mode } : { mode, action: 'https://bucket.oss.test/', fields: { key: 'submissions/a.zip', policy: 'p' } } });
+    if (path === '/' || path.endsWith('/local-upload')) return mode === 'local' ? reply(200, { ok: true }) : new Response(null, { status: 204 });
+    if (path.endsWith('/complete')) return reply(200, { submission: { id: 'sub_1', status: 'pending' } });
+    return reply(404, { error: { message: 'not found' } });
+  });
+  return { calls, fetcher };
+}
+const base = 'http://127.0.0.1:8787';
+const zip = Buffer.from('PK-test');
+
+test('publish uploads through OSS form fields before the file, then completes, with no Origin header', async () => {
+  const { calls, fetcher } = fakeApi('oss-form');
+  const result = await submit({ token: 'tok', zip, name: 'g.zip', title: 'T', description: 'D', authorName: 'A', base, fetcher });
+  expect(result).toEqual({ submissionId: 'sub_1', status: 'pending' });
+  expect(calls.map(c => c.url)).toEqual([`${base}/api/submissions`, 'https://bucket.oss.test/', `${base}/api/submissions/sub_1/complete`]);
+  expect(JSON.parse(calls[0].body)).toEqual({ authorName: 'A', title: 'T', description: 'D', kind: 'zip', gitUrl: '' });
+  expect(calls[0].headers.Authorization).toBe('Bearer tok');
+  expect(calls[1].headers).toBeUndefined();
+  expect([...calls[1].body.keys()]).toEqual(['key', 'policy', 'file']);
+  expect(Buffer.from(await calls[1].body.get('file').arrayBuffer())).toEqual(zip);
+  expect(calls[2].body).toBe('{}');
+  for (const c of calls) expect(JSON.stringify(c.headers || {})).not.toMatch(/origin/i);
+});
+
+test('publish uses the local upload route with the token and passes server errors through unchanged', async () => {
+  const local = fakeApi('local');
+  await submit({ token: 'tok', zip, name: 'g.zip', title: 'T', base, fetcher: local.fetcher });
+  expect(local.calls[1]).toMatchObject({ url: `${base}/api/submissions/sub_1/local-upload`, headers: { Authorization: 'Bearer tok' } });
+  expect([...local.calls[1].body.keys()]).toEqual(['file']);
+  const message = 'manifest version 1.0.1 must be greater than published version 1.0.2';
+  const failing = fakeApi('local', { '/api/submissions/sub_1/complete': [400, message] });
+  await expect(submit({ token: 'tok', zip, name: 'g.zip', title: 'T', base, fetcher: failing.fetcher })).rejects.toThrow(message);
+  const signedOut = fakeApi('local', { '/api/submissions': [401, 'please sign in with your mobile account'] });
+  await expect(submit({ token: 'old', zip, name: 'g.zip', title: 'T', base, fetcher: signedOut.fetcher }))
+    .rejects.toMatchObject({ code: 'AUTH_REQUIRED', message: 'please sign in with your mobile account' });
+  await expect(submit({ token: '', zip, base, fetcher: local.fetcher })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+  expect(apiBase(undefined)).toBe('https://game-api.undersilicon.cn');
+  expect(apiBase('http://127.0.0.1:8787/')).toBe(base);
+  expect(() => apiBase('http://game.example.org')).toThrow();
+});
+
+test('the store records publishes on the project and never keeps the token', async () => {
+  const publisher = jest.fn(async () => ({ submissionId: 'sub_9', status: 'pending' }));
+  const call = createStore(dir, secure, completion, () => {}, publisher);
+  const { id } = await call('import', { html: example });
+  const { project } = await call('publish', { id, version: 1, token: 'secret-token', title: ' 新标题 ', authorName: '我' });
+  expect(publisher.mock.calls[0][0]).toMatchObject({ token: 'secret-token', title: '新标题', authorName: '我' });
+  expect(new AdmZip(publisher.mock.calls[0][0].zip).getEntries()[0].entryName).toBe('index.html');
+  expect(project.publishes).toEqual([{ version: 1, gameVersion: '1.0.1', submissionId: 'sub_9', status: 'pending', at: expect.any(Number) }]);
+  expect(project.author).toBe('我');
+  publisher.mockRejectedValueOnce(new Error('id is owned by another author'));
+  await expect(call('publish', { id, version: 1, token: 'secret-token', authorName: '我' })).rejects.toThrow('owned by another');
+  await expect(call('publish', { id, version: 1, token: 'secret-token', authorName: 'x' })).rejects.toThrow('作者名');
+  expect(publisher).toHaveBeenCalledTimes(2);
+  expect((await call('get', { id })).publishes).toHaveLength(1);
+  const files = await fs.readdir(path.join(dir, 'projects'));
+  for (const name of files) expect(await fs.readFile(path.join(dir, 'projects', name), 'utf8')).not.toContain('secret-token');
+});
+
+test('v2 shock holds until stop, renewing inside the 10 s channel limit while the session lives', async () => {
+  jest.useFakeTimers();
+  const clock = { time: 0 };
+  const { write, service } = console('DIANJI', ['shock'], clock, { safe: 1 });
+  const api = createDevices(service, () => clock.time);
+  const { session } = await api('devices.open');
+  const beat = () => api('devices.sync', { session });
+  await api('devices.start', { session, roles: [{ id: 'spark', target: 'demo', epoch: '1', capability: 'shock' }], limit: 100 });
+  for (const value of [101, -1, 1.5]) await expect(api('devices.output', { session, id: 'spark', value })).rejects.toThrow();
+  await api('devices.output', { session, id: 'spark', value: 50 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'start', { voltage: 18 });
+  await tick(clock, 30000, beat);
+  expect(write.mock.calls.every(c => c[2] === 'start')).toBe(true);
+  expect(write.mock.calls.length).toBeGreaterThanOrEqual(4);
+  await api('devices.output', { session, id: 'spark', value: 0 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'stop', {});
+  const count = write.mock.calls.length;
+  await tick(clock, 12000, beat);
+  expect(write).toHaveBeenCalledTimes(count);
+  // A renderer that stops syncing lets the session lapse, and the console stops the output.
+  await api('devices.output', { session, id: 'spark', value: 20 });
+  await tick(clock, 6000);
+  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'stop', {});
+  await api('devices.close', { session }).catch(() => {});
+  await service.shutdown();
+});
+
+test('v2 strength maps 0~255 under the percent limit and outlasts the 900 s channel limit until stop', async () => {
+  jest.useFakeTimers();
+  const clock = { time: 0 };
+  const { write, service } = console('TD01', ['strength'], clock);
+  const api = createDevices(service, () => clock.time);
+  const { session } = await api('devices.open');
+  const beat = () => api('devices.sync', { session });
+  await api('devices.start', { session, roles: [{ id: 'motor', target: 'demo', epoch: '1', capability: 'strength' }], limit: 50 });
+  await expect(api('devices.output', { session, id: 'motor', value: 256 })).rejects.toThrow();
+  await api('devices.output', { session, id: 'motor', value: 255 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 128 });
+  await api('devices.output', { session, id: 'motor', value: 1 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 3 });
+  for (let i = 0; i < 1000; i++) {
+    clock.time += 1000;
+    await jest.advanceTimersByTimeAsync(1000);
+    await beat();
+  }
+  expect(write.mock.calls.every(c => c[3].value > 0)).toBe(true);
+  expect(write).toHaveBeenCalledTimes(3);
+  await api('devices.output', { session, id: 'motor', value: 0 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 0 });
+  await api('devices.close', { session });
   await service.shutdown();
 });
