@@ -41,9 +41,11 @@ const (
 )
 
 // loadGameIDOwnership 判定归属，优先级：game_owners 手工指定 > 最早的社区 release 作者 > 官方保留。
-// release 按发布时间从早到晚读取（含已下架）；最早一条是官方 release（submission_id 为空）时该 ID 保留。
+// release 按发布时间从早到晚读取（含已下架）；最早一条是官方 release（submission_id 为空，
+// 或本机审核通道 stagedOfficial 的投稿）时该 ID 保留。
 func loadGameIDOwnership(ctx context.Context, q queryer, gameID string) (gameIDOwnership, error) {
-	rows, err := q.QueryContext(ctx, `SELECT COALESCE(r.submission_id, ''), COALESCE(s.author_id, ''), COALESCE(s.author_name, ''), r.version, r.created_at
+	rows, err := q.QueryContext(ctx, `SELECT COALESCE(r.submission_id, ''), COALESCE(s.author_id, ''), COALESCE(s.author_name, ''),
+		COALESCE(s.author_is_admin, 0), r.version, r.created_at
 		FROM releases r LEFT JOIN submissions s ON s.id = r.submission_id
 		WHERE r.game_id = ? ORDER BY r.created_at ASC, r.rowid ASC`, gameID)
 	if err != nil {
@@ -55,12 +57,13 @@ func loadGameIDOwnership(ctx context.Context, q queryer, gameID string) (gameIDO
 	hasOfficial := false
 	for rows.Next() {
 		var submissionID, authorID, authorName, version string
+		var authorIsAdmin bool
 		var createdAt int64
-		if err := rows.Scan(&submissionID, &authorID, &authorName, &version, &createdAt); err != nil {
+		if err := rows.Scan(&submissionID, &authorID, &authorName, &authorIsAdmin, &version, &createdAt); err != nil {
 			return gameIDOwnership{}, err
 		}
 		state.LatestVersion = version
-		if submissionID == "" {
+		if submissionID == "" || stagedOfficial(authorID, authorIsAdmin) {
 			if !hasOfficial {
 				hasOfficial, officialAt = true, createdAt
 			}

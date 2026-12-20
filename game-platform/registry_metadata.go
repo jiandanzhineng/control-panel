@@ -14,6 +14,12 @@ func (a *App) isOfficialPublisher(authorID string, authorIsAdmin bool) bool {
 	return authorIsAdmin && authorID != "" && authorID != reviewActor && slices.Contains(a.config.OfficialPublisherIDs, authorID)
 }
 
+// Only the authorized local review socket creates these submissions (stageOfficial).
+// Their releases count as first-party, like imports; reviewActor is never an owner.
+func stagedOfficial(authorID string, authorIsAdmin bool) bool {
+	return authorIsAdmin && authorID == reviewActor
+}
+
 // Classify from the origin of this ID, not from the newest release, the
 // reviewer, or ownership of a later submission. Do not alter payout ownership.
 func (a *App) registryOfficial(ctx context.Context, q queryer, gameID string, ownership gameIDOwnership) (bool, error) {
@@ -32,6 +38,9 @@ func (a *App) registryOfficial(ctx context.Context, q queryer, gameID string, ow
 	}
 	if err != nil {
 		return false, err
+	}
+	if submissionID != "" && authorID == reviewActor {
+		return stagedOfficial(authorID, authorIsAdmin) && ownership.Official, nil
 	}
 	if submissionID != "" {
 		return ownership.OwnerAuthorID == authorID && a.isOfficialPublisher(authorID, authorIsAdmin), nil

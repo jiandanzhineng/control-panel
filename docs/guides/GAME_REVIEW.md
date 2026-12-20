@@ -43,7 +43,7 @@ python $ops rejected $id @pin --revision $rev --note '具体拒绝原因' --appl
 
 ### 官方已有游戏更新
 
-仅适用于**未指定社区作者、已存在的官方 ID**。使用用户指定且已测过的更高版本 ZIP，根目录必须有 `index.html`，不超过 20 MiB。新游戏仍走普通投稿。
+仅适用于**未指定社区作者、已存在的官方 ID**。使用用户指定且已测过的更高版本 ZIP，根目录必须有 `index.html`，不超过 20 MiB。社区新游戏仍走普通投稿，新官方游戏见下节。
 
 ```powershell
 $zip = '已审核的本地 ZIP 路径'
@@ -52,6 +52,16 @@ python $ops stage $zip @pin --apply
 ```
 
 `stage` 上传到私有隔离区，回读校验后创建一条 `pending`，不发布。以返回 ID 重新 `inspect`、核验、再 `publish`。官方归属和 `builtin` 来源标记保留。相同源包的投稿 ID 为 `sub_` 加小写源包 SHA-256 的前 32 位，重复请求不新增一份。
+
+### 首发新官方游戏
+
+仅用于用户点名授权、**完全未被占用**的新 ID（如 `reading-game`）。加 `--new-official`，其余与上面相同：
+
+```powershell
+python $ops stage $zip @pin --new-official --apply
+```
+
+服务端拒绝以下情况：该 ID 已有任何发布记录（含已下架）、指定归属或发布批准记录；其他作者有声明该 ID 的草稿、待审或退回 ZIP 投稿（待审/退回源包读不到也拒绝）。Git 投稿不在此检查，发布时仍按归属规则拦截。已有 ID 带开关会被拒，改用普通 `stage`。`inspect` 的 `ownership` 应为 `new`。`publish` 后首个 release 判为官方，registry `official: true`，打包时内置；后续版本用不带开关的 `stage`。
 
 ## 发布后验证与异常
 

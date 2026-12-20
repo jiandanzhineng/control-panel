@@ -133,12 +133,19 @@ func (a *App) publishChecked(ctx context.Context, submission Submission, reviewe
 		entry.AuthorName = ownership.OwnerAuthorName
 	}
 	if submission.UserID == reviewActor {
-		if !ownership.Official {
+		// A new ID is only reachable via stage --new-official; otherwise it must stay official.
+		if !ownership.Official && (ownership.exists() || !stagedOfficial(submission.UserID, submission.AuthorIsAdmin)) {
 			return RegistryEntry{}, errors.New("official ownership changed")
+		}
+		// Re-check at publish time: someone may have claimed the new ID since staging.
+		if !ownership.exists() {
+			if err := a.requireUnclaimedGameID(ctx, transaction, entry.ID, submission.ID); err != nil {
+				return RegistryEntry{}, err
+			}
 		}
 		entry.Source = "builtin"
 	}
-	official := a.isOfficialPublisher(submission.UserID, submission.AuthorIsAdmin)
+	official := a.isOfficialPublisher(submission.UserID, submission.AuthorIsAdmin) || stagedOfficial(submission.UserID, submission.AuthorIsAdmin)
 	if ownership.exists() {
 		official, err = a.registryOfficial(ctx, transaction, entry.ID, ownership)
 		if err != nil {
@@ -188,7 +195,7 @@ func (a *App) recordApproval(ctx context.Context, s Submission, reviewerID, rele
 	if err != nil {
 		return err
 	}
-	if s.UserID == reviewActor && !owner.Official {
+	if s.UserID == reviewActor && !owner.Official && (owner.exists() || !stagedOfficial(s.UserID, s.AuthorIsAdmin)) {
 		return errors.New("official ownership changed")
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO publication_approvals
