@@ -17,7 +17,7 @@ function requireShape(value, keys) {
 }
 
 function validateSend(body) {
-  requireShape(body, ['session', 'id', 'epoch', 'seq', 'kind', 'levels', 'seconds']);
+  requireShape(body, ['session', 'id', 'epoch', 'seq', 'kind', 'levels', 'seconds', 'powerScale']);
   if (typeof body.id !== 'string' || !body.id.trim() || body.id.length > 256
     || typeof body.epoch !== 'string' || !/^[1-9]\d{0,15}$/.test(body.epoch)
     || !Number.isSafeInteger(body.seq) || body.seq < 1
@@ -29,7 +29,7 @@ function validateSend(body) {
       || !Number.isInteger(body.seconds) || body.seconds < 1 || body.seconds > 900) {
       throw failure(400, 'FREE_CONSOLE_INVALID_LEVELS', '需要非空通道和 1–900 秒的整数时长');
     }
-  } else if (Object.hasOwn(body, 'levels') || Object.hasOwn(body, 'seconds')) {
+  } else if (Object.hasOwn(body, 'levels') || Object.hasOwn(body, 'seconds') || Object.hasOwn(body, 'powerScale')) {
     throw failure(400, 'FREE_CONSOLE_INVALID_REQUEST', '停止和释放不接受通道或时长');
   }
 }
@@ -67,11 +67,15 @@ function publicCapabilities(device) {
   return caps;
 }
 
-function validateLevels(device, levels, seconds) {
+function validateLevels(device, levels, seconds, powerScale) {
   const keys = writableFields(device);
+  if (powerScale !== undefined && (powerScale !== 255 || device.type !== 'CUNZHI01' || !Object.hasOwn(levels, 'power'))) {
+    throw failure(400, 'FREE_CONSOLE_INVALID_LEVELS', '电机量程无效');
+  }
   for (const [key, level] of Object.entries(levels)) {
+    const max = key === 'pump' ? 1 : key === 'power' && powerScale === 255 ? 255 : 100;
     if (!keys.includes(key)
-      || !Number.isInteger(level) || level < 0 || level > (key === 'pump' ? 1 : 100)) {
+      || !Number.isInteger(level) || level < 0 || level > max) {
       throw failure(400, 'FREE_CONSOLE_INVALID_LEVELS', '设备不支持该通道，或通道数值无效');
     }
     if (level > 0 && LIMITED.has(key) && seconds > 10) {
@@ -81,7 +85,7 @@ function validateLevels(device, levels, seconds) {
 }
 
 // Inputs have already been validated; command names and payload shape never come from clients.
-function buildSet(device, levels, seconds) {
+function buildSet(device, levels, seconds, powerScale) {
   const commands = [];
   const usedMotors = (Object.hasOwn(MOTOR_KEYS, device.type) ? MOTOR_KEYS[device.type] : [])
     .filter(key => Object.hasOwn(levels, key));
@@ -111,7 +115,7 @@ function buildSet(device, levels, seconds) {
   for (const key of ['power', 'vibration', 'suction']) {
     if (!Object.hasOwn(levels, key)) continue;
     commands.push({ capability: key === 'power' ? 'strength' : key, action: 'set',
-      input: { value: key === 'power' ? to255(levels[key]) : levels[key] }, keys: [key] });
+      input: { value: key === 'power' && powerScale !== 255 ? to255(levels[key]) : levels[key] }, keys: [key] });
   }
   if (!commands.length) throw failure(422, 'FREE_CONSOLE_STOP_ONLY', '请用 stop 停止只读通道');
   return commands;
