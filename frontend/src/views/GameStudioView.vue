@@ -21,7 +21,8 @@
         </template>
       </el-dropdown>
       <input ref="picker" type="file" accept=".usgame,.json" hidden @change="importFile" />
-      <el-button class="settings" :icon="Setting" :disabled="busy" @click="configure">
+      <StudioLog :disabled="player?.isLive()" />
+      <el-button class="settings" :icon="Setting" :disabled="busy || player?.isLive()" @click="configure">
         {{ tr('模型设置', 'Model settings') }}
       </el-button>
     </header>
@@ -55,7 +56,7 @@
             :placeholder="current ? tr('描述想修改的地方…', 'Describe a change…') : tr('描述玩法、画面或设备…', 'Describe your game…')"
             @keydown="keyDown" />
           <div>
-            <button class="model" :disabled="busy" @click="configure">{{ config.model || tr('配置 API', 'Set up API') }}</button>
+            <button class="model" :disabled="busy || player?.isLive()" @click="configure">{{ config.model || tr('配置 API', 'Set up API') }}</button>
             <el-button v-if="generating" :icon="VideoPause" @click="cancel">{{ tr('取消', 'Cancel') }}</el-button>
             <el-button v-else type="primary" :disabled="busy || !draft.trim()" :icon="Promotion" @click="send">{{ tr('发送', 'Send') }}</el-button>
           </div>
@@ -69,7 +70,8 @@
               :value="v.version" :label="`v${v.version} · ${v.title}`" />
           </el-select>
         </div>
-        <StudioPlayer v-if="current" :key="`${project?.id}:${current.version}`" ref="player" :game="current" :busy="busy" />
+        <StudioPlayer v-if="current && project" :key="`${project.id}:${current.version}`" ref="player"
+          :game="current" :project-id="project.id" :busy="busy" @convert="convert" />
         <div v-else class="empty">
           <div class="lights"><i/><i/><i/></div>
           <h2>{{ tr('绿灯挑战', 'Green light') }}</h2>
@@ -113,6 +115,7 @@ import { ElMessageBox } from 'element-plus'
 import { ArrowLeft, ChatLineRound, Check, Delete, Download, Loading, MoreFilled, Plus, Promotion, Setting, TopRight, Upload, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import { call, type Config, type Project, type Summary } from '../game-studio/api'
 import StudioPlayer from '../game-studio/StudioPlayer.vue'
+import StudioLog from '../game-studio/StudioLog.vue'
 import sample from '../game-studio/reaction.html?raw'
 
 const { locale, t } = useI18n()
@@ -151,6 +154,7 @@ async function run(task: () => Promise<void>) {
   finally { busy.value = false; generating.value = false; void scroll() }
 }
 function configure() {
+  if (player.value?.isLive()) return
   form.value = { baseUrl: config.value.baseUrl, model: config.value.model, key: '' }
   formError.value = ''
   settings.value = true
@@ -174,6 +178,12 @@ function load(id?: string) {
 function checkout(version: number) {
   return run(async () => {
     project.value = await call<Project>('checkout', { id: project.value?.id, version })
+    await refresh()
+  })
+}
+function convert() {
+  return run(async () => {
+    project.value = await call<Project>('convert', { id: project.value?.id, version: current.value?.version })
     await refresh()
   })
 }
@@ -253,7 +263,7 @@ onBeforeUnmount(() => { if (generating.value) void cancel() })
 h1,h2 { margin:0; font-size:18px; font-weight:600 }
 h1 { margin-right:12px }
 .library { width:min(220px,24%) }
-.bar .settings { margin-left:auto }
+.bar :deep(.studio-log) { margin-left:auto }
 main { display:grid; grid-template-columns:minmax(292px,34%) minmax(0,1fr); min-height:0; flex:1; background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:8px; overflow:hidden }
 .chat,.preview { display:flex; flex-direction:column; min-height:0; min-width:0 }
 .chat { border-right:1px solid var(--border-subtle) }

@@ -1,7 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { checkGame, parseReply, buildMessages } = require('./game');
+const { checkGame, parseReply, buildMessages, convertLegacyFeedback } = require('./game');
 
 const projectId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 
@@ -17,12 +17,13 @@ function endpoint(value) {
   return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
 }
 
-async function complete(config, key, messages, signal) {
+async function complete(config, key, messages, signal, onStatus) {
   const response = await fetch(endpoint(config.baseUrl), {
     method: 'POST', redirect: 'error', signal,
     headers: { 'Content-Type': 'application/json', ...(key && { Authorization: `Bearer ${key}` }) },
     body: JSON.stringify({ model: config.model, stream: false, messages }),
   });
+  onStatus(response.status);
   if (!response.ok) {
     await response.body?.cancel();
     throw new Error(`模型请求失败 (HTTP ${response.status})，请检查地址、模型、密钥和额度`);
@@ -52,7 +53,7 @@ async function atomicWrite(file, data) {
   } finally { await fs.unlink(temp).catch(() => {}); }
 }
 
-function createStore(directory, secureStorage, completion = complete) {
+function createStore(directory, secureStorage, completion = complete, record = () => {}) {
   const configFile = path.join(directory, 'model.json');
   const projects = path.join(directory, 'projects');
   let generation;
@@ -109,13 +110,17 @@ function createStore(directory, secureStorage, completion = complete) {
     await atomicWrite(configFile, next);
     return publicConfig(next);
   }
-  async function update(method, data) {
+  async function update(method, data, attempt) {
     if (method === 'configure') return configure(data);
     if (method === 'clear') {
       await fs.unlink(configFile).catch(e => { if (e.code !== 'ENOENT') throw e; });
       return publicConfig(await config());
     }
-    if (method === 'delete') return fs.unlink(file(data.id));
+    if (method === 'delete') {
+      await fs.unlink(file(data.id));
+      record('game.delete', { project: data.id });
+      return;
+    }
     const project = data.id ? await read(data.id) : { id: randomUUID(), versions: [], turns: [], current: 0 };
     if (method === 'checkout') {
       const chosen = project.versions.find(v => v.version === data.version);
@@ -126,6 +131,8 @@ function createStore(directory, secureStorage, completion = complete) {
       let result;
       const prompt = data.prompt?.trim();
       if (method === 'chat') {
+        Object.assign(attempt, { project: project.id, base: project.current, reason: 'config' });
+        record('chat.begin', { ...attempt, reason: undefined, chars: prompt?.length });
         if (!prompt || prompt.length > 6000) throw new Error('请输入 1 到 6000 字的描述');
         generation = new AbortController();
         const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(180000)]);
@@ -134,11 +141,21 @@ function createStore(directory, secureStorage, completion = complete) {
         const key = cfg.secret ? secureStorage.decryptString(Buffer.from(cfg.secret, 'base64')) : '';
         if (key && prompt.includes(key)) throw new Error('不要在对话中输入密钥');
         try {
-          const raw = await completion(cfg, key, buildMessages(project, prompt), signal);
+          attempt.reason = 'request';
+          const raw = await completion(cfg, key, buildMessages(project, prompt), signal, status => {
+            attempt.status = status;
+            attempt.reason = 'response';
+            record('chat.http', { ...attempt, reason: undefined, ms: Date.now() - attempt.start });
+          });
           signal.throwIfAborted();
+          record('chat.reply', { ...attempt, reason: undefined, chars: raw.length, ms: Date.now() - attempt.start });
+          attempt.reason = 'validation';
           result = parseReply(raw);
         } catch (error) {
-          if (signal.aborted) throw new Error(generation.signal.aborted ? '已取消生成' : '模型响应超时');
+          if (signal.aborted) {
+            attempt.reason = generation.signal.aborted ? undefined : 'timeout';
+            throw new Error(generation.signal.aborted ? '已取消生成' : '模型响应超时');
+          }
           if (error instanceof TypeError) throw new Error('无法连接模型服务，请检查地址和网络');
           throw error;
         }
@@ -146,6 +163,9 @@ function createStore(directory, secureStorage, completion = complete) {
         project.title ||= prompt.slice(0, 36);
       } else if (method === 'import' && !data.id) {
         result = { game: checkGame(data.html) };
+      } else if (method === 'convert' && data.id && project.current === data.version) {
+        const base = project.versions.find(v => v.version === project.current);
+        result = { game: convertLegacyFeedback(base.html) };
       } else throw new Error('不支持的操作');
       if (result.game) {
         const version = project.versions.length + 1;
@@ -156,7 +176,11 @@ function createStore(directory, secureStorage, completion = complete) {
       }
     }
     project.updated = Date.now();
+    attempt.reason = 'storage';
     await atomicWrite(file(project.id), project);
+    record(method === 'chat' ? 'chat.saved' : `game.${method}`, {
+      project: project.id, version: project.current, trace: attempt.trace, ms: Date.now() - attempt.start,
+    });
     return project;
   }
   return async (method, data = {}) => {
@@ -166,7 +190,13 @@ function createStore(directory, secureStorage, completion = complete) {
     if (method === 'cancel') return generation?.abort();
     if (writing) throw new Error('正在保存或生成作品，请稍后再试');
     writing = true;
-    try { return await update(method, data); }
+    const attempt = { trace: randomUUID(), start: Date.now(), reason: 'storage' };
+    try { return await update(method, data, attempt); }
+    catch (error) {
+      if (method === 'chat') record(generation?.signal.aborted ? 'chat.cancelled' : 'chat.failed',
+        { ...attempt, ms: Date.now() - attempt.start });
+      throw error;
+    }
     finally { generation = null; writing = false; }
   };
 }

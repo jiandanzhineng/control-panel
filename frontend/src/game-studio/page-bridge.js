@@ -7,13 +7,14 @@
   let next = 0
   let resolve
   const ready = new Promise(done => { resolve = done })
-  const report = message => {
+  const report = (message, reason, line, column) => {
     const text = String(message || '游戏运行出错').slice(0, 240)
-    if (port) port.postMessage({ error: text })
-    else ready.then(() => port.postMessage({ error: text }))
+    const send = () => port.postMessage({ error: text, reason, line, column })
+    if (port) send()
+    else ready.then(send)
   }
-  addEventListener('error', event => report(event.message))
-  addEventListener('unhandledrejection', event => report(event.reason?.message))
+  addEventListener('error', event => report(event.message, event.error?.name, event.lineno, event.colno))
+  addEventListener('unhandledrejection', event => report(event.reason?.message, 'rejection'))
   window.DeviceAPI = {
     ready,
     device(id) {
@@ -27,11 +28,15 @@
         offValue(capability, fn) { listeners.get(id)?.delete(fn) },
         async invoke(capability, action, params) {
           await ready
-          if (capability !== 'strength' || !['set', 'stop'].includes(action)) throw new Error('不支持的操作')
+          const mockShock = capability === 'shock'
+          if ((!mockShock && capability !== 'strength') || (action !== 'stop' && action !== (mockShock ? 'pulse' : 'set')))
+            throw new Error('不支持的操作')
+          const value = action === 'stop' ? 0 : mockShock ? params?.level : params?.value
+          if (mockShock && action === 'pulse' && value === 0) throw new Error('无效的模拟等级')
           const request = ++next
           return new Promise((done, fail) => {
             pending.set(request, { done, fail })
-            port.postMessage({ request, id, value: action === 'stop' ? 0 : params?.value })
+            port.postMessage({ request, id, capability, value })
           })
         },
       }

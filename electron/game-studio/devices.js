@@ -76,6 +76,7 @@ function createDevices(hardware, now = () => performance.now(), subscribe) {
     if (method === 'devices.start' && !run.roles) {
       if (!Array.isArray(data.roles) || !data.roles.length || data.roles.length > 8 ||
         !Number.isInteger(data.limit) || data.limit < 1 || data.limit > 20) throw new Error('请确认设备和反馈上限');
+      if (data.roles.some(role => role.capability === 'shock')) throw new Error('电击仅支持模拟');
       run.roles = data.roles.map(({ id, capability, target, epoch }) => ({ id, capability, target, epoch, edges: [] }));
       run.limit = data.limit;
       return sync(run);

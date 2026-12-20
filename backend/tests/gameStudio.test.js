@@ -2,7 +2,8 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { createStore, endpoint } = require('../../electron/game-studio/store');
-const { checkGame, parseReply } = require('../../electron/game-studio/game');
+const { checkGame, parseReply, convertLegacyFeedback } = require('../../electron/game-studio/game');
+const { createDiagnostics } = require('../../electron/game-studio/diagnostics');
 const { createDevices } = require('../../electron/game-studio/devices');
 const { createFreeConsole } = require('../services/freeConsoleService');
 
@@ -87,6 +88,115 @@ test('validates device contract, script syntax and offline resources without exe
   for (const [from, to] of [['buttonInput', 'unknown'], ['"motor"', '"key"'], ['button.onclick', 'let %%%'],
     ['<head>', '<head><script src="x"></script>'], ['"key"', '"__proto__"']])
     expect(() => checkGame(example.replace(from, to))).toThrow();
+});
+
+test('legacy electric feedback is saved offline in a separate version, with the same input and no motor output', async () => {
+  const html = example.replaceAll('绿灯挑战', '电击挑战');
+  const { id } = await store('import', { html });
+  const next = await store('convert', { id, version: 1 });
+  expect(next.current).toBe(2);
+  expect(next.versions[0].html).toBe(html);
+  expect(next.versions[1].devices.map(d => d.capability)).toEqual(['buttonInput', 'shock']);
+  expect(next.versions[1].html).toContain(".invoke('shock','pulse',{level:12})");
+  expect(next.versions[1].html).not.toContain('strength');
+  expect(next.turns).toHaveLength(0);
+  expect(completion).not.toHaveBeenCalled();
+  await expect(store('convert', { id, version: 1 })).rejects.toThrow();
+  expect((await store('checkout', { id, version: 1 })).versions[0].html).toBe(html);
+});
+
+test('does not guess at a conversion for normal, dynamic or multiple motor outputs', () => {
+  const old = example.replace('绿灯挑战', '电刺激');
+  for (const html of [example, old.replace('value: 12', 'value: points'),
+    old.replace("DeviceAPI.device('motor')", "// DeviceAPI.device('motor')"),
+    old.replace("DeviceAPI.device('motor')", "DeviceAPI.device('key')"),
+    old.replace("invoke('strength'", 'invoke(`strength`'),
+    old.replace('{"id":"motor"', '{"id":"other","capabilities":["strength"]},{"id":"motor"')])
+    expect(() => convertLegacyFeedback(html)).toThrow();
+  const named = old.replace("DeviceAPI.device('motor').invoke", "var m = DeviceAPI.device('motor'); m.invoke");
+  expect(convertLegacyFeedback(named).html).toContain("m.invoke('shock','pulse',{level:12})");
+  const assigned = named.replace('var m = DeviceAPI', 'var m = null; m = DeviceAPI');
+  expect(convertLegacyFeedback(assigned).html).toContain("m.invoke('shock','pulse',{level:12})");
+  expect(() => convertLegacyFeedback(assigned.replace('m.invoke', "m = DeviceAPI.device('key'); m.invoke"))).toThrow();
+});
+
+test('simulation-only feedback is not bindable even if a physical device advertises shock', async () => {
+  const hardware = {
+    open: async () => ({ session: 's' }), send: jest.fn(),
+    sync: () => ({ devices: [{ id: 'demo', epoch: '1', connected: true, capabilities: ['shock'], writableLevels: ['power'] }] }),
+  };
+  const api = createDevices(hardware);
+  const { session, devices } = await api('devices.open');
+  expect(devices[0].capabilities).not.toContain('shock');
+  const roles = [{ id: 'spark', target: 'demo', epoch: '1', capability: 'shock' }];
+  await expect(api('devices.start', { session, roles, limit: 10 })).rejects.toThrow('仅支持模拟');
+  await expect(api('devices.pulse', { session, id: 'spark', value: 12 })).rejects.toThrow();
+  expect(hardware.send).not.toHaveBeenCalled();
+});
+
+test('generation events retain timing, status, trace and failure stage, never the conversation or key', async () => {
+  const log = createDiagnostics(dir);
+  const call = createStore(dir, secure, async (_cfg, _key, messages, _signal, onStatus) => {
+    expect(messages[0].content).toContain('"shock","pulse"');
+    onStatus(200);
+    return messages.at(-1).content.includes('fail') ? '<html>broken' : example;
+  }, log.record);
+  await call('configure', config);
+  const { id } = await call('chat', { prompt: 'private play' });
+  await expect(call('chat', { id, prompt: 'private fail' })).rejects.toThrow();
+  const rows = (await log.recent()).reverse();
+  expect(rows.map(r => r.event)).toEqual(['chat.begin', 'chat.http', 'chat.reply', 'chat.saved',
+    'chat.begin', 'chat.http', 'chat.reply', 'chat.failed']);
+  expect(rows[3]).toMatchObject({ project: id, trace: rows[0].trace, version: 1, ms: expect.any(Number) });
+  expect(rows[7]).toMatchObject({ project: id, trace: rows[4].trace, base: 1, status: 200, reason: 'validation' });
+  expect(rows[3].trace).not.toBe(rows[7].trace);
+  const text = await fs.readFile(path.join(dir, 'diagnostics.jsonl'), 'utf8');
+  for (const secret of [config.key, config.baseUrl, 'private', '绿灯挑战', 'broken', '<html>']) expect(text).not.toContain(secret);
+});
+
+test('cancel events are distinguished from timeouts and write no project', async () => {
+  const log = createDiagnostics(dir);
+  let started;
+  const begin = new Promise(resolve => { started = resolve; });
+  const call = createStore(dir, secure, (_cfg, _key, _messages, signal) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('user cancel')));
+    started();
+  }), log.record);
+  await call('configure', config);
+  const task = call('chat', { prompt: 'test' });
+  await begin;
+  await call('cancel');
+  await expect(task).rejects.toThrow('取消');
+  const [last] = await log.recent();
+  expect(last.event).toBe('chat.cancelled');
+  expect(last.reason).toBeUndefined();
+  expect(await call('list')).toEqual([]);
+});
+
+test('diagnostics keep only known events and mock values, skip malformed lines, and rotate', async () => {
+  const log = createDiagnostics(dir, 160);
+  log.record('device.input', { mode: 'live', value: 177, capability: 'heartRate', project: config.key, reason: config.key });
+  log.record(config.key, { message: config.key });
+  log.record('device.output', { mode: 'mock', value: 15, capability: 'shock', key: config.key });
+  const rows = await log.recent();
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toMatchObject({ value: 15, capability: 'shock' });
+  expect(rows[1]).not.toHaveProperty('value');
+  expect(JSON.stringify(rows)).not.toContain(config.key);
+  log.record('game.error', { reason: 'TypeError', line: 42, column: 12 });
+  await log.recent();
+  await fs.appendFile(path.join(dir, 'diagnostics.jsonl'), 'bad json\n');
+  const rotated = await createDiagnostics(dir).recent();
+  expect(rotated.map(r => r.event)).toEqual(['game.error', 'device.output']);
+  expect(rotated[0]).toMatchObject({ line: 42, column: 12, reason: 'TypeError' });
+});
+
+test('diagnostic write failure does not block generation', async () => {
+  const log = createDiagnostics(path.join(dir, 'model.json'));
+  const call = createStore(dir, secure, completion, log.record);
+  await call('configure', config);
+  expect((await call('chat', { prompt: 'run' })).current).toBe(1);
+  await expect(log.recent()).rejects.toThrow('写入失败');
 });
 
 test('real feedback requires a selected role and binding, limits power, stops and rejects stale sessions', async () => {

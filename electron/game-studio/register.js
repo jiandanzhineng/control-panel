@@ -1,5 +1,6 @@
 const { createStore } = require('./store');
 const { createDevices } = require('./devices');
+const { createDiagnostics } = require('./diagnostics');
 
 function trusted(event, win, method) {
   const frame = event.senderFrame;
@@ -13,13 +14,27 @@ function trusted(event, win, method) {
 }
 
 module.exports = function register({ electron, getWindow, hardware, directory, subscribe }) {
-  const store = createStore(directory, electron.safeStorage);
+  const { record, recent } = createDiagnostics(directory);
+  const store = createStore(directory, electron.safeStorage, undefined, record);
   const devices = createDevices(hardware, undefined, subscribe);
   electron.ipcMain.handle('game-studio', async (event, method, data) => {
     try {
       if (!trusted(event, getWindow(), method)) throw new Error('请在本机游戏工坊操作');
-      const value = method.startsWith('devices.') ? await devices(method, data) : await store(method, data);
-      return { value };
+      if (method === 'diagnostics') return { value: await recent() };
+      if (method === 'trace') {
+        if (/^(game\.(ready|error)|device\.)/.test(data.event)) record(data.event, data);
+        return {};
+      }
+      if (!method.startsWith('devices.')) return { value: await store(method, data) };
+      try {
+        const value = await devices(method, data);
+        if (['devices.open', 'devices.start', 'devices.close'].includes(method))
+          record(method, { project: data?.project, version: data?.version, count: data?.roles?.length });
+        return { value };
+      } catch (error) {
+        record('devices.error', { project: data?.project, version: data?.version, reason: 'device' });
+        throw error;
+      }
     } catch (error) {
       return { error: error.path ? '本地文件读写失败' : error.message || '操作失败' };
     }
