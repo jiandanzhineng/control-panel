@@ -28,6 +28,14 @@
         </span>
       </div>
 
+      <BreathMonitorPanel
+        v-if="breathEnabled"
+        :device-id="deviceInfo?.id"
+        :telemetry="breathTelemetry"
+        :stats="breathStats"
+        @reset-stats="resetBreathStats"
+      />
+
       <div v-if="attitudeEnabled" class="attitude-dashboard" data-testid="dan01-attitude-dashboard">
         <section class="attitude-scene">
           <div class="section-heading">
@@ -105,7 +113,7 @@
         </div>
       </div>
       
-      <div v-if="Object.keys(chartConfigs).length === 0 && !attitudeEnabled" class="no-charts">
+      <div v-if="Object.keys(chartConfigs).length === 0 && !attitudeEnabled && !breathEnabled" class="no-charts">
         <el-empty :description="t('monitor.noConfig')" />
       </div>
     </div>
@@ -121,7 +129,9 @@ import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import SimpleChart from './SimpleChart.vue'
+import BreathMonitorPanel from './BreathMonitorPanel.vue'
 import { decodeDan01Telemetry } from '../utils/dan01Attitude'
+import { BREATH_BPM_WINDOW_MS, computeBreathStats, decodeHx01Telemetry } from '../utils/hx01Breath'
 
 const { t } = useI18n()
 const AttitudeViewer = defineAsyncComponent(() => import('./AttitudeViewer.vue'))
@@ -141,6 +151,11 @@ const monitorConfig = ref({})
 const currentData = ref({})
 const lastUpdateTime = ref('')
 const chartData = ref({})
+const breathEvents = ref([])
+const breathTotals = ref({ exhaleCount: 0, inhaleCount: 0 })
+const lastBreathPhase = ref(null)
+const breathNow = ref(Date.now())
+let breathClockTimer = null
 
 const hasMonitorData = computed(() => {
   return Object.keys(monitorConfig.value).length > 0
@@ -150,7 +165,40 @@ const attitudeEnabled = computed(() => {
   return Object.values(monitorConfig.value).some(config => config?.visualization === 'attitude')
 })
 
+const breathEnabled = computed(() => {
+  return Object.values(monitorConfig.value).some(config => config?.visualization === 'breath')
+})
+
 const attitudeData = computed(() => decodeDan01Telemetry(currentData.value))
+const breathTelemetry = computed(() => decodeHx01Telemetry(currentData.value))
+const breathStats = computed(() => computeBreathStats(
+  breathEvents.value,
+  breathNow.value,
+  BREATH_BPM_WINDOW_MS,
+  breathTotals.value
+))
+
+function startBreathClock() {
+  stopBreathClock()
+  if (!breathEnabled.value) return
+  breathClockTimer = setInterval(() => {
+    breathNow.value = Date.now()
+  }, 1000)
+}
+
+function stopBreathClock() {
+  if (breathClockTimer) {
+    clearInterval(breathClockTimer)
+    breathClockTimer = null
+  }
+}
+
+function resetBreathStats() {
+  breathEvents.value = []
+  breathTotals.value = { exhaleCount: 0, inhaleCount: 0 }
+  lastBreathPhase.value = null
+  breathNow.value = Date.now()
+}
 
 const chartConfigs = computed(() => Object.fromEntries(
   Object.entries(monitorConfig.value).filter(([, config]) => config?.chart !== false)
@@ -192,6 +240,7 @@ async function loadMonitorData() {
     
     monitorConfig.value = {}
     chartData.value = {}
+    resetBreathStats()
     
     monitorDataArray.forEach(item => {
       monitorConfig.value[item.key] = {
@@ -211,6 +260,7 @@ async function loadMonitorData() {
     }
     
     setupSSEConnection()
+    startBreathClock()
     
   } catch (err) {
     error.value = err.message
@@ -280,10 +330,34 @@ function handleRealtimeData(data) {
   if (!data || !data.data) return
   
   const timestamp = data.timestamp || new Date().toISOString()
+  const timestampMs = Number.isFinite(Date.parse(timestamp)) ? Date.parse(timestamp) : Date.now()
   const updates = data.data
   currentData.value = { ...currentData.value, ...updates }
-  lastUpdateTime.value = new Date(timestamp).toLocaleString()
-  const chartTime = new Date(timestamp).toLocaleTimeString()
+  lastUpdateTime.value = new Date(timestampMs).toLocaleString()
+  const chartTime = new Date(timestampMs).toLocaleTimeString()
+
+  if (breathEnabled.value && 'breath_state' in updates) {
+    const { phase } = decodeHx01Telemetry(currentData.value)
+    if (lastBreathPhase.value !== phase) {
+      if (phase === 'exhale') {
+        breathTotals.value = {
+          ...breathTotals.value,
+          exhaleCount: breathTotals.value.exhaleCount + 1
+        }
+      } else if (phase === 'inhale') {
+        breathTotals.value = {
+          ...breathTotals.value,
+          inhaleCount: breathTotals.value.inhaleCount + 1
+        }
+      }
+      lastBreathPhase.value = phase
+      const cutoff = timestampMs - BREATH_BPM_WINDOW_MS
+      const nextEvents = breathEvents.value.filter(item => item.timestamp >= cutoff)
+      nextEvents.push({ timestamp: timestampMs, phase })
+      breathEvents.value = nextEvents.length > 300 ? nextEvents.slice(-300) : nextEvents
+    }
+    breathNow.value = timestampMs
+  }
 
   for (const [key, value] of Object.entries(updates)) {
     if (monitorConfig.value[key] && typeof value === 'number') {
@@ -298,6 +372,7 @@ function handleRealtimeData(data) {
 }
 
 function closeConnection() {
+  stopBreathClock()
   if (eventSource.value) {
     eventSource.value.close()
     eventSource.value = null

@@ -119,7 +119,7 @@
   "heart-rate-trainer": {
     "summary": "推荐运动心率电击提醒套装（基础版含蓝牙心率带、寸止01主机与电极贴，完整版另含自动锁）；已有设备可单配蓝牙心率带、电击主机与电极贴；可选配跳蛋震动预警。",
     "summaryEn": "Recommended: Heart Rate Workout Coach Kit (base includes a Bluetooth heart rate strap, CunZhi-01 main unit and electrode pads; full version adds an auto lock). Existing gear can pair a standalone Bluetooth heart rate strap, shock main unit and electrode pads. Vibration warning is optional.",
-    "docPath": "",
+    "docPath": "/docs/player/heart-rate-trainer",
     "items": [
       { "slug": "heart-rate-trainer", "role": "kit", "note": "一套配齐心率带、电击主机与电极贴，完整版另含自动锁。", "noteEn": "Complete kit with heart rate strap, shock main unit and electrode pads; the full version adds an auto lock." },
       { "slug": "heart-rate-strap", "role": "required", "note": "套装已含胸带；已有设备可单买蓝牙心率带。", "noteEn": "Included in the kit; buy separately if using existing gear." },

@@ -6,6 +6,20 @@ const path = require('path');
 const DEFAULT_RELAY = 'https://mqtt.undersilicon.cn:8790/v1';
 
 let memory = undefined;
+// 会话变化（寄存 / 清除）订阅：联机房间据此在退出登录或换账号时自动离开。
+const changeHandlers = new Set();
+
+function onChange(handler) {
+  if (typeof handler !== 'function') return () => {};
+  changeHandlers.add(handler);
+  return () => changeHandlers.delete(handler);
+}
+
+function emitChange(previous, next) {
+  for (const handler of changeHandlers) {
+    try { handler({ previous, next }); } catch (_) { /* 订阅方自己兜异常 */ }
+  }
+}
 
 function filePath() {
   if (process.env.LOCAL_SESSION_PATH) {
@@ -28,14 +42,16 @@ function load() {
 }
 
 function persist(session) {
+  const previous = load();
   memory = session;
   const dest = filePath();
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   if (session) {
     fs.writeFileSync(dest, JSON.stringify(session, null, 2) + '\n', 'utf8');
-    return;
+  } else {
+    try { fs.unlinkSync(dest); } catch { /* 没有文件也算清掉 */ }
   }
-  try { fs.unlinkSync(dest); } catch { /* 没有文件也算清掉 */ }
+  emitChange(previous, session);
 }
 
 function deposit(token, user) {
@@ -65,5 +81,5 @@ function isLoopback(req) {
 function _resetForTests() { memory = undefined; }
 
 module.exports = {
-  deposit, get, clear, getRelayUrl, isLoopback, _resetForTests, DEFAULT_RELAY,
+  deposit, get, clear, onChange, getRelayUrl, isLoopback, _resetForTests, DEFAULT_RELAY,
 };
