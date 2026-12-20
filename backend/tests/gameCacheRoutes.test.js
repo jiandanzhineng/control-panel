@@ -6,7 +6,9 @@ jest.mock('../services/gameCacheService', () => ({
 }));
 
 const gameCacheService = require('../services/gameCacheService');
-jest.mock('../services/gameReleaseService', () => ({ prepare: jest.fn(), getStatus: jest.fn() }));
+jest.mock('../services/gameReleaseService', () => ({
+  prepare: jest.fn(), getStatus: jest.fn(), select: jest.fn(), forgetCache: jest.fn(), isGameRunning: jest.fn(),
+}));
 const releases = require('../services/gameReleaseService');
 
 function createApp() {
@@ -36,7 +38,7 @@ describe('game cache routes', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.installed).toBe(true);
-    expect(releases.getStatus).toHaveBeenCalledWith('demo-game');
+    expect(releases.getStatus).toHaveBeenCalledWith('demo-game', { force: false, officialOnly: false });
   });
 
   it('POST install returns install result', async () => {
@@ -54,7 +56,7 @@ describe('game cache routes', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.localGamePath).toBe('/games/cache/demo-game/1.0.0/index.html');
-    expect(releases.prepare).toHaveBeenCalledWith('demo-game', {});
+    expect(releases.prepare).toHaveBeenCalledWith('demo-game', expect.objectContaining({ websiteInstall: true }));
   });
 
   it('maps service errors to HTTP status and code', async () => {

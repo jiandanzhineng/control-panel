@@ -124,6 +124,46 @@ describe('bridgeService lifecycle', () => {
     expect(mockInvokeDeviceCapability).toHaveBeenLastCalledWith('sk', 'lock', 'setOpen', { open: true });
   });
 
+  function lockSession(lockCalls) {
+    const bridge = require('../services/bridgeService');
+    const service = require('../services/deviceService');
+    const registry = require('../devices/registry');
+    service.getDeviceById.mockReturnValue({ id: 'lk', type: 'ZIDONGSUO' });
+    registry.getDeviceCapabilities.mockReturnValue(['lock', 'buttonInput']);
+    registry.hasCapability.mockImplementation((type, cap) => cap === 'lock' && ['SK02', 'ZIDONGSUO'].includes(type));
+    bridge.init({});
+    const ws = new FakeWs();
+    initSession(MockWebSocketServer.instance, ws, { lock: ['lk'] });
+    lockCalls.forEach((open, i) => ws.emit('message', Buffer.from(JSON.stringify({
+      id: 'l' + i, action: 'invoke', deviceId: 'lock', capability: 'lock', actionName: 'setOpen', params: { open },
+    }))));
+    mockInvokeDeviceCapability.mockClear();
+    return bridge;
+  }
+
+  it('releases a ZIDONGSUO lock the session locked on explicit exit', () => {
+    lockSession([false]).exitCurrent();
+    expect(mockInvokeDeviceCapability).toHaveBeenCalledWith('lk', 'lock', 'setOpen', { open: true });
+    expect(mockInvokeDeviceCapability).not.toHaveBeenCalledWith('lk', 'shock', 'stop', {});
+  });
+
+  it('leaves locks the session never locked or already released', () => {
+    lockSession([]).exitCurrent();
+    expect(mockInvokeDeviceCapability).not.toHaveBeenCalledWith('lk', 'lock', 'setOpen', expect.anything());
+    lockSession([false, true]).exitCurrent();
+    expect(mockInvokeDeviceCapability).not.toHaveBeenCalledWith('lk', 'lock', 'setOpen', expect.anything());
+  });
+
+  it('releases the lock outside an expired agent context', () => {
+    const agentControl = require('../services/agentControlService');
+    const bridge = lockSession([false]);
+    let seen = 'unset';
+    mockInvokeDeviceCapability.mockImplementation((id, cap) => { if (cap === 'lock') seen = agentControl.currentClientId(); });
+    agentControl.runWithClient('agent-x', () => bridge.exitCurrent());
+    mockInvokeDeviceCapability.mockImplementation(() => {});
+    expect(seen).toBeNull();
+  });
+
   it('resets active session on explicit exit', () => {
     const bridgeService = require('../services/bridgeService');
     bridgeService.init({});

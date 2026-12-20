@@ -170,9 +170,9 @@ function createBleMainIntegration({
         const targetOta = otaRequests.get(pending.requestId);
         const keepFinishing = expectedReboot === true || (preserveFinishingOta === true && targetOta?.finishing === true);
         finishAbortRequest(abortRequestId, {
-          ok: true,
-          aborted: !keepFinishing,
-          ...(keepFinishing && { code: 'BLE_OTA_CANNOT_ABORT_FINISHING' }),
+          ok: false,
+          aborted: false,
+          code: keepFinishing ? 'BLE_OTA_CANNOT_ABORT_FINISHING' : 'BLE_OTA_ABORT_UNCONFIRMED',
         });
       }
     }

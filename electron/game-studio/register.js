@@ -1,0 +1,52 @@
+const { createStore } = require('./store');
+const { createDevices } = require('./devices');
+const { createDiagnostics } = require('./diagnostics');
+const { getDeviceTypeName, getTypeCapabilityMap } = require('../../backend/devices/registry');
+
+function trusted(event, win, method) {
+  const frame = event.senderFrame;
+  if (!win || win.isDestroyed() || event.sender !== win.webContents || !frame || frame !== win.webContents.mainFrame) return false;
+  const expected = new URL(process.env.VITE_DEV_SERVER_URL || process.env.FRONTEND_URL);
+  const actual = new URL(frame.url);
+  if (actual.origin !== expected.origin || actual.pathname !== expected.pathname) return false;
+  if (method === 'devices.close' || method === 'cancel') return true;
+  return /^#\/plays\/studio(?:[?]|$)/.test(actual.hash) &&
+    (!method.startsWith('devices.') || (win.isVisible() && !win.isMinimized()));
+}
+
+module.exports = function register({ electron, getWindow, hardware, directory, subscribe }) {
+  const { record, recent } = createDiagnostics(directory);
+  const store = createStore(directory, electron.safeStorage, undefined, record);
+  const devices = createDevices(hardware, undefined, subscribe);
+  electron.ipcMain.handle('game-studio', async (event, method, data) => {
+    try {
+      if (!trusted(event, getWindow(), method)) throw new Error('请在本机游戏工坊操作');
+      if (method === 'diagnostics') return { value: await recent() };
+      if (method === 'models') return { value: Object.entries(getTypeCapabilityMap())
+        .map(([type, capabilities]) => ({ type, name: getDeviceTypeName(type), capabilities })) };
+      if (method === 'trace') {
+        if (/^(game\.(ready|error)|device\.)/.test(data.event)) record(data.event, data);
+        return {};
+      }
+      if (!method.startsWith('devices.')) return { value: await store(method, data) };
+      try {
+        const value = await devices(method, data);
+        if (['devices.open', 'devices.start', 'devices.close'].includes(method))
+          record(method, { project: data?.project, version: data?.version, count: data?.roles?.length });
+        return { value };
+      } catch (error) {
+        record('devices.error', { project: data?.project, version: data?.version, reason: 'device' });
+        throw error;
+      }
+    } catch (error) {
+      return { error: error.path ? '本地文件读写失败' : error.message || '操作失败' };
+    }
+  });
+};
+
+module.exports.guardNavigation = function guardNavigation(contents) {
+  contents.on('will-frame-navigate', event => {
+    if (!event.isMainFrame && /#\/plays\/studio(?:[?]|$)/.test(contents.getURL()) &&
+      event.url !== 'about:srcdoc' && event.url !== 'about:blank') event.preventDefault();
+  });
+};

@@ -92,6 +92,7 @@ function mockHost() {
   const listeners = new Set();
   const api = {
     status: { active: false, running: false, snapshot: null },
+    isHostGame: jest.fn(() => true),
     // 宿主（真实 gameHostService）提供：远程游戏服务据此注入核心输出限幅的操作记录钩子
     setRemoteOutputLogHook: jest.fn(),
     start: jest.fn((input) => {
@@ -102,7 +103,8 @@ function mockHost() {
         source: input.source,
         gameId: input.gameId,
         deviceMap: input.deviceMap || {},
-        snapshot: { running: true, phase: 'INITIAL_CALM', gameId: input.gameId, params: input.params || {} },
+        snapshot: { running: true, phase: 'INITIAL_CALM', gameId: input.gameId, params: input.params || {},
+          ...(input.release && { release: input.release }) },
       };
       return api.status;
     }),
@@ -229,6 +231,55 @@ function publish(broker, topic, envelope) {
 }
 
 describe('remote game service', () => {
+  test('mobile flat metadata pins the local release; mismatches fail before handoff', async () => {
+    const digest = 'a'.repeat(64);
+    const builtin = { kind: 'builtin', version: '1.2.3' };
+    const cached = { kind: 'cache', version: '1.2.3', packageSha256: digest, registrySource: 'https://game.undersilicon.cn/registry.json' };
+    const row = { id: 'web-counter', version: '1.2.3', release: builtin, runtimeMode: 'host', devices: [] };
+    const { owner, operator, host } = pair({ games: [row] });
+    await owner.create({ token: 'owner' });
+    await operator.join({ token: 'operator', joinCode: 'JOIN123' });
+    await owner.authorize();
+    await flush();
+    const command = (fields) => operator.command({ type: 'game.start', payload: { gameId: row.id, ...fields } });
+    expect(await command({ version: '9.0.0' })).toMatchObject({ ok: false, code: 'GAME_RELEASE_CHANGED' });
+    expect(await command({ version: row.version })).toMatchObject({ ok: true });
+    expect(host.start).toHaveBeenLastCalledWith(expect.objectContaining({ release: builtin }));
+    row.release = cached;
+    expect(await command({ version: row.version })).toMatchObject({ ok: false, code: 'GAME_RELEASE_CHANGED' });
+    expect(await command({ version: row.version, packageSha256: 'b'.repeat(64) })).toMatchObject({ ok: false, code: 'GAME_RELEASE_CHANGED' });
+    expect(await command({ version: row.version, packageSha256: digest.toUpperCase() })).toMatchObject({ ok: true });
+    expect(host.start).toHaveBeenLastCalledWith(expect.objectContaining({ release: cached, packageSha256: digest }));
+    owner.beforeHostStart = async () => { row.release = builtin; };
+    expect(await command({})).toMatchObject({ ok: true });
+    expect(host.start).toHaveBeenLastCalledWith(expect.objectContaining({ release: cached, packageSha256: digest }));
+    expect(host.start).toHaveBeenCalledTimes(3);
+  });
+
+  test('remote start and the replicated snapshot use one verified release identity', async () => {
+    const release = { kind: 'builtin', version: '1.2.3' };
+    const game = { id: 'surge-edging', runtimeMode: 'host', devices: [], release };
+    const verify = jest.spyOn(require('../services/gameReleaseService'), 'resolveLaunch').mockImplementation((id, expected) => {
+      if (id === game.id && expected.release.version === release.version) return game;
+      throw Object.assign(new Error('release differs'), { code: 'GAME_RELEASE_CHANGED' });
+    });
+    const { owner, operator, host } = pair({ games: [game] });
+    try {
+      await owner.create({ token: 'owner' });
+      await operator.join({ token: 'operator', joinCode: 'JOIN123' });
+      await owner.authorize();
+      await flush();
+      expect(operator.getStatus().games[0].release).toEqual(release);
+      const command = (selected) => operator.command({ type: 'game.start', payload: { gameId: game.id, release: selected } });
+      expect(await command({ ...release, version: '2.0.0' })).toMatchObject({ ok: false, code: 'GAME_RELEASE_CHANGED' });
+      expect(host.start).not.toHaveBeenCalled();
+      expect(await command(release)).toMatchObject({ ok: true });
+      expect(host.start).toHaveBeenCalledWith(expect.objectContaining({ release }));
+      await flush();
+      expect(operator.getStatus().snapshot.release).toEqual(release);
+    } finally { verify.mockRestore(); }
+  });
+
   test('remote start rejects unsupported games and invalid required device mappings', async () => {
     const { host, owner, operator } = pair({
       games: [{ id: 'pressure-edging-v2', runtimeMode: 'host', devices: [
@@ -862,13 +913,14 @@ describe('remote game service', () => {
     const before = broker.publishes.filter((item) => item.payload.type === 'game.snapshot').length;
     host.status = {
       active: false, running: false, ended: true,
-      snapshot: { running: false, ended: true, phase: 'ENDED', endReason: 'remote-stop' },
+      snapshot: { running: false, ended: true, phase: 'ENDED', endReason: 'remote-stop', gameSessionId: 'end-before-first' },
     };
     host.emitStatus?.();
     await flush();
     const after = broker.publishes.filter((item) => item.payload.type === 'game.snapshot');
     expect(after.length).toBeGreaterThan(before);
     expect(after[after.length - 1].payload.payload.ended).toBe(true);
+    expect(after.at(-1).payload.payload.gameSessionId).toBe('end-before-first');
   });
 
   test('game.patch carries only changed fields and stays silent when nothing changes', async () => {

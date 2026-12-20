@@ -26,6 +26,13 @@ test('all guide entries reference products in the price-free snapshot', () => {
   }
 });
 
+test('heart-rate trainer card recommends the dedicated workout kit', () => {
+  const kits = hardware['heart-rate-trainer'].items.filter(({ role }) => role === 'kit');
+  assert.deepEqual(kits.map(({ slug }) => slug), ['heart-rate-trainer']);
+  const kit = products.find(({ slug }) => slug === 'heart-rate-trainer');
+  assert.equal(kit.nameZh, '运动心率电击提醒套装');
+});
+
 test('all product links use the correct language and an accepted ref on every surface', () => {
   for (const [gameId, { items }] of Object.entries(hardware)) {
     for (const { slug } of items) {

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
+const { Script } = require('vm');
 const gameService = require('../services/gameService');
 const gameCacheService = require('../services/gameCacheService');
 const surgeCore = require('./cores/surge-edging-core');
@@ -77,7 +78,11 @@ class GameCoreResolver {
     const byId = new Map();
     for (const manifest of BUILTIN_MANIFESTS) {
       const row = this._rowFromManifest(manifest, 'builtin', '');
-      if (row) byId.set(row.id, row);
+      if (row) {
+        const game = this.getGameById(row.id);
+        if (!game?.cached && game?.release) row.release = game.release;
+        if (!game?.cached) byId.set(row.id, row);
+      }
     }
     for (const row of this._scanPackageRows()) byId.set(row.id, row);
     const rows = Array.from(byId.values());
@@ -122,17 +127,18 @@ class GameCoreResolver {
       }
       if (!pkg) continue;
       const row = this._rowFromManifest(pkg.manifest, 'package', game.folder || '');
-      if (row) rows.push(row);
+      if (row) rows.push({ ...row, ...(game.release && { release: game.release }),
+        ...(game.release?.packageSha256 && { packageSha256: game.release.packageSha256 }) });
     }
     return rows;
   }
 
-  isHostGame(gameId) {
+  isHostGame(gameId, game) {
     const id = String(gameId == null ? '' : gameId).trim();
     if (!id) return false;
-    if (Object.hasOwn(BUILTIN_CORES, id)) return true;
+    if (Object.hasOwn(BUILTIN_CORES, id) && !game?.cached) return true;
     try {
-      return !!this.resolveGamePackage(id);
+      return game ? game.runtime === 'host' : !!this.resolveGamePackage(id);
     } catch (error) {
       this._rememberError(`读取游戏包失败 ${id}：${error?.message || error}`);
       return false;
@@ -150,17 +156,24 @@ class GameCoreResolver {
     }
     const dir = stagedDir || this._packageDir(game);
     const html = this.readFile(path.join(dir, 'index.html'), 'utf8');
+    const corePath = this._corePath(dir, manifest.core);
     if (!/<script\b[^>]*\bsrc\s*=\s*["']\/bridge-api\/game-runtime-bridge\.js(?:\?[^"']*)?["']/i.test(html)
-        || !this.existsSync(this._corePath(dir, manifest.core))) invalid();
+        || !this.existsSync(corePath)) invalid();
+    if (stagedDir) {
+      // Parse, don't execute a downloaded module during install. A malformed core cannot replace
+      // the working selection merely because its hash and file path are valid.
+      try { new Script(Module.wrap(String(this.readFile(corePath, 'utf8'))), { filename: corePath }); }
+      catch (_) { invalid(); }
+    }
   }
 
   // 解析已安装游戏包：未安装 / 未声明 runtime:'host' 都返回 null
-  resolveGamePackage(gameId) {
+  resolveGamePackage(gameId, selected) {
     const id = String(gameId == null ? '' : gameId).trim();
     if (!id) return null;
     let game = null;
     try {
-      game = this.getGameById(id);
+      game = selected === undefined ? this.getGameById(id) : selected;
     } catch (error) {
       this._rememberError(`查询游戏失败 ${id}：${error?.message || error}`);
       return null;
@@ -254,10 +267,10 @@ class GameCoreResolver {
     return toPosix(gamePath).startsWith(CACHE_PREFIX);
   }
 
-  createCore(gameId, { params, random } = {}) {
+  createCore(gameId, { params, random, game } = {}) {
     const id = String(gameId == null ? '' : gameId).trim();
     if (!id) throw coreError('GAME_NOT_HOSTED', '缺少 gameId');
-    const pkg = this.resolveGamePackage(id);
+    const pkg = this.resolveGamePackage(id, game);
     if (pkg) {
       try {
         const Ctor = this._assertCore(this._loadPackageCore(pkg), pkg);
@@ -267,7 +280,7 @@ class GameCoreResolver {
         throw coreError('GAME_CORE_INVALID', `游戏包核心不可用：${error?.message || error}`);
       }
     }
-    if (Object.hasOwn(BUILTIN_CORES, id)) return new BUILTIN_CORES[id]({ params, random });
+    if (Object.hasOwn(BUILTIN_CORES, id) && !game?.cached) return new BUILTIN_CORES[id]({ params, random });
     throw coreError('GAME_NOT_HOSTED', `该游戏尚未接入 HostRuntime：${id}`);
   }
 

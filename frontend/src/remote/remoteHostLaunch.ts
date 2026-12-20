@@ -3,10 +3,53 @@
 // 两端各用自己安装的同一游戏包，版本不一致时提示旧的一端从游戏库更新（不静默退回本机跑）。
 // 版本判据与手机端 lib/core/remote_session/remote_game_version.dart 一致。
 
-export interface HostGameRow {
-  id: string
+import { releaseKey, type ReleaseIdentity } from '../play/gameCatalog.ts'
+
+export interface RemoteRelease {
   version?: string
+  packageSha256?: string | null
+  source?: string
+  release?: ReleaseIdentity
+}
+
+export interface HostGameRow extends RemoteRelease {
+  id: string
   runtimeMode?: string
+}
+
+// PC 发行身份不能降级为只比版本。手机只发平铺字段，只有内置游戏可以没有包摘要。
+export function matchesRemoteRelease(local: ReleaseIdentity, remote: RemoteRelease): boolean {
+  const peer = remote.release
+  if (local.kind === 'registry' || !local.version) return false
+  if (peer && (local.kind !== peer.kind || releaseKey(local) !== releaseKey(peer))) return false
+  if ((remote.version?.trim() || peer?.version) !== local.version) return false
+  const hash = (remote.packageSha256 || peer?.packageSha256 || '').trim().toLowerCase()
+  if (local.kind === 'builtin') return !hash && remote.source !== 'package'
+  return /^[a-f0-9]{64}$/.test(hash) && hash === local.packageSha256?.toLowerCase()
+}
+
+export function remoteReleaseKey(remote: RemoteRelease): string {
+  return JSON.stringify([remote.release && releaseKey(remote.release), remote.version, remote.packageSha256, remote.source])
+}
+
+// 手机 game.snapshot 可能只有局内状态；缺失的包身份取同一游戏的托管清单。
+export function sessionRemoteRelease(id: string, status: {
+  games?: HostGameRow[]; snapshot?: RemoteRelease | null; release?: ReleaseIdentity
+}): RemoteRelease | undefined {
+  const snapshot = status.snapshot
+  const release = snapshot?.release || status.release
+  if (release) return { release, version: snapshot?.version, packageSha256: snapshot?.packageSha256 }
+  const row = status.games?.find((game) => game.id === id && game.runtimeMode === 'host')
+  if (!snapshot?.version && !snapshot?.packageSha256) return row
+  return { ...row, version: snapshot.version || row?.version, packageSha256: snapshot.packageSha256 || row?.packageSha256 }
+}
+
+export function remoteStartFields(local: ReleaseIdentity, remote: RemoteRelease) {
+  return {
+    version: local.version,
+    ...(local.packageSha256 && { packageSha256: local.packageSha256 }),
+    ...(remote.release && { release: local }),
+  }
 }
 
 export interface RemoteHostLaunchInput {

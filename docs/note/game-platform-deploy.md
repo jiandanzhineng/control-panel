@@ -12,6 +12,7 @@
 
 - Linux 构建：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath`，scp 到 `/opt/game-platform/releases/<时间戳>`，`ln -sfn` 切 current，`systemctl restart game-platform`。
 - 2026-10-06 发版：`releases/20261006-155439`；回滚点 `releases/20260917-164315`（新表/新列向后兼容，旧程序不读）；发版前备份 `game-platform.db.bak.20261006-155439-pre-creator-payout`。
+- 2026-12-20 发版：`releases/20261220-new-official-f5287b2`（PR #41，本机审核 `stage --new-official`）；回滚点 `releases/20261215-catalog-4a31dea`；备份 `game-platform.db.bak.20261220-new-official-f5287b2`。同日用它首发官方 `reading-game` 1.1.10、`vocab-game` 1.3.1。
 - 生产程序不带 `--help`，直接执行会以默认配置在 cwd 建 `data/` 并尝试监听 8787，别在服务器上裸跑。
 - 首次投产必须在发布新游戏前调用一次 `/api/admin/registry/import`。生产 `GAME_PLATFORM_EXISTING_REGISTRY_URL` 用 `https://game.undersilicon.com/registry.json`；2026-09-05 已完成导入并在 QA 下架后恢复原 8 个游戏，备份后缀 `.bak.20260905-registry-restore`。
 - 重建 registry：`game-platform rebuild-registry`（加载 `/etc/game-platform/game-platform.env`）。

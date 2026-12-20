@@ -27,6 +27,13 @@ const monitorSpecByCapability = {
     { key: 'rr_interval', name: 'RR 间期', unit: 'ms', chart: false },
     { key: 'battery', name: '电量', unit: '%', chart: false },
   ],
+  breath: [
+    { key: 'breath_state', name: '呼吸状态', unit: '', visualization: 'breath', chart: false },
+    { key: 'breath_intensity', name: '呼吸强度', unit: '%' },
+    { key: 'sensitivity', name: '灵敏度', unit: '', chart: false },
+    { key: 'breath_action_en', name: '呼吸事件上报', unit: '', chart: false },
+    { key: 'battery', name: '电量', unit: '%', chart: false },
+  ],
 };
 
 function getMonitorSpec(capabilityKey) {

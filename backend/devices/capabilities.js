@@ -254,6 +254,47 @@ const attitude = {
   },
 };
 
+const breath = {
+  key: 'breath',
+  name: '呼吸监测',
+  value: {
+    source: { op: 'prop', key: 'breath_state' },
+    watch: ['breath_state'],
+  },
+  actions: {
+    calibrateNoise: (ctx) => ctx.sendMessage({ method: 'action', action: 'calibrate_noise' }),
+    setSensitivity: (ctx, params) => ctx.writeProps({
+      sensitivity: Math.round(Math.max(0, Math.min(100, Number(params.value) || 0))),
+    }),
+    setActionEnabled: (ctx, params) => ctx.writeProps({
+      breath_action_en: params.enabled ? 1 : 0,
+    }),
+  },
+  actionParams: {
+    calibrateNoise: {},
+    setSensitivity: { value: { type: 'number', min: 0, max: 100, default: 50 } },
+    setActionEnabled: { enabled: { type: 'boolean', default: false } },
+  },
+  events: {
+    stateChange: {
+      watch: [{ type: 'prop', key: 'breath_state' }],
+      trigger: () => true,
+    },
+    exhaleStart: {
+      watch: [{ type: 'msg', match: { method: 'action', action: 'exhale_start' } }],
+      trigger: () => true,
+    },
+    inhaleStart: {
+      watch: [{ type: 'msg', match: { method: 'action', action: 'inhale_start' } }],
+      trigger: () => true,
+    },
+    breathStop: {
+      watch: [{ type: 'msg', match: { method: 'action', action: 'breath_stop' } }],
+      trigger: () => true,
+    },
+  },
+};
+
 const motors = {
   key: 'motors',
   name: '多路电机',
@@ -325,6 +366,7 @@ const capabilityDefinitions = {
   heartRate,
   reporting,
   attitude,
+  breath,
   motors,
   estim,
   pump,
@@ -372,6 +414,7 @@ module.exports = {
   heartRate,
   reporting,
   attitude,
+  breath,
   motors,
   estim,
   pump,

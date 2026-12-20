@@ -969,14 +969,14 @@ function stepTilted(core, fromMs, toMs, sampleAt) {
 }
 
 describe('v1.0.2 起趴姿态、动作限制与急停', () => {
-  test('版本号 1.0.2，manifest 与 PARAMS 完全对齐且遵循只折叠不隐藏', () => {
+  test('版本号 1.0.3，manifest 与 PARAMS 完全对齐且遵循只折叠不隐藏', () => {
     const { VERSION } = require('../games/rc-car/game-core');
-    expect(VERSION).toBe('1.0.2');
+    expect(VERSION).toBe('1.0.3');
     const html = fs.readFileSync(path.join(CORE_DIR, 'index.html'), 'utf8');
     const match = html.match(/<script[^>]*\bid\s*=\s*["']game-manifest["'][^>]*>([\s\S]*?)<\/script>/i);
     expect(match).toBeTruthy();
     const manifest = JSON.parse(match[1]);
-    expect(manifest.version).toBe('1.0.2');
+    expect(manifest.version).toBe('1.0.3');
     const standardGroups = new Set(['core', 'difficulty', 'punish', 'reward', 'device', 'advanced', 'other']);
     for (const spec of [...PARAMS, ...manifest.params]) {
       expect(spec.hidden).toBeUndefined();
@@ -1358,5 +1358,250 @@ describe('v1.0.2 起趴姿态、动作限制与急停', () => {
 
     remoteApp.keyDown('Escape');
     expect(remoteApp.sent[remoteApp.sent.length - 1]).toEqual({ action: 'stop', payload: {} });
+  });
+});
+
+// ---- v1.0.3：压力传感器断线隔离与快速切向防误判 ----
+
+describe('v1.0.3 传感器断线与快速切换方向修复', () => {
+  test('提肛模式：压力传感器断线后清空旧数据，长时间不触发电击，重连后恢复判定', () => {
+    const core = calibrated({ addonMode: 1, pelvicDelta: 3, pelvicGraceSec: 2 }, { pressure: 10 });
+    // 先送一次低压力（8 < 13），开始计时但尚未到 2 秒宽限
+    stepLoop(core, 3050, 3500, () => still({ pressure: 8 }));
+    expect(core.snapshot().stats.violations).toBe(0);
+    expect(core.snapshot().addon.pressure).toBe(8);
+
+    // 压力传感器断开（IMU 依然持续在线；prop() 默认 deviceId='dev-1'）
+    const baseSeq = core.snapshot().prompt.seq;
+    const discRes = core.step({
+      nowMs: 3550,
+      events: [
+        ...imuEvents(still()),
+        { type: 'device-event', role: 'sensor', deviceId: 'dev-1', name: 'disconnected', payload: {} },
+      ],
+    });
+    expect(discRes.snapshot.addon.pressure).toBeNull();
+    expect(discRes.snapshot.addon.ok).toBeNull();
+    expect(discRes.snapshot.addon.state).toBe('no-sensor');
+    expect(discRes.snapshot.prompt.key).toBe('sensor_lost');
+
+    // 断开 10 秒（5 个提肛宽限周期）：绝不用旧数据电击
+    const offlineRuns = stepLoop(core, 3600, 13600, () => still());
+    expect(core.snapshot().stats.violations).toBe(0);
+    expect(core.snapshot().stats.shocks).toBe(0);
+    expect(effectsOf(offlineRuns, 'device.shock')).toEqual([]);
+    expect(promptsOf(offlineRuns, baseSeq + 1).map((row) => row.key)).not.toContain('violation');
+
+    // 压力传感器重连（宿主补发 seed=true 低压力 8kPa）：恢复 active，给满 2 秒宽限后才判违规
+    core.step({
+      nowMs: 13650,
+      events: [...imuEvents(still()), prop('pressure', 8, true)],
+    });
+    expect(core.snapshot().addon.state).toBe('active');
+    expect(core.snapshot().stats.violations).toBe(0);
+    stepLoop(core, 13700, 15500, () => still());
+    expect(core.snapshot().stats.violations).toBe(0);
+    const recoverRuns = stepLoop(core, 15550, 15800, () => still());
+    expect(core.snapshot().lastViolation.reason).toBe('pelvic');
+    expect(effectsOf(recoverRuns, 'device.shock')).toHaveLength(1);
+  });
+
+  test('同设备多角色断线（role=imu）与寸止模式断线重连 seed 锁存；空压力值不当作 0 kPa', () => {
+    const core = calibrated({ addonMode: 2, edgingMid: 8, edgingCritical: 15 }, { pressure: 5 });
+    // 同一个 deviceId 同时发 IMU 和压力
+    core.step({
+      nowMs: 3050,
+      events: [
+        ...imuEvents(still()).map((e) => ({ ...e, deviceId: 'combo-1' })),
+        { type: 'device-property', role: 'imu', deviceId: 'combo-1', name: 'pressure', value: 12 },
+      ],
+    });
+    expect(core.snapshot().addon.edgingPhase).toBe('MIDDLE');
+
+    // 收到 null / '' / 空白 / 空数组压力属性：忽略，不当成 0 kPa 覆盖，也不覆盖已绑定的 deviceId
+    core.step({
+      nowMs: 3100,
+      events: [
+        ...imuEvents(still()).map((e) => ({ ...e, deviceId: 'combo-1' })),
+        { type: 'device-property', role: 'imu', deviceId: 'bad-dev', name: 'pressure', value: null },
+        { type: 'device-property', role: 'imu', deviceId: 'bad-dev', name: 'pressure', value: '   ' },
+        { type: 'device-property', role: 'imu', deviceId: 'bad-dev', name: 'pressure', value: [] },
+      ],
+    });
+    expect(core.snapshot().addon.pressure).toBe(12);
+
+    // 另一台无关设备的延迟断线事件不能误杀当前在线设备
+    const wrongDisc = core.step({
+      nowMs: 3120,
+      events: [
+        ...imuEvents(still()).map((e) => ({ ...e, deviceId: 'combo-1' })),
+        { type: 'device-event', role: 'sensor', deviceId: 'old-sensor', name: 'disconnected', payload: {} },
+      ],
+    });
+    expect(wrongDisc.snapshot.addon.pressure).toBe(12);
+    expect(wrongDisc.snapshot.addon.state).toBe('active');
+
+    // 该设备断开（只带 role='imu'）：同时标记 IMU 离线并清空压力状态
+    const disc = core.step({
+      nowMs: 3150,
+      events: [{ type: 'device-event', role: 'imu', deviceId: 'combo-1', name: 'disconnected', payload: {} }],
+    });
+    expect(disc.snapshot.sensorOnline).toBe(false);
+    expect(disc.snapshot.addon.pressure).toBeNull();
+    expect(disc.snapshot.addon.edgingPhase).toBeNull();
+    expect(disc.snapshot.addon.state).toBe('no-sensor');
+
+    // 重连并补发 seed 临界压力 18kPa：只锁存不误电
+    const reconn = core.step({
+      nowMs: 4000,
+      events: [
+        ...imuEvents(still()).map((e) => ({ ...e, deviceId: 'combo-1' })),
+        { type: 'device-property', role: 'imu', deviceId: 'combo-1', name: 'pressure', value: 18, seed: true },
+      ],
+    });
+    expect(reconn.snapshot.sensorOnline).toBe(true);
+    expect(reconn.snapshot.addon.edgingPhase).toBe('EDGING');
+    expect(reconn.effects.filter((e) => e.type === 'device.shock')).toEqual([]);
+  });
+
+  test('快速切换方向：前进达标后松开并立刻停止再切左转，不误判 not-stopped 违规', () => {
+    const core = calibrated({ reactionSec: 3, stopGraceSec: 1.5, turnDeg: 20 });
+    // 按住前进并爬行超过 reactionSec（触发 judged = true）
+    core.action('press', { cmd: 'forward' }, 3500);
+    stepLoop(core, 3550, 7000, (t) => crawling(t), { refill: { cmd: 'forward', nextAt: 3900 } });
+    expect(core.snapshot().command).toMatchObject({ cmd: 'forward', status: 'ok' });
+
+    // 松开前进后玩家立刻静止，200ms 后紧接着按左转（此时 1 秒滑动窗口内仍残留刚才爬行样本）
+    core.action('release', { cmd: 'forward' }, 7050);
+    stepLoop(core, 7100, 7250, () => still());
+    expect(core.snapshot().motion.moving).toBe(true); // 确认滑窗余波仍在
+
+    const turnRes = core.action('press', { cmd: 'left' }, 7250);
+    expect(turnRes.effects.filter((e) => e.type === 'device.shock')).toEqual([]);
+    expect(turnRes.snapshot.stats.violations).toBe(0);
+    expect(turnRes.snapshot.stats.violatedCommands).toBe(0);
+    expect(turnRes.snapshot.phase).toBe('TURNING');
+    expect(turnRes.snapshot.command.cmd).toBe('left');
+
+    // 随后正常完成左转 25°
+    core.action('release', { cmd: 'left' }, 7350);
+    const turnRuns = stepLoop(core, 7400, 10300, (t) => still({ deg: Math.min(25, (t - 7250) * 0.02) }));
+    expect(effectsOf(turnRuns, 'device.shock')).toEqual([]);
+    expect(core.snapshot().stats.violations).toBe(0);
+    expect(core.snapshot().stats.completed).toBe(1);
+    expect(core.snapshot().phase).toBe('STOPPED');
+  });
+
+  test('stopGraceSec 小于 1 秒时：松开前进立刻静止，到期结算不被松开前爬行样本污染', () => {
+    const core = calibrated({ reactionSec: 3, stopGraceSec: 0.5 });
+    core.action('press', { cmd: 'forward' }, 3500);
+    stepLoop(core, 3550, 7000, (t) => crawling(t), { refill: { cmd: 'forward', nextAt: 3900 } });
+    core.action('release', { cmd: 'forward' }, 7050);
+    const runs = stepLoop(core, 7100, 7800, () => still());
+    expect(effectsOf(runs, 'device.shock')).toEqual([]);
+    expect(core.snapshot().stats.violations).toBe(0);
+    expect(core.snapshot().stats.completed).toBe(1);
+  });
+
+  test('game.js：按住前进直接切左转时不先发多余 release，直接发 press(left)', () => {
+    const gameJs = fs.readFileSync(path.join(CORE_DIR, 'game.js'), 'utf8');
+    const vm = require('vm');
+    const docListeners = {};
+    const cmdBtns = ['forward', 'backward', 'left', 'right', 'stand', 'prone'].map((cmd) => ({
+      tagName: 'BUTTON',
+      disabled: false,
+      textContent: '',
+      innerHTML: '',
+      style: {},
+      classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+      getAttribute: (k) => (k === 'data-cmd' ? cmd : null),
+      setAttribute: () => {},
+      addEventListener: () => {},
+    }));
+    const dummy = {
+      tagName: 'DIV',
+      disabled: false,
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      style: {},
+      appendChild: () => {},
+      setAttribute: () => {},
+      getAttribute: () => null,
+      closest: () => ({ setAttribute: () => {} }),
+      classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+      addEventListener: () => {},
+    };
+    const sent = [];
+    let snapshotCb = null;
+    const context = {
+      window: {
+        GameRuntimeBridge: {
+          mode: 'remote',
+          onSnapshot: (cb) => { snapshotCb = cb; },
+          sendAction: (action, payload) => { sent.push({ action, payload }); return Promise.resolve(); },
+          start: () => {},
+        },
+        addEventListener: () => {},
+        matchMedia: () => ({ matches: true }),
+      },
+      GameI18n: { t: (zh) => zh, locale: () => 'zh', apply: () => {} },
+      document: {
+        readyState: 'complete',
+        hidden: false,
+        createElement: () => dummy,
+        createElementNS: () => dummy,
+        querySelector: () => dummy,
+        querySelectorAll: (sel) => (sel === '[data-cmd]' ? cmdBtns : []),
+        addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+        removeEventListener: () => {},
+      },
+      Audio: function Audio() { return { addEventListener: () => {}, removeEventListener: () => {}, play: () => Promise.resolve(), pause: () => {} }; },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      Date, Math, Number, String, Object, Array, console,
+    };
+    context.window.document = context.document;
+    vm.runInNewContext(gameJs, context);
+    snapshotCb({ authorized: true }, { running: true, ended: false, paused: false, phase: 'STOPPED', posture: 'prone', startedAtMs: 100 });
+    const fireKey = (code) => (docListeners.keydown || []).forEach((fn) => fn({ code, key: code, repeat: false, target: { tagName: 'BODY' }, preventDefault: () => {} }));
+    fireKey('KeyW');
+    fireKey('KeyA');
+    expect(sent.map((row) => `${row.action}:${row.payload.cmd}`)).toEqual(['press:forward', 'press:left']);
+  });
+
+  test('前进达标后直接切左转（不经过 release）：中性取代、不误判 not-stopped', () => {
+    const core = calibrated({ reactionSec: 3, stopGraceSec: 1.5, turnDeg: 20 });
+    core.action('press', { cmd: 'forward' }, 3500);
+    stepLoop(core, 3550, 7000, (t) => crawling(t), { refill: { cmd: 'forward', nextAt: 3900 } });
+    expect(core.snapshot().command).toMatchObject({ cmd: 'forward', status: 'ok' });
+    const switched = core.action('press', { cmd: 'left' }, 7050);
+    expect(switched.effects.filter((e) => e.type === 'device.shock')).toEqual([]);
+    expect(switched.snapshot.stats.violations).toBe(0);
+    expect(switched.snapshot.phase).toBe('TURNING');
+    expect(switched.snapshot.command.cmd).toBe('left');
+    expect(core.rt.pendingCheck).toBeNull();
+  });
+
+  test('IMU 断线同批紧跟恢复属性：立即清理并重开反应窗口，不按旧 deadline 立刻判违规', () => {
+    const core = calibrated({ reactionSec: 3 });
+    core.action('press', { cmd: 'forward' }, 3500);
+    stepLoop(core, 3550, 6400, () => still(), { refill: { cmd: 'forward', nextAt: 3900 } });
+    // 原 deadline = 6500；6450 同批先断线再恢复，恢复后应重新给 3 秒窗口（deadline = 9450）
+    const res = core.step({
+      nowMs: 6450,
+      events: [
+        { type: 'device-event', role: 'imu', deviceId: 'dev-1', name: 'disconnected', payload: {} },
+        ...imuEvents(still()),
+      ],
+    });
+    expect(res.snapshot.sensorOnline).toBe(true);
+    expect(res.snapshot.command.deadlineMs).toBe(9450);
+    // 过原 deadline 6500 不应判违规
+    const after = stepLoop(core, 6500, 7000, () => still(), { refill: { cmd: 'forward', nextAt: 6600 } });
+    expect(effectsOf(after, 'device.shock')).toEqual([]);
+    expect(core.snapshot().stats.violations).toBe(0);
   });
 });

@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; frame-src 'self' about:; style-src 'unsafe-inline' data:; media-src data:; img-src data:; font-src data:; connect-src data:; form-action 'none'; base-uri 'none'">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101214;color:#f2f2f3;font:14px system-ui,sans-serif;color-scheme:dark}
+main{height:100dvh;display:grid;grid-template-columns:minmax(0,1fr) 280px}
+#stage,iframe{height:100%;width:100%;min-width:0;border:0;display:block;background:#111}
+aside{overflow:auto;padding:16px;background:#1b1d20;border-left:1px solid #323539}
+h3{font-size:14px;margin:0 0 5px;overflow-wrap:anywhere}small{color:#99aba9;font-family:monospace}
+button,input,select{padding:7px 9px;border-radius:5px;border:1px solid #43464c;background:#25282e;color:inherit;font:inherit;max-width:100%}
+button{cursor:pointer}button:hover{border-color:#dcc080}button.primary{background:#e9c779;color:#181610;border-color:transparent;font-weight:600}
+button:disabled{opacity:.5;cursor:default}section{display:flex;gap:7px;margin:12px 0;flex-wrap:wrap;align-items:center}
+label{display:block;overflow-wrap:anywhere;font-size:13px;color:#ced3d9;margin:10px 0}
+input:not([type=checkbox]),select{width:100%;margin:4px 0}input[type=range]{accent-color:#e9c779;padding:0}
+summary{font-weight:600;cursor:pointer}details{border-top:1px solid #34383c;padding:12px 0}
+pre{font:12px/1.65 monospace;overflow-wrap:anywhere;white-space:pre-wrap;max-height:265px;overflow:auto;color:#a4d6cb}
+#stage:empty:before{content:'预览已停止';display:grid;place-items:center;height:100%;color:#969da8}
+#expand{display:none}
+@media(max-width:720px){main{display:block}#stage{height:65dvh;min-height:260px}aside{border:0;padding-bottom:32px}body.wide #stage{height:100dvh}#expand{display:inline-block}}
+</style>
+</head>
+<body>
+<main>
+  <div id="stage"></div>
+  <aside>
+    <h3 id="title"></h3><small id="version"></small>
+    <section><button id="restart" class="primary">重新运行</button><button id="stop">停止</button><button id="expand">全高</button></section>
+    <details open><summary>虚拟设备</summary><div id="devices"></div></details>
+    <details><summary>启动参数 · 重启生效</summary><div id="params"></div></details>
+    <details open><summary>运行日志</summary><pre id="logs"></pre><button id="clear">清空</button></details>
+  </aside>
+</main>
+<script>
+'use strict';
+const data = /*LAB_DATA*/;
+const {meta, resources, core} = data;
+const $ = id => document.getElementById(id);
+const params = Object.fromEntries((meta.params || []).map(p => [p.key, p.default]));
+const lines = [];
+let frame;
+function log(text) {
+  lines.push(`${new Date().toTimeString().slice(0,8)}  ${text}`);
+  if (lines.length > 100) lines.shift();
+  $('logs').textContent = lines.join('\n');
+  $('logs').scrollTop = $('logs').scrollHeight;
+}
+const send = message => frame?.contentWindow.postMessage(message, '*');
+function stop() {
+  send({ type:'stop' });
+  frame?.remove();
+  frame = null;
+  $('stop').disabled = true;
+  log('停止 · 虚拟设备已复位');
+}
+function start() {
+  if (frame) stop();
+  const template = document.createElement('template');
+  template.innerHTML = data.html;
+  const content = template.content;
+  content.querySelectorAll('base,meta[http-equiv],iframe,object,embed').forEach(n => n.remove());
+  for (const node of content.querySelectorAll('[src],link[href]')) {
+    const key = node.hasAttribute('src') ? 'src' : 'href';
+    const name = node.getAttribute(key).replace(/^\.\//,'').split(/[?#]/)[0];
+    if (name.startsWith('/bridge-api/') || name === 'game-core.js') { node.remove(); continue; }
+    if (Object.hasOwn(resources, name)) node.setAttribute(key, resources[name]);
+  }
+  const script = text => '<script src="data:text/javascript;charset=utf-8,' + encodeURIComponent(text) + '"><\/script>';
+  const init = `(${data.bridge})(${JSON.stringify(meta)},${JSON.stringify(params)},${JSON.stringify(resources)});`;
+  const host = core ? script(`(function(module){\n${core}\nwindow.startLabCore(module.exports);})({exports:{}});`) : '';
+  for (const checkbox of $('devices').querySelectorAll('input[type=checkbox]')) checkbox.checked = !checkbox.dataset.button;
+  for (const field of $('devices').querySelectorAll('input:not([type=checkbox])')) field.value = field.type === 'range' ? '0' : '';
+  frame = document.createElement('iframe');
+  frame.title = '虚拟设备预览';
+  frame.sandbox = 'allow-scripts';
+  frame.referrerPolicy = 'no-referrer';
+  frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'; worker-src \'none\'; object-src \'none\'">' +
+    script(init) + script(data.i18n) + host + template.innerHTML;
+  $('stage').replaceChildren(frame);
+  $('stop').disabled = false;
+  log('启动 · ' + data.hash.slice(0,8));
+}
+window.addEventListener('message', e => {
+  if (!frame || e.source !== frame.contentWindow || typeof e.data?.text !== 'string') return;
+  log(e.data.text.slice(0,4096));
+  if (e.data.kind === 'end') stop();
+});
+function label(container, text) {
+  const row = document.createElement('label');
+  row.textContent = text;
+  $(container).append(row);
+  return row;
+}
+for (const p of meta.params || []) {
+  const row = label('params', p.label || p.key);
+  const choices = Array.isArray(p.options) ? p.options : [];
+  const field = document.createElement(choices.length ? 'select' : 'input');
+  if (choices.length) {
+    for (const item of choices) field.add(new Option(item.label ?? item, item.value ?? item));
+  } else field.type = typeof p.default === 'boolean' ? 'checkbox' : typeof p.default === 'number' ? 'number' : 'text';
+  field.checked = p.default === true;
+  field.value = p.default ?? '';
+  for (const key of ['min','max','step']) if (p[key] !== undefined) field[key] = p[key];
+  field.onchange = () => {
+    params[p.key] = field.type === 'checkbox' ? field.checked : typeof p.default === 'number' ? Number(field.value) : field.value;
+  };
+  row.append(field);
+}
+const inputs = {weight:5000,heartRate:240,sphincterPressure:255,tiptoePressure:255,distance:2000,buttonInput:1,attitude:0};
+for (const d of meta.devices || []) {
+  const row = label('devices', d.label || d.id);
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox'; toggle.checked = true;
+  toggle.onchange = () => {
+    const name = toggle.checked ? 'connected' : 'disconnected';
+    send({role:d.id, type:'device-event', name});
+    log(`${d.id} ${name}`);
+  };
+  row.prepend(toggle);
+  for (const cap of d.capabilities || []) {
+    if (!Object.hasOwn(inputs, cap)) continue;
+    if (cap === 'buttonInput') {
+      for (const name of ['button0','button1']) {
+        const pressed = document.createElement('input');
+        pressed.type = 'checkbox';
+        pressed.dataset.button = name;
+        pressed.onchange = () => {
+          send({role:d.id, type:'device-property', name, value:Number(pressed.checked)});
+          log(`IN ${d.id}.${name} ${Number(pressed.checked)}`);
+        };
+        label('devices', name).prepend(pressed);
+      }
+      continue;
+    }
+    if (cap === 'distance') {
+      for (const method of ['low', 'high']) {
+        const button = document.createElement('button');
+        button.textContent = method === 'low' ? '低位' : '高位';
+        button.onclick = () => {
+          send({role:d.id, type:'device-event', name:method});
+          log(`IN ${d.id}.${method}`);
+        };
+        $('devices').append(button);
+      }
+    }
+    const field = document.createElement('input');
+    const name = cap === 'attitude' ? 'quat' : cap;
+    field.type = inputs[cap] ? 'number' : 'text';
+    field.placeholder = cap === 'attitude' ? '[1,0,0,0]' : name;
+    const sendValue = () => {
+      try {
+        const value = JSON.parse(field.value);
+        send({role:d.id, type:cap === 'attitude' ? 'device-property' : 'sensor', name, value});
+        log(`IN ${d.id}.${name} ${field.value}`);
+      } catch { log('请输入数值或 JSON 数组'); }
+    };
+    field.onchange = sendValue;
+    const group = label('devices', ({weight:'重量 (g)', heartRate:'心率 (BPM)', sphincterPressure:'气压', tiptoePressure:'踮脚压力', distance:'距离 (mm)', quat:'姿态四元数'})[name] || name);
+    group.append(field);
+    if (inputs[cap]) {
+      const slider = document.createElement('input');
+      slider.type = 'range'; slider.min = '0'; slider.max = inputs[cap]; slider.value = '0';
+      slider.oninput = () => { field.value = slider.value; };
+      slider.onchange = sendValue;
+      group.append(slider);
+    }
+  }
+}
+$('title').textContent = meta.title + ' · 仅模拟';
+$('version').textContent = `v${meta.version} / ${data.hash.slice(0,8)}`;
+$('restart').onclick = start;
+$('stop').onclick = stop;
+$('expand').onclick = () => { document.body.classList.toggle('wide'); window.scrollTo(0,0); };
+$('clear').onclick = () => { lines.length = 0; $('logs').textContent = ''; };
+start();
+</script>
+</body></html>

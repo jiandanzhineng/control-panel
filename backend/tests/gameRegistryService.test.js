@@ -137,6 +137,41 @@ describe('gameRegistryService', () => {
     expect(detail.i18n.en.title).toBe('Manifest EN');
   });
 
+  it('trusts official flags and legacy builtin hints only from the exact official source', async () => {
+    const service = require('../services/gameRegistryService');
+    const builtin = require('../services/gameService').scanHtmlGames()[0];
+    const row = (id, extra) => ({ ...registry().games[0], id, ...extra });
+    mockRegistry({ schemaVersion: 2, games: [
+      row(builtin.id, {}),
+      row('former-builtin', { source: 'builtin' }),
+      row('reviewed-community', { source: 'builtin', official: false, test: true, manifest: { test: false } }),
+      row('official-v2', { official: true, test: false, manifest: { test: true }, releaseNotes: 'New', minClientVersion: '200.0.0' }),
+      row('unmarked-community', { source: 'online' }),
+    ] });
+    expect((await service.listForClient()).games).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: builtin.id })]));
+    expect((await service.getGameById('official-v2')).official).toBe(false);
+    process.env.GAME_REGISTRY_URL = service.DEFAULT_SOURCE;
+    const official = await service.listForClient({ force: true });
+    expect(official).toMatchObject({ officialSource: true, clientVersion: expect.any(String) });
+    expect(official.games).toMatchObject([
+      { id: builtin.id, official: true }, { official: true }, { official: false, test: true },
+      { official: true, test: false, releaseNotes: 'New', minClientVersion: '200.0.0', compatible: false }, { official: false },
+    ]);
+    expect(global.fetch).toHaveBeenLastCalledWith(service.DEFAULT_SOURCE, expect.objectContaining({ redirect: 'error' }));
+  });
+
+  it('coalesces concurrent forced requests without committing an obsolete response', async () => {
+    const service = require('../services/gameRegistryService');
+    let finish;
+    global.fetch = jest.fn(() => new Promise((resolve) => { finish = resolve; }));
+    const list = service.listForClient({ force: true });
+    const detail = service.getGameById('demo', { force: true });
+    finish({ ok: true, json: async () => registry('2.0.0') });
+    expect((await list).games[0].version).toBe('2.0.0');
+    expect((await detail).version).toBe('2.0.0');
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('returns the fetch error when no cached registry is available', async () => {
     global.fetch = jest.fn().mockRejectedValue(new Error('offline'));
     const service = require('../services/gameRegistryService');
@@ -189,6 +224,43 @@ describe('gameRegistryService', () => {
     expect(await service.listForClient()).toMatchObject({
       source: original, games: fresh.games, fetchedAt: fresh.fetchedAt, stale: true,
     });
+  });
+
+  it('recovers only same-source, same-id, same-version and same-digest package evidence', async () => {
+    const source = process.env.GAME_REGISTRY_URL;
+    const old = {
+      ...registry().games[0], packageSha256: 'a'.repeat(64), packageUrl: 'packages/old.zip',
+      files: [{ path: 'index.html', size: 42, sha256: 'c'.repeat(64) }],
+    };
+    require('../utils/fileStorage').setItem('game-registry-cache', { source, data: { games: [old] } });
+    mockRegistry({ games: [{ ...old, packageSha256: 'b'.repeat(64), files: undefined, packageUrl: 'packages/new.zip' }] });
+    await require('../services/gameRegistryService').loadRegistry({ force: true });
+    jest.resetModules();
+    const service = require('../services/gameRegistryService');
+    const fetch = global.fetch.mockClear();
+    expect(service.getCachedPackage({ ...old, packageSha256: old.packageSha256.toUpperCase() }))
+      .toMatchObject({ packageUrl: old.packageUrl, files: old.files });
+    expect(service.getCachedPackage({ ...old, packageSha256: 'b'.repeat(64) }).files).toBeUndefined();
+    expect(service.getCachedPackage({ ...old, version: '2.0.0' })).toBeNull();
+    expect(service.getCachedPackage({ ...old, id: 'other' })).toBeNull();
+    process.env.GAME_REGISTRY_URL = 'https://other.example.test/registry.json';
+    expect(service.getCachedPackage(old)).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps historical inventory for the same package if a subsequent catalog omits it', async () => {
+    const row = {
+      ...registry().games[0], packageSha256: 'a'.repeat(64), packageUrl: 'packages/old.zip',
+      files: [{ path: 'index.html', size: 42, sha256: 'c'.repeat(64) }],
+    };
+    const service = require('../services/gameRegistryService');
+    mockRegistry({ games: [row] });
+    await service.loadRegistry();
+    for (const files of [undefined, []]) {
+      mockRegistry({ games: [{ ...row, files }] });
+      await service.loadRegistry({ force: true });
+      expect(service.getCachedPackage(row).files).toEqual(row.files);
+    }
   });
 
   it.each([

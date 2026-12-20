@@ -117,13 +117,13 @@
     ]
   },
   "heart-rate-trainer": {
-    "summary": "运动心率电击提醒套装一站配齐心率带与电击设备；已有电击设备或心率带的也可按需单买，并可选配震动预警与自动锁。",
-    "summaryEn": "The Heart Rate Workout Coach Kit includes both the heart rate strap and shock device. You can also buy individual components if you already own some, plus optional vibration warning and auto lock.",
+    "summary": "推荐运动心率电击提醒套装（基础版含蓝牙心率带、寸止01主机与电极贴，完整版另含自动锁）；已有设备可单配蓝牙心率带、电击主机与电极贴；可选配跳蛋震动预警。",
+    "summaryEn": "Recommended: Heart Rate Workout Coach Kit (base includes a Bluetooth heart rate strap, CunZhi-01 main unit and electrode pads; full version adds an auto lock). Existing gear can pair a standalone Bluetooth heart rate strap, shock main unit and electrode pads. Vibration warning is optional.",
     "docPath": "/docs/player/heart-rate-trainer",
     "items": [
-      { "slug": "heart-rate-trainer", "role": "kit", "note": "运动心率电击提醒完整套装，含心率带与电击设备。", "noteEn": "Complete workout coach kit with heart rate strap and shock device." },
-      { "slug": "heart-rate-strap", "role": "required", "note": "分体方案的标准蓝牙心率带（胸带）。", "noteEn": "Standard Bluetooth heart rate chest strap for a separate-component setup." },
-      { "slug": "cunzhi01-host", "role": "required", "note": "分体方案的电击主机，需搭配电极贴。", "noteEn": "Standalone shock main unit; pair with electrode pads." },
+      { "slug": "heart-rate-trainer", "role": "kit", "note": "一套配齐心率带、电击主机与电极贴，完整版另含自动锁。", "noteEn": "Complete kit with heart rate strap, shock main unit and electrode pads; the full version adds an auto lock." },
+      { "slug": "heart-rate-strap", "role": "required", "note": "套装已含胸带；已有设备可单买蓝牙心率带。", "noteEn": "Included in the kit; buy separately if using existing gear." },
+      { "slug": "cunzhi01-host", "role": "required", "note": "已有分体主机可替代套装，搭配电极贴。", "noteEn": "Use your existing standalone main unit with electrode pads instead of the kit." },
       { "slug": "electrode-pad-wire", "role": "required", "note": "选用分体电击主机时需配电极贴和线。", "noteEn": "Pair these electrode pads and wire with the standalone main unit." },
       { "slug": "mini-vibe-2", "role": "optional", "note": "低心率容忍期内先震动预警提醒加速。", "noteEn": "Provides vibration warning before shock during the low-HR grace window." },
       { "slug": "zidongsuo-auto-lock", "role": "optional", "note": "运动开始自动上锁，坚持完成时长后解锁。", "noteEn": "Locks at start and unlocks automatically upon finishing the workout." }

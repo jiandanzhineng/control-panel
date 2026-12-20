@@ -1,0 +1,204 @@
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { checkGame, parseReply, buildMessages, convertLegacyFeedback } = require('./game');
+
+const projectId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+
+function endpoint(value) {
+  let url;
+  try { url = new URL(value); } catch { throw new Error('请填写完整的 API 地址'); }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.username || url.password || url.search || url.hash ||
+      !(url.protocol === 'https:' || (local && url.protocol === 'http:'))) {
+    throw new Error('仅支持 HTTPS 或本机 HTTP，地址不能包含凭据、参数或片段');
+  }
+  const base = url.href.replace(/\/+$/, '');
+  return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+}
+
+async function complete(config, key, messages, signal, onStatus) {
+  const response = await fetch(endpoint(config.baseUrl), {
+    method: 'POST', redirect: 'error', signal,
+    headers: { 'Content-Type': 'application/json', ...(key && { Authorization: `Bearer ${key}` }) },
+    body: JSON.stringify({ model: config.model, stream: false, messages }),
+  });
+  onStatus(response.status);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`模型请求失败 (HTTP ${response.status})，请检查地址、模型、密钥和额度`);
+  }
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of response.body) {
+    bytes += chunk.length;
+    if (bytes > 2 * 1024 * 1024) throw new Error('模型响应过大');
+    chunks.push(chunk);
+  }
+  let choice;
+  try { choice = JSON.parse(Buffer.concat(chunks).toString('utf8')).choices[0]; }
+  catch { throw new Error('接口未返回兼容的对话响应'); }
+  const text = choice?.message?.content;
+  if (choice?.finish_reason === 'length') throw new Error('模型输出被截断，请简化需求或换用支持更长输出的模型');
+  if (typeof text !== 'string' || !text.trim() || (key && text.includes(key))) throw new Error('模型响应为空或包含敏感信息');
+  return text;
+}
+
+async function atomicWrite(file, data) {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  try {
+    await fs.writeFile(temp, JSON.stringify(data), { mode: 0o600 });
+    await fs.rename(temp, file);
+  } finally { await fs.unlink(temp).catch(() => {}); }
+}
+
+function createStore(directory, secureStorage, completion = complete, record = () => {}) {
+  const configFile = path.join(directory, 'model.json');
+  const projects = path.join(directory, 'projects');
+  let generation;
+  let writing = false;
+  function file(id) {
+    if (typeof id !== 'string' || !projectId.test(id)) throw new Error('作品编号无效');
+    return path.join(projects, `${id}.json`);
+  }
+  async function read(id) {
+    const p = JSON.parse(await fs.readFile(file(id), 'utf8'));
+    if (p.id !== id || !Array.isArray(p.turns) || !Array.isArray(p.versions)) throw new Error('作品文件损坏');
+    return p;
+  }
+  async function list() {
+    const rows = [];
+    const entries = await fs.readdir(projects).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const { id, title, current, updated } = await read(name.slice(0, -5));
+        rows.push({ id, title, updated, current });
+      } catch { /* An unreadable document must not hide the rest of the library. */ }
+    }
+    return rows.sort((a, b) => b.updated - a.updated);
+  }
+  async function config() {
+    try { return JSON.parse(await fs.readFile(configFile, 'utf8')); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return { baseUrl: '', model: '', secret: '' };
+    }
+  }
+  const publicConfig = ({ baseUrl, model, secret }) => ({ baseUrl, model, hasKey: Boolean(secret) });
+  async function configure({ baseUrl, model, key = '' }) {
+    baseUrl = baseUrl.trim();
+    model = model.trim();
+    const address = endpoint(baseUrl);
+    if (!model || model.length > 200) throw new Error('请填写模型名称');
+    const prev = await config();
+    let secret = '';
+    if (key.trim()) {
+      if (!secureStorage.isEncryptionAvailable() || secureStorage.getSelectedStorageBackend?.() === 'basic_text')
+        throw new Error('系统安全存储不可用，未保存密钥');
+      secret = secureStorage.encryptString(key.trim()).toString('base64');
+    } else if (prev.secret && address === endpoint(prev.baseUrl)) {
+      secret = prev.secret;
+    } else if (!address.startsWith('http:')) {
+      throw new Error('请为这个 API 地址输入密钥');
+    }
+    const next = { baseUrl, model, secret };
+    await atomicWrite(configFile, next);
+    return publicConfig(next);
+  }
+  async function update(method, data, attempt) {
+    if (method === 'configure') return configure(data);
+    if (method === 'clear') {
+      await fs.unlink(configFile).catch(e => { if (e.code !== 'ENOENT') throw e; });
+      return publicConfig(await config());
+    }
+    if (method === 'delete') {
+      await fs.unlink(file(data.id));
+      record('game.delete', { project: data.id });
+      return;
+    }
+    const project = data.id ? await read(data.id) : { id: randomUUID(), versions: [], turns: [], current: 0 };
+    if (method === 'checkout') {
+      const chosen = project.versions.find(v => v.version === data.version);
+      if (!chosen) throw new Error('版本不存在');
+      project.current = chosen.version;
+      project.title = chosen.title;
+    } else {
+      let result;
+      const prompt = data.prompt?.trim();
+      if (method === 'chat') {
+        Object.assign(attempt, { project: project.id, base: project.current, reason: 'config' });
+        record('chat.begin', { ...attempt, reason: undefined, chars: prompt?.length });
+        if (!prompt || prompt.length > 6000) throw new Error('请输入 1 到 6000 字的描述');
+        generation = new AbortController();
+        const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(180000)]);
+        const cfg = await config();
+        if (!cfg.model) throw new Error('请先配置模型');
+        const key = cfg.secret ? secureStorage.decryptString(Buffer.from(cfg.secret, 'base64')) : '';
+        if (key && prompt.includes(key)) throw new Error('不要在对话中输入密钥');
+        try {
+          attempt.reason = 'request';
+          const raw = await completion(cfg, key, buildMessages(project, prompt), signal, status => {
+            attempt.status = status;
+            attempt.reason = 'response';
+            record('chat.http', { ...attempt, reason: undefined, ms: Date.now() - attempt.start });
+          });
+          signal.throwIfAborted();
+          record('chat.reply', { ...attempt, reason: undefined, chars: raw.length, ms: Date.now() - attempt.start });
+          attempt.reason = 'validation';
+          result = parseReply(raw);
+        } catch (error) {
+          if (signal.aborted) {
+            attempt.reason = generation.signal.aborted ? undefined : 'timeout';
+            throw new Error(generation.signal.aborted ? '已取消生成' : '模型响应超时');
+          }
+          if (error instanceof TypeError) throw new Error('无法连接模型服务，请检查地址和网络');
+          throw error;
+        }
+        project.turns.push({ prompt, reply: result.reply, base: project.current });
+        project.title ||= prompt.slice(0, 36);
+      } else if (method === 'import' && !data.id) {
+        result = { game: checkGame(data.html) };
+      } else if (method === 'convert' && data.id && project.current === data.version) {
+        const base = project.versions.find(v => v.version === project.current);
+        result = { game: convertLegacyFeedback(base.html) };
+      } else throw new Error('不支持的操作');
+      if (result.game) {
+        const version = project.versions.length + 1;
+        project.versions.push({ ...result.game, version, created: Date.now() });
+        project.title = result.game.title;
+        project.current = version;
+        if (method === 'chat') project.turns.at(-1).version = version;
+      }
+    }
+    project.updated = Date.now();
+    attempt.reason = 'storage';
+    await atomicWrite(file(project.id), project);
+    record(method === 'chat' ? 'chat.saved' : `game.${method}`, {
+      project: project.id, version: project.current, trace: attempt.trace, ms: Date.now() - attempt.start,
+    });
+    return project;
+  }
+  return async (method, data = {}) => {
+    if (method === 'config') return publicConfig(await config());
+    if (method === 'list') return list();
+    if (method === 'get') return read(data.id);
+    if (method === 'cancel') return generation?.abort();
+    if (writing) throw new Error('正在保存或生成作品，请稍后再试');
+    writing = true;
+    const attempt = { trace: randomUUID(), start: Date.now(), reason: 'storage' };
+    try { return await update(method, data, attempt); }
+    catch (error) {
+      if (method === 'chat') record(generation?.signal.aborted ? 'chat.cancelled' : 'chat.failed',
+        { ...attempt, ms: Date.now() - attempt.start });
+      throw error;
+    }
+    finally { generation = null; writing = false; }
+  };
+}
+
+module.exports = { createStore, endpoint };

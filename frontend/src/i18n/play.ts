@@ -16,10 +16,9 @@ export type PlayLike = {
   name?: string
   description?: string
   howTo?: string
-  devices?: Array<{ id?: string; label?: string; [key: string]: unknown }>
-  params?: Array<{ key?: string; label?: string; [key: string]: unknown }>
+  devices?: ReadonlyArray<{ id?: string; label?: string }>
+  params?: ReadonlyArray<{ key?: string; label?: string }>
   i18n?: Record<string, PlayI18nPack | undefined>
-  [key: string]: unknown
 }
 
 export function localizePlay<T extends PlayLike>(play: T, locale: AppLocale): T {

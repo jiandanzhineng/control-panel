@@ -43,6 +43,8 @@ def main():
             p.add_argument("id")
         if action == "stage":
             p.add_argument("zip", type=Path)
+            p.add_argument("--new-official", dest="newOfficial", action="store_true",
+                           help="first release of an entirely unused official game ID")
         if action == "source":
             p.add_argument("--out", type=Path, required=True)
         if action in ("changes_requested", "rejected"):
@@ -65,6 +67,8 @@ def main():
         parser.error("expected the reviewed revision")
     if args.action == "stage":
         path = body.pop("zip")
+        if not body["newOfficial"]:
+            body.pop("newOfficial")  # Unchanged request without the explicit switch.
         if not path.is_file() or not 0 < path.stat().st_size <= 20 * 1024**2:
             parser.error("expected a ZIP of at most 20 MiB")
         raw = path.read_bytes()

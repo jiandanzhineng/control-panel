@@ -1,11 +1,11 @@
 // 启动 / 停止一次玩法。抽出来供 HTTP 路由与客户端控制（/api/client/games/:id/launch）复用，
 // 保证「用户在界面点开始」与「agent 启动」走同一条路径（含远程占用登记、停本机其它载体）。
-const gameService = require('./gameService');
 const bridgeService = require('./bridgeService');
 const gameHost = require('../game-runtime/gameHostService');
 const remoteSession = require('./remoteSessionService');
 const gameLaunchTokenService = require('./gameLaunchTokenService');
 const localAppProcessService = require('./localAppProcessService');
+const releases = require('./gameReleaseService');
 
 async function occupyRemotePlay(id, game) {
   if (!remoteSession.isOperatorRemoteMode()) return null;
@@ -40,17 +40,15 @@ async function startGame({
   gamePath = null,
   version = null,
   packageSha256 = null,
+  release = null,
   externalUrl = null,
   agentClientId = null,
 } = {}) {
   const id = String(gameId || '').trim();
   const normalizedMap = normalizeDeviceMap(deviceMapping);
-  const game = id ? gameService.getGameById(id) : null;
-  if (game?.cached || String(gamePath || '').startsWith('/games/cache/') || (version && game)) {
-    require('./gameReleaseService').assertInstalled(game, { gamePath, version, packageSha256 });
-  }
+  const game = id ? releases.resolveLaunch(id, { gamePath, version, packageSha256, release }) : null;
 
-  if (id && gameHost.isHostGame(id)) {
+  if (id && gameHost.isHostGame(id, game)) {
     // 主控端远程：分离式游戏的逻辑必须在被控端跑（§4.5，经 /api/remote-game/command game.start），
     // 不允许在主控端本机起 HostRuntime 再隔网络驱动被控端设备。
     if (remoteSession.isOperatorRemoteMode()) {
@@ -63,6 +61,7 @@ async function startGame({
         ok: true,
         deferred: true,
         version: game?.version,
+        release: game?.release,
         gamePath: game?.gamePath || null,
         deviceMap: normalizedMap,
         params: parameters,
@@ -71,13 +70,14 @@ async function startGame({
     }
     await occupyRemotePlay(id, game);
     await localAppProcessService.stopAll();
-    await require('./consoleHandoff').prepare();
+    await require('./consoleHandoff').prepare({ deviceMap: normalizedMap });
     try { bridgeService.exitCurrent(); } catch (_) {}
     const started = gameHost.start({
       gameId: id,
       version: game?.version,
       packageSha256: game?.packageSha256,
       gamePath: game?.gamePath,
+      release: game?.release,
       deviceMap: normalizedMap,
       params: parameters,
       source,
@@ -86,6 +86,7 @@ async function startGame({
     return {
       ok: true,
       version: game?.version,
+      release: game?.release,
       gamePath: game?.gamePath || null,
       deviceMap: started.deviceMap,
       params: started.snapshot?.params || parameters,
@@ -107,14 +108,15 @@ async function startGame({
   }
   await occupyRemotePlay(id, game);
   await localAppProcessService.stopAll();
-  await require('./consoleHandoff').prepare();
-  if (game?.cached) require('./gameReleaseService').assertInstalled(gameService.getGameById(id), game);
+  await require('./consoleHandoff').prepare({ deviceMap: normalizedMap });
+  if (game?.release) releases.resolveLocal(id, game.release, game);
   // 页面游戏云存档的 gameId 由宿主持有：签发一次启动令牌，前端拼进 iframe URL。
   // 只给已登记的游戏签令牌（未登记的外部页面不带云存档身份），与原路由一致。
   const gameToken = gameLaunchTokenService.issue(game?.id, { agentClientId });
   return {
     ok: true,
     version: game?.version,
+    release: game?.release,
     gamePath: game?.gamePath || gamePath || null,
     deviceMap: normalizedMap,
     params: parameters,

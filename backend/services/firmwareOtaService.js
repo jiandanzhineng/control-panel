@@ -22,6 +22,7 @@ const activeFinishObservers = new Map();
 const pendingRebootConfirmations = new Map();
 const MQTT_OTA_LOCK_TIMEOUT_MS = 120000;
 const DEFAULT_REBOOT_CONFIRM_TIMEOUT_MS = 90000;
+const BLE_OTA_ABORT_TIMEOUT_MS = 4000;
 const MAX_BLE_FIRMWARE_BYTES = 4 * 1024 * 1024;
 const THIRD_PARTY_TRANSPORTS = new Set(['brand', 'brandBle', 'remote']);
 const OTA_TRANSPORTS = new Set(['mqtt', 'ble', 'serial']);
@@ -413,7 +414,7 @@ async function drainBleQueue() {
       if (bleJobs.get(job.id) === job) bleJobs.delete(job.id);
       if (activeFinishObservers.get(job.id)?.job === job) activeFinishObservers.delete(job.id);
       activeBleJob = null;
-      job.settle();
+      job.settle(getOtaStatus(job.id));
     }
   }
   for (const resolve of bleIdleWaiters) resolve();
@@ -565,6 +566,7 @@ function hasFreshRebootEvidence(pending, info, eventKind, reported) {
 }
 
 function enterAwaitingReboot(job, result = {}) {
+  job.finishing = true;
   clearPendingReboot(job.id);
   const observer = activeFinishObservers.get(job.id)?.job === job
     ? activeFinishObservers.get(job.id)
@@ -898,29 +900,67 @@ async function cancelBleJob(job) {
     'BLE_OTA_CANNOT_ABORT_FINISHING', '固件正在校验提交，无法取消，请等待设备完成', 409,
   );
   if (job.finishing || job.stage === 'verifying') throw cannotAbort();
+  const completion = [];
   if (job.transferStarted) {
-    const result = await job.connection.adapter.abortBleOta?.();
-    if (result?.code === 'BLE_OTA_CANNOT_ABORT_FINISHING' || job.finishing) {
-      job.finishing = true;
-      throw cannotAbort();
+    // An adapter ACK is not the OTA result. Keep progress and ownership intact
+    // until this exact job settles, even if the cancel request times out.
+    // A completed/failed transfer other than cancellation is definitive even
+    // if the renderer never answers our cancellation request.
+    const cancelled = job.settled.then(status => {
+      if (status.code !== 'BLE_OTA_ABORTED') throw bleAbortError();
+      return status;
+    });
+    completion.push(Promise.all([cancelled, requestBleAbort(job)]).then(([status]) => status));
+  } else {
+    completion.push(job.settled);
+    const error = createServiceError('BLE_OTA_ABORTED', '蓝牙升级已取消', 409);
+    job.abortController.abort(error);
+    const queuedIndex = bleQueue.indexOf(job);
+    if (queuedIndex >= 0) {
+      bleQueue.splice(queuedIndex, 1);
+      const status = writeBleStatus(job, { status: 'failed', code: error.code, progress: 0, msg: error.message });
+      bleJobs.delete(deviceId);
+      job.settle(status);
     }
-  }
-  const error = createServiceError('BLE_OTA_ABORTED', '蓝牙升级已取消', 409);
-  job.abortController.abort(error);
-  const queuedIndex = bleQueue.indexOf(job);
-  if (queuedIndex >= 0) {
-    bleQueue.splice(queuedIndex, 1);
-    writeBleStatus(job, { status: 'failed', code: error.code, progress: 0, msg: error.message });
-    bleJobs.delete(deviceId);
-    job.settle();
   }
   let timer;
   try {
-    await Promise.race([job.settled, new Promise((resolve) => { timer = setTimeout(resolve, 4000); })]);
+    completion.push(new Promise((_, reject) => {
+      timer = setTimeout(() => reject(bleAbortError({ code: 'BLE_OTA_ABORT_TIMEOUT' })), BLE_OTA_ABORT_TIMEOUT_MS);
+    }));
+    const status = await Promise.race(completion);
+    if (status.active || status.code !== 'BLE_OTA_ABORTED') throw bleAbortError();
+    return { ok: true, aborted: true, status };
+  } catch (error) {
+    if (job.finishing) throw cannotAbort();
+    throw error;
   } finally {
     clearTimeout(timer);
   }
-  return { ok: true, aborted: true, status: getOtaStatus(deviceId) };
+}
+
+function bleAbortError(result) {
+  if (result?.code === 'BLE_OTA_ABORT_TIMEOUT') {
+    return createServiceError(result.code, '等待蓝牙升级取消确认超时，请查看升级状态或重试取消', 504);
+  }
+  return createServiceError(
+    result?.code || 'BLE_OTA_ABORT_UNCONFIRMED',
+    result?.message || '未确认蓝牙升级已取消，请查看升级状态',
+    409,
+  );
+}
+
+async function requestBleAbort(job) {
+  let result;
+  try {
+    result = await job.connection.adapter.abortBleOta?.();
+  } catch (error) {
+    result = { code: error?.code, message: error?.message };
+  }
+  if (result?.code === 'BLE_OTA_CANNOT_ABORT_FINISHING' || result?.committed === true) {
+    job.finishing = true;
+  }
+  if (job.finishing || result?.ok !== true || result?.aborted !== true) throw bleAbortError(result);
 }
 
 function waitForBleOtaIdle() {

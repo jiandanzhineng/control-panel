@@ -159,7 +159,7 @@ function init(server) {
       }
 
       if (!session && msg.action === 'init') {
-        try { require('./consoleHandoff').assertReleased(); }
+        try { require('./consoleHandoff').assertReleased(msg.deviceMap ?? {}); }
         catch (error) {
           ws.send(JSON.stringify({ id: msg.id, error: error.message, code: error.code }));
           return;
@@ -657,6 +657,8 @@ function requirePhysicalIds(session, logicalOrPhysicalId) {
     emitSystemLog(session, 'warn', `设备 ${logicalOrPhysicalId} 未映射或离线`);
     return [];
   }
+  // A page can address a physical id outside its initial logical mapping.
+  require('./consoleHandoff').assertReleased({ targets: physIds });
   return physIds;
 }
 
@@ -698,6 +700,7 @@ function invokeForSession(session, msg) {
       }
     }
     const safeParams = sanitizeCapabilityInput(msg.capability, msg.actionName, msg.params || {});
+    if (msg.capability === 'lock' && msg.actionName === 'setOpen') trackLock(session, physId, !!safeParams.open);
     if (virtualDeviceService.isVirtualDevice(physId)) {
       virtualDeviceService.interceptCommand(physId, { action: 'invoke', capability: msg.capability, actionName: msg.actionName, params: safeParams });
     } else {
@@ -708,10 +711,18 @@ function invokeForSession(session, msg) {
   return gameGuard ? { ok: true, gameGuard: true } : { ok: true };
 }
 
+// 记录本会话亲手锁上的设备：退出复位只解开这些，不碰会话外（手动、其他玩法、仅作按键映射）的锁。
+function trackLock(session, physId, opened) {
+  if (!session.lockedPhysIds) session.lockedPhysIds = new Set();
+  if (opened) session.lockedPhysIds.delete(physId);
+  else session.lockedPhysIds.add(physId);
+}
+
 function writePropsForSession(session, msg) {
   const physIds = requirePhysicalIds(session, msg.deviceId);
   if (!physIds.length) return null;
   for (const physId of physIds) {
+    if (msg.props && typeof msg.props === 'object' && 'open' in msg.props) trackLock(session, physId, Number(msg.props.open) !== 0);
     if (virtualDeviceService.isVirtualDevice(physId)) {
       virtualDeviceService.interceptCommand(physId, { action: 'writeProps', props: msg.props });
     } else {
@@ -904,6 +915,24 @@ function resetPhysicalDevice(session, logicalId, physId) {
         error: error?.message || String(error),
       });
     }
+  }
+
+  // 退出时页面往往来不及自己解锁（iframe 已被移除）。只释放本会话锁上且尚未解开的锁。
+  try {
+    if (resetCaps.has('lock') && session.lockedPhysIds?.has(physId)) {
+      session.lockedPhysIds.delete(physId);
+      // 释放本会话自己上的锁属于安全方向，不受 agent 租约限幅（租约过期时限幅层只放行 stop/归零）。
+      agentControl.runWithoutClient(() => {
+        if (virtualDeviceService.isVirtualDevice(physId)) {
+          virtualDeviceService.interceptCommand(physId, { action: 'invoke', capability: 'lock', actionName: 'setOpen', params: { open: true } });
+        } else {
+          deviceService.invokeDeviceCapability(physId, 'lock', 'setOpen', { open: true });
+        }
+      });
+    }
+  } catch (error) {
+    logService.warn('BridgeReset', `release lock failed: ${physId} ${error?.message || error}`);
+    emitSystemLog(session, 'warn', `复位自动锁失败: ${logicalId}`, { physId, error: error?.message || String(error) });
   }
 }
 

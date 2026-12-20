@@ -26,6 +26,9 @@ type Config struct {
 	OSS                 OSSConfig
 	ExistingRegistryURL string
 	SubmissionPrefix    string
+
+	// Mobile account IDs, not emails or public bylines.
+	OfficialPublisherIDs []string
 }
 
 type OSSConfig struct {
@@ -61,6 +64,7 @@ func loadConfig() (Config, error) {
 			AccessKeySecret:  strings.TrimSpace(os.Getenv("OSS_ACCESS_KEY_SECRET")),
 		},
 	}
+	c.OfficialPublisherIDs = csvList(os.Getenv("GAME_PLATFORM_OFFICIAL_PUBLISHER_IDS"))
 	if c.IdentityAPIBaseURL == "" || c.IdentityTimeout <= 0 {
 		return Config{}, fmt.Errorf("GAME_PLATFORM_IDENTITY_API_BASE_URL and GAME_PLATFORM_IDENTITY_TIMEOUT_SECONDS must be valid")
 	}

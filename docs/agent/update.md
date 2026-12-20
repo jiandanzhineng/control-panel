@@ -9,6 +9,7 @@
    - 发布正式版：去掉 beta 后缀即可，不再加一。例如 1.0.30-beta.3 改为 1.0.30。
    - 说明：因为测试版已经基于下一号（1.0.30-beta.N），发正式版去掉后缀后得到 1.0.30，版本号天然连续递增，无需 +1。
 3. 将同一个版本号同步修改到 frontend\package.json 和 backend\package.json 中的 version。
+   - 不再手动生成锁。CI 的 `--bundle` 在干净检出中读取一次正式游戏目录并存档 `official-games.snapshot.json`。发版前可只读预检 `python -B scripts/bundle_official_games.py --version <客户端版本>`。详见 `docs/plans/2026-12-15-client-game-catalog.md`。
 4. 提交修改后的代码。
 5. 新增新版本号的 tag。
    - 测试版 tag 例如 version 为 1.0.28-beta.1，tag 为 v1.0.28-beta.1。

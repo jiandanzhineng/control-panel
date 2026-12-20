@@ -447,10 +447,64 @@ describe('firmwareOtaService BLE queue', () => {
     });
   });
 
+  it('reports an unacknowledged cancellation timeout without releasing the active job', async () => {
+    const started = deferred();
+    const active = deferred();
+    const abort = jest.fn(async () => ({ ok: false, aborted: false, code: 'BLE_OTA_ABORT_TIMEOUT' }));
+    const [device] = connectBle('one', {
+      startBleOta: () => { started.resolve(); return active.promise; },
+      abortBleOta: abort,
+    });
+    try {
+      await firmwareOtaService.updateDeviceToLatest(device);
+      await started.promise;
+      const before = firmwareOtaService.getOtaStatus(device.id);
+      jest.useFakeTimers();
+      const check = expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({
+        code: 'BLE_OTA_ABORT_TIMEOUT', status: 504,
+      });
+      await Promise.all([check, jest.advanceTimersByTimeAsync(4000)]);
+      expect(firmwareOtaService.getOtaStatus(device.id)).toBe(before);
+      await expect(firmwareOtaService.updateDeviceToLatest(device)).rejects.toMatchObject({
+        code: 'OTA_ALREADY_IN_PROGRESS',
+      });
+    } finally {
+      jest.useRealTimers();
+      active.resolve({ ok: true });
+    }
+  });
+
+  it.each([
+    ['missing adapter', undefined, 'BLE_OTA_ABORT_UNCONFIRMED'],
+    ['not aborted', async () => ({ ok: true, aborted: false }), 'BLE_OTA_ABORT_UNCONFIRMED'],
+    ['negative ACK', async () => ({ ok: false, aborted: true }), 'BLE_OTA_ABORT_UNCONFIRMED'],
+    ['rejected request', async () => { throw new Error('cancel transport lost'); }, 'BLE_OTA_ABORT_UNCONFIRMED'],
+  ])('reports %s without changing live progress', async (_, abortBleOta, code) => {
+    const started = deferred();
+    const active = deferred();
+    const [device] = connectBle('one', {
+      startBleOta: (_, progress) => { started.resolve(progress); return active.promise; },
+      abortBleOta,
+    });
+    try {
+      await firmwareOtaService.updateDeviceToLatest(device);
+      const progress = await started.promise;
+      progress({ stage: 'downloading', progress: 10 });
+      await expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({ code, status: 409 });
+      progress({ stage: 'downloading', progress: 20 });
+      expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({ active: true, progress: 20 });
+    } finally {
+      active.resolve({ ok: true });
+    }
+  });
+
   it('cancels queued and active OTA, then frees the slot for the next device', async () => {
     const started = deferred();
     const active = deferred();
-    const abortBleOta = jest.fn(async () => active.reject(Object.assign(new Error('蓝牙升级已取消'), { code: 'BLE_OTA_ABORTED' })));
+    const abortBleOta = jest.fn(async () => {
+      active.reject(Object.assign(new Error('蓝牙升级已取消'), { code: 'BLE_OTA_ABORTED' }));
+      return { ok: true, aborted: true };
+    });
     const [one] = connectBle('one', { startBleOta: () => { started.resolve(); return active.promise; }, abortBleOta });
     const [two, twoAdapter] = connectBle('two');
     const [three, threeAdapter] = connectBle('three');
@@ -461,7 +515,9 @@ describe('firmwareOtaService BLE queue', () => {
         ok: true, aborted: true, status: { status: 'failed', transport: 'ble', msg: '蓝牙升级已取消' },
       });
       expect(abortBleOta).not.toHaveBeenCalled();
-      await expect(firmwareOtaService.abortDeviceOta('one')).resolves.toMatchObject({ ok: true, aborted: true });
+      await expect(firmwareOtaService.abortDeviceOta('one')).resolves.toMatchObject({
+        ok: true, aborted: true, status: { active: false, code: 'BLE_OTA_ABORTED' },
+      });
       expect(abortBleOta).toHaveBeenCalledTimes(1);
     } finally {
       active.resolve({ ok: true });
@@ -488,6 +544,50 @@ describe('firmwareOtaService BLE queue', () => {
     expect(oneAdapter.startBleOta).not.toHaveBeenCalled();
     expect(twoAdapter.startBleOta).toHaveBeenCalledTimes(1);
     expect(firmwareOtaService.getOtaStatus('one')).toMatchObject({ status: 'failed', msg: '蓝牙升级已取消' });
+  });
+
+  it.each(['acknowledged', 'silent'])('holds the slot after a %s cancel times out and allows retry', async (ack) => {
+    const started = deferred();
+    const active = deferred();
+    const firstRequest = deferred();
+    const retryRequest = deferred();
+    const abortBleOta = jest.fn()
+      .mockReturnValueOnce(ack === 'silent' ? firstRequest.promise : Promise.resolve({ ok: true, aborted: true }))
+      .mockReturnValueOnce(retryRequest.promise);
+    const [device] = connectBle('one', {
+      startBleOta: () => { started.resolve(); return active.promise; }, abortBleOta,
+    });
+    const [next, nextAdapter] = connectBle('next');
+    try {
+      await firmwareOtaService.updateDevicesToLatest([device, next]);
+      await started.promise;
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
+      const cancel = () => firmwareOtaService.abortDeviceOta(device.id);
+      const timeout = { code: 'BLE_OTA_ABORT_TIMEOUT', status: 504 };
+      const first = expect(cancel()).rejects.toMatchObject(timeout);
+      const concurrent = expect(cancel()).rejects.toMatchObject(timeout);
+      await Promise.all([first, concurrent, jest.advanceTimersByTimeAsync(4000)]);
+      expect(abortBleOta).toHaveBeenCalledTimes(1);
+      expect(firmwareOtaService.getOtaStatus(device.id).active).toBe(true);
+      expect(nextAdapter.startBleOta).not.toHaveBeenCalled();
+
+      const retry = expect(cancel()).resolves.toMatchObject({
+        ok: true, aborted: true, status: { active: false, code: 'BLE_OTA_ABORTED' },
+      });
+      firstRequest.resolve({ ok: false, aborted: false });
+      active.reject(Object.assign(new Error('蓝牙升级已取消'), { code: 'BLE_OTA_ABORTED' }));
+      retryRequest.resolve({ ok: true, aborted: true });
+      await retry;
+      expect(abortBleOta).toHaveBeenCalledTimes(2);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+      firstRequest.resolve({ ok: false });
+      retryRequest.resolve({ ok: true, aborted: false });
+      active.resolve({ ok: true });
+    }
+    await firmwareOtaService.waitForBleOtaIdle();
+    expect(nextAdapter.startBleOta).toHaveBeenCalledTimes(1);
   });
 
   it('filters OTA reports by owner and refuses dual-transport starts until the current job settles', async () => {
@@ -538,10 +638,12 @@ describe('firmwareOtaService BLE queue', () => {
     });
   });
 
-  it.each(['progress', 'adapter'])('refuses cancellation after FINISH as detected by %s', async (source) => {
+  it.each(['progress', 'adapter code', 'adapter committed flag'])('refuses cancellation after FINISH as detected by %s', async (source) => {
     const started = deferred();
     const finish = deferred();
-    const abort = jest.fn(async () => ({ ok: true, aborted: false, code: 'BLE_OTA_CANNOT_ABORT_FINISHING' }));
+    const abort = jest.fn(async () => (source === 'adapter committed flag'
+      ? { ok: true, aborted: false, committed: true }
+      : { ok: true, aborted: false, code: 'BLE_OTA_CANNOT_ABORT_FINISHING' }));
     const [device] = connectBle('finishing', {
       startBleOta: (_, progress) => {
         if (source === 'progress') progress({ stage: 'verifying', progress: 99 });
@@ -556,7 +658,7 @@ describe('firmwareOtaService BLE queue', () => {
       await expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({
         code: 'BLE_OTA_CANNOT_ABORT_FINISHING', status: 409,
       });
-      expect(abort).toHaveBeenCalledTimes(source === 'adapter' ? 1 : 0);
+      expect(abort).toHaveBeenCalledTimes(source === 'progress' ? 0 : 1);
       expect(firmwareOtaService.hasActiveOta(device.id)).toBe(true);
     } finally {
       finish.resolve({ ok: true });
@@ -571,6 +673,75 @@ describe('firmwareOtaService BLE queue', () => {
     await expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({
       code: 'BLE_OTA_CANNOT_ABORT_FINISHING', status: 409,
     });
+  });
+
+  it.each(['progress after ACK', 'result before ACK'])('keeps commit authoritative with %s', async (race) => {
+    const started = deferred();
+    const finish = deferred();
+    const ack = deferred();
+    const [device] = connectBle('finishing', {
+      startBleOta: (_, progress) => { started.resolve(progress); return finish.promise; },
+      abortBleOta: () => ack.promise,
+    });
+    try {
+      await firmwareOtaService.updateDeviceToLatest(device);
+      const progress = await started.promise;
+      const cancel = expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({
+        code: 'BLE_OTA_CANNOT_ABORT_FINISHING', status: 409,
+      });
+      if (race === 'progress after ACK') {
+        ack.resolve({ ok: true, aborted: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        progress({ stage: 'verifying', progress: 99 });
+        expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({ stage: 'verifying' });
+      }
+      finish.resolve({ ok: true, committed: true });
+      await cancel;
+      expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({ active: true, stage: 'awaiting_reboot' });
+    } finally {
+      ack.resolve({ ok: true, aborted: true });
+      finish.resolve({ ok: true });
+    }
+  });
+
+  it('does not accept local cancellation before a negative device acknowledgement', async () => {
+    const started = deferred();
+    const active = deferred();
+    const ack = deferred();
+    const [device] = connectBle('one', {
+      startBleOta: () => { started.resolve(); return active.promise; },
+      abortBleOta: () => ack.promise,
+    });
+    await firmwareOtaService.updateDeviceToLatest(device);
+    await started.promise;
+    const cancel = expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({
+      code: 'BLE_OTA_ABORT_UNCONFIRMED', status: 409,
+    });
+    active.reject(Object.assign(new Error('interrupted locally'), { code: 'BLE_OTA_ABORTED' }));
+    await firmwareOtaService.waitForBleOtaIdle();
+    ack.resolve({ ok: false, aborted: false });
+    await cancel;
+  });
+
+  it('does not count a link failure following a positive abort ACK as a confirmed cancellation', async () => {
+    const started = deferred();
+    const active = deferred();
+    const [device] = connectBle('one', {
+      startBleOta: () => { started.resolve(); return active.promise; },
+      abortBleOta: async () => ({ ok: true, aborted: true }),
+    });
+    try {
+      await firmwareOtaService.updateDeviceToLatest(device);
+      await started.promise;
+      const cancel = expect(firmwareOtaService.abortDeviceOta(device.id)).rejects.toMatchObject({
+        code: 'BLE_OTA_ABORT_UNCONFIRMED', status: 409,
+      });
+      active.reject(Object.assign(new Error('fake link closed'), { code: 'BLE_OTA_DISCONNECTED' }));
+      await cancel;
+      expect(firmwareOtaService.getOtaStatus(device.id)).toMatchObject({ active: false, code: 'BLE_OTA_DISCONNECTED' });
+    } finally {
+      active.resolve({ ok: true });
+    }
   });
 
   it.each(['manifest', 'custom'])('enforces the firmware cap on the %s size before GATT', async (source) => {

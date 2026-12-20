@@ -7,6 +7,7 @@ const AdmZip = require('adm-zip');
 jest.mock('../utils/logger', () => ({}));
 jest.mock('../services/gameRegistryService', () => ({
   getGameById: jest.fn(),
+  getCachedPackage: jest.fn(),
   getSource: jest.fn(() => 'https://registry.example.test/root/registry.json'),
 }));
 
@@ -71,6 +72,7 @@ describe('gameCacheService', () => {
     previousFetch = global.fetch;
     process.env.BACKEND_DATA_DIR = path.join(tempDir, 'data');
     registry.getGameById.mockReset();
+    registry.getCachedPackage.mockReset();
   });
 
   afterEach(() => {

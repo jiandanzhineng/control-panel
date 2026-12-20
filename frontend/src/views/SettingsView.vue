@@ -101,6 +101,16 @@
       <p class="settings-note">{{ sfStatusText }}</p>
     </el-card>
 
+    <el-card shadow="never" class="settings-card">
+      <template #header><div class="settings-header">{{ t('plays.title') }}</div></template>
+      <div class="settings-row">
+        <div class="settings-copy">
+          <div class="settings-name">{{ t('gameCatalog.autoUpdate') }}</div>
+          <p class="settings-hint">{{ t('gameCatalog.autoUpdateHint') }}</p>
+        </div>
+        <el-switch :model-value="automatic" :aria-label="t('gameCatalog.autoUpdate')" @change="setGameAutoUpdate($event === true)" />
+      </div>
+    </el-card>
     <LocalModelsCard />
   </div>
 </template>
@@ -112,9 +122,11 @@ import { ElMessage } from 'element-plus'
 import { getVoiceStatus, saveVoiceSettings, type VoiceStatus } from '../api/voice'
 import LocalModelsCard from '../components/LocalModelsCard.vue'
 import { useLocale } from '../i18n/useLocale'
+import { setGameAutoUpdate, useGameCatalog } from '../composables/useGameCatalog'
 import type { LocalePreference } from '../i18n/locale'
 
 const { t } = useI18n()
+const { automatic } = useGameCatalog()
 const { preference, setPreference } = useLocale()
 const closeToTray = ref<boolean | null>(null)
 const loading = ref(false)

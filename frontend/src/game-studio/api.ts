@@ -1,0 +1,31 @@
+export interface Role { id: string; capability: string; model?: string }
+export interface Version {
+  title: string
+  devices: Role[]
+  version: number
+  html: string
+}
+export interface Summary { id: string; title: string; current: number }
+export interface Project extends Summary {
+  turns: { prompt: string; reply: string; base: number; version?: number }[]
+  versions: Version[]
+}
+export interface Config { baseUrl: string; model: string; hasKey: boolean }
+export interface Device { id: string; name: string; epoch: string; capabilities: string[] }
+export interface Snapshot {
+  session?: string
+  devices: Device[]
+  values: Record<string, number | null>
+}
+
+declare global {
+  interface Window {
+    gameStudio?: (method: string, payload: object) => Promise<{ value?: unknown; error?: string }>
+  }
+}
+export async function call<T = void>(method: string, payload: object = {}): Promise<T> {
+  if (!window.gameStudio) throw new Error('请使用桌面客户端打开工坊')
+  const response = await window.gameStudio(method, JSON.parse(JSON.stringify(payload)))
+  if (response.error) throw new Error(response.error)
+  return response.value as T
+}

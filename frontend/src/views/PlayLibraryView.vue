@@ -7,6 +7,11 @@
         <p class="lib-subtitle">{{ t('plays.desc') }}</p>
       </div>
       <div class="lib-header__actions">
+        <el-button v-if="desktopStudio && !remoteSession.isOperatorRemote.value" type="primary"
+          :icon="MagicStick" @click="router.push('/plays/studio')">{{ t('nav.studio') }}</el-button>
+        <el-button v-if="openLab && !remoteSession.isOperatorRemote.value" :icon="FolderOpened" @click="openLab">
+          {{ locale === 'zh' ? '本地开发' : 'Local lab' }}
+        </el-button>
         <div class="lib-contribute">
           <!-- 远程主控模式下 /browser 被锁，投稿页打不开，直接隐藏 -->
           <el-tooltip
@@ -140,6 +145,8 @@
               <template #dropdown>
                 <el-dropdown-menu>
                   <el-dropdown-item v-if="card.remote" command="site">{{ t('plays.viewOnSite') }}</el-dropdown-item>
+                  <el-dropdown-item v-if="card.updateAvailable && !card.running" command="update">{{ t('gameCatalog.chooseUpdate') }}</el-dropdown-item>
+                  <el-dropdown-item v-if="card.local?.previous?.release && !card.running" command="rollback" :disabled="rollingBack">{{ t('gameCatalog.rollback') }}</el-dropdown-item>
                   <el-dropdown-item v-if="card.local" command="delete" divided>{{ t('common.delete') }}</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
@@ -166,13 +173,9 @@
             </el-tooltip>
           </div>
           <div class="lib-action" @click.stop>
-            <el-tooltip
-              :disabled="card.launch !== 'remote' || card.cached"
-              :content="t('plays.firstDownload')"
-              placement="top"
-            >
-              <el-button type="primary" size="small" @click="startGame(card)">{{ t('plays.start') }}</el-button>
-            </el-tooltip>
+            <el-button type="primary" size="small" :disabled="!canOpen(card)" @click="startGame(card)">
+              {{ t(card.running ? 'plays.resume' : card.local ? 'plays.start' : 'gameCatalog.downloadStart') }}
+            </el-button>
           </div>
         </div>
       </article>
@@ -220,7 +223,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ChatLineSquare, Close, Loading, MoreFilled, Operation, Reading, Refresh, Search, TopRight, Upload } from '@element-plus/icons-vue';
+import { ChatLineSquare, Close, FolderOpened, Loading, MagicStick, MoreFilled, Operation, Reading, Refresh, Search, TopRight, Upload } from '@element-plus/icons-vue';
 import { track } from '../analytics';
 import { trackPlayEnd } from '../playAnalytics';
 import { clearActivePlay, setActivePlay, useActivePlay } from '../composables/useActivePlay';
@@ -230,12 +233,16 @@ import { currentLocale } from '../i18n';
 import { localizePlay } from '../i18n/play';
 import { runtimeTagFor, type RuntimeTag } from '../play/runtimeTag';
 import { sendRemoteGameCommand } from '../api/remoteGame';
+import { localGameList, refreshCatalog, useGameCatalog } from '../composables/useGameCatalog';
+import { downloadable, mutateRelease, skipRelease } from '../play/gameCatalog';
+import { friendlyMessage } from '../api/errorMessage';
 import {
   deviceChips,
   filterGames,
   firstGlyph,
   formatSize,
   hueForId,
+  isInstalledGame,
   isTestGame,
   matchesQuery,
   mergeGames,
@@ -247,7 +254,6 @@ import {
   type LibraryFilter,
   type LibraryGame,
   type LocalGame,
-  type RemoteGame,
 } from '../play/library';
 
 interface GameCard extends LibraryGame {
@@ -269,14 +275,19 @@ interface PluginCard {
 }
 
 const router = useRouter();
+const desktopStudio = Boolean(window.gameStudio);
 const { t, te, locale } = useI18n();
+const openLab = window.openGameLab;
 const { activePlay } = useActivePlay();
 const remoteSession = useRemoteSession();
 
 const SITE_HOME = import.meta.env.VITE_BROWSER_HOME_URL || 'https://game.undersilicon.cn/';
 
 const games = ref<LocalGame[]>([]);
-const remoteGames = ref<RemoteGame[]>([]);
+const { catalog, syncing: registryLoading, changed } = useGameCatalog();
+const registryFailed = computed(() => catalog.value.failed);
+const registryStale = computed(() => catalog.value.stale);
+const rollingBack = ref(false);
 const plugins = ref<Record<string, any>[]>([]);
 const localApps = ref<Record<string, any>[]>([]);
 /** 分离式（runtime: host）游戏 id：逻辑在被控端跑 */
@@ -285,14 +296,12 @@ const search = ref('');
 const filter = ref<LibraryFilter>('all');
 const loading = ref(true);
 const loaded = ref(false);
-const registryFailed = ref(false);
-const registryStale = ref(false);
-const registryLoading = ref(false);
 const nowMs = ref(Date.now());
 const busy = ref({ upload: false, refresh: false, stop: false });
 const fileInput = ref<HTMLInputElement | null>(null);
 
-const mergedGames = computed(() => mergeGames(games.value, remoteGames.value, registryStale.value));
+const mergedGames = computed(() => mergeGames(games.value,
+  catalog.value.games.map((g) => localizePlay(g, currentLocale())), registryStale.value, catalog.value.officialSource));
 const runningId = computed(() => (activePlay.value?.carrierType === 'game' ? activePlay.value.id : null));
 const sortedGames = computed(() =>
   sortGames(mergedGames.value, { runningId: runningId.value, locale: t('plays.sortLocale') }),
@@ -334,7 +343,7 @@ function playedText(ts?: number | null): string {
 function toGameCard(game: LibraryGame): GameCard {
   const running = !!runningId.value && game.id === runningId.value;
   let badgeTone: GameCard['badgeTone'] = 'local';
-  let badgeText = t('plays.badgeLocal');
+  let badgeText = t(isInstalledGame(game) ? 'plays.installed' : 'plays.saved');
   if (running) {
     badgeTone = 'running';
     badgeText = t('plays.badgeRunning');
@@ -346,17 +355,21 @@ function toGameCard(game: LibraryGame): GameCard {
     badgeText = t('plays.badgeTest');
   } else if (!game.local) {
     badgeTone = 'online';
-    badgeText = t('plays.badgeOnline');
+    badgeText = t('gameCatalog.newGame');
   }
   const parts: string[] = [];
   if (game.local) {
     parts.push(`v${game.version}`);
     parts.push(playedText(game.lastPlayed));
   } else {
-    parts.push(isTestGame(game) ? t('plays.badgeTest') : t('plays.badgeOnline'));
+    parts.push(t('plays.notInstalled'));
     const size = formatSize(game.packageSize);
     if (size) parts.push(size);
   }
+  if (game.releaseConflict) parts.push(t('gameCatalog.releaseConflict'));
+  else if (game.incompatible) parts.push(t('gameCatalog.clientTooOld', { version: game.remote?.minClientVersion || '—' }));
+  else if (!game.local && registryStale.value) parts.push(t('gameCatalog.needsNetwork'));
+  else if (!game.local && !downloadable(game.remote)) parts.push(t('playConfig.packageNotOffered'));
   const { chips, overflow } = deviceChips(game.devices);
   return {
     ...game,
@@ -379,9 +392,11 @@ const filterTabs = computed(() => {
   const tabs = [
     { key: 'all' as LibraryFilter, label: 'plays.filter.all', count: filterGames(all, 'all').length + plugins.value.length + localApps.value.length },
     { key: 'local' as LibraryFilter, label: 'plays.filter.local', count: filterGames(all, 'local').length },
-    { key: 'online' as LibraryFilter, label: 'plays.filter.online', count: filterGames(all, 'online').length },
+    { key: 'updates' as LibraryFilter, label: 'gameCatalog.updatesFilter', count: filterGames(all, 'updates').length },
     { key: 'apps' as LibraryFilter, label: 'plays.filter.apps', count: plugins.value.length + localApps.value.length },
   ];
+  const savedCount = filterGames(all, 'saved').length;
+  if (savedCount > 0) tabs.splice(3, 0, { key: 'saved', label: 'plays.saved', count: savedCount });
   const testCount = filterGames(all, 'test').length;
   if (testCount > 0) tabs.push({ key: 'test' as LibraryFilter, label: 'plays.filter.test', count: testCount });
   return tabs;
@@ -456,28 +471,7 @@ function suggestGame() {
   window.open(`https://shop.undersilicon.cn/${prefix}/profile/feedback/new`, '_blank');
 }
 
-async function loadRegistry(force = false) {
-  registryLoading.value = true;
-  try {
-    const res = await fetch(`/api/game-registry${force ? '?refresh=1' : ''}`);
-    const data = await res.json().catch(() => null);
-    const games = Array.isArray(data?.games) ? data.games : [];
-    // error / 空离线缓存都算不可用；stale 但有缓存游戏时照常显示并提示离线
-    if (!res.ok || data?.error || (data?.stale && games.length === 0)) {
-      throw new Error(data?.error?.message || data?.error || t('plays.loadRegistryFailed'));
-    }
-    remoteGames.value = games.map((g: any) => localizePlay(g, currentLocale()) as RemoteGame);
-    registryFailed.value = false;
-    registryStale.value = !!data?.stale;
-  } catch {
-    // 在线库不可用时只显示弱提示，本机游戏照常显示
-    remoteGames.value = [];
-    registryFailed.value = true;
-    registryStale.value = false;
-  } finally {
-    registryLoading.value = false;
-  }
-}
+const loadRegistry = refreshCatalog;
 
 async function loadStatus() {
   try {
@@ -493,10 +487,23 @@ async function loadStatus() {
   } catch {}
 }
 
-async function loadAll(options: { registry?: boolean } = {}) {
+let localLoadSequence = 0;
+async function loadLocalGames() {
+  const sequence = ++localLoadSequence;
+  try {
+    const local = await localGameList();
+    if (sequence === localLoadSequence) games.value = local.map((g) => localizePlay(g, currentLocale()));
+  } catch {
+    if (!loaded.value) ElMessage.error(t('plays.loadGamesFailed'));
+  } finally {
+    if (sequence === localLoadSequence) { loaded.value = true; loading.value = false; }
+  }
+}
+
+async function loadAll() {
   if (!loaded.value) loading.value = true;
-  const [gRes, pRes, aRes, rRes] = await Promise.all([
-    fetch('/api/games').then((r) => r.json()).catch(() => null),
+  const local = loadLocalGames();
+  const [pRes, aRes, rRes] = await Promise.all([
     fetch('/api/plugins').then((r) => r.json()).catch(() => null),
     fetch('/api/local-apps').then((r) => r.json()).catch(() => null),
     fetch('/api/game-runtime/games').then((r) => r.json()).catch(() => null),
@@ -507,15 +514,6 @@ async function loadAll(options: { registry?: boolean } = {}) {
       .filter((row: any) => row?.runtimeMode === 'host' && row?.id)
       .map((row: any) => String(row.id)),
   );
-  try {
-    games.value = gRes && Array.isArray(gRes)
-      ? gRes.map((g: any) => localizePlay(g, currentLocale()) as LocalGame)
-      : [];
-    if (gRes && !Array.isArray(gRes) && gRes.error) throw new Error(gRes.error?.message || t('plays.loadGamesFailed'));
-  } catch (e: any) {
-    games.value = [];
-    ElMessage.error(e?.message || t('plays.loadGamesFailed'));
-  }
   try {
     if (pRes && Array.isArray(pRes)) {
       plugins.value = pRes.map((p: any) => localizePlay(p, currentLocale()));
@@ -529,10 +527,8 @@ async function loadAll(options: { registry?: boolean } = {}) {
   }
   // 首屏不等在线库：本机列表一到就结束 loading，在线库稍后增量合并
   nowMs.value = Date.now();
-  loaded.value = true;
-  loading.value = false;
-  if (options.registry !== false) void loadRegistry(false);
   void loadStatus();
+  await local;
 }
 async function refresh() {
   busy.value.refresh = true;
@@ -540,8 +536,7 @@ async function refresh() {
     const res = await fetch('/api/games/reload', { method: 'POST' });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.error) throw new Error(data?.message || t('plays.refreshFailed'));
-    await loadAll({ registry: false });
-    await loadRegistry(true);
+    await Promise.all([loadAll(), loadRegistry(true)]);
     nowMs.value = Date.now();
   } catch (e: any) {
     ElMessage.error(e?.message || t('plays.refreshFailed'));
@@ -603,20 +598,44 @@ function viewOnSite(game: LibraryGame) {
 function onGameCommand(command: string, game: GameCard) {
   if (command === 'site') viewOnSite(game);
   else if (command === 'delete') void deleteGame(game);
+  else if (command === 'update') startGame(game, true);
+  else if (command === 'rollback') void rollbackGame(game);
 }
 
-function startGame(game: LibraryGame) {
-  if (game.launch === 'remote') {
-    router.push({ name: 'play_config', params: { type: 'game', id: game.id }, query: { source: 'remote' } });
-    return;
-  }
-  const local = game.local;
-  const query: Record<string, string> = {};
-  if (local?.source === 'saved') {
+async function rollbackGame(game: GameCard) {
+  const previous = game.local?.previous?.release;
+  if (rollingBack.value || game.running || !previous) return;
+  rollingBack.value = true;
+  try {
+    const name = t('gameCatalog.rollback');
+    const confirmed = await ElMessageBox.confirm(t('gameCatalog.rollbackBody', { version: previous.version }), name, {
+      confirmButtonText: name, cancelButtonText: t('common.cancel'), type: 'warning',
+    }).then(() => true, () => false);
+    if (!confirmed) return;
+    await mutateRelease(game.id, previous, { rollback: true });
+    if (game.local?.release) skipRelease(game.id, game.local.release);
+    if (game.remote?.release && game.updateAvailable) skipRelease(game.id, game.remote.release);
+    await loadLocalGames();
+    ElMessage.success(t('gameCatalog.rollbackDone', { version: previous.version }));
+  } catch (error) {
+    ElMessage.error(friendlyMessage(error, t, t('gameCatalog.rollbackFailed')));
+  } finally { rollingBack.value = false; }
+}
+
+function canOpen(game: LibraryGame) {
+  return !!game.local || (!registryStale.value && !game.incompatible && downloadable(game.remote));
+}
+
+function startGame(game: LibraryGame, manual = false) {
+  if (runningId.value === game.id) { resumeRun(); return; }
+  if (!canOpen(game) || rollingBack.value) return;
+  const query: Record<string, string> = { catalog: '1' };
+  if (manual) query.update = '1';
+  if (game.local?.source === 'saved' && !game.local.release && !game.local.cached) {
     query.source = 'saved';
-    if (local.origin) query.origin = String(local.origin);
-    if (local.externalUrl) query.externalUrl = String(local.externalUrl);
-    if (local.gamePath) query.gamePath = String(local.gamePath);
+  }
+  if (game.local?.release) {
+    query.localRelease = JSON.stringify(game.local.release);
   }
   router.push({ name: 'play_config', params: { type: 'game', id: game.id }, query });
 }
@@ -700,6 +719,7 @@ async function deleteGame(game: LibraryGame) {
 watch(locale, () => {
   void loadAll();
 });
+watch(changed, () => { void loadLocalGames(); });
 onMounted(loadAll);
 </script>
 
