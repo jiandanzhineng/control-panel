@@ -657,6 +657,8 @@ window.gameHostNav = {
   },
 };
 
+window.gameStudio = (method, payload) => ipcRenderer.invoke('game-studio', method, payload);
+
 // 客户端控制：前端把当前路由上报给主进程（/api/client/state 与 client.route 事件用）。
 window.clientApi = {
   reportRoute: (path) => ipcRenderer.send('client:route-changed', path),

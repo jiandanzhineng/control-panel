@@ -1,0 +1,59 @@
+// Injected before the game. The host alone knows the selected physical devices.
+(() => {
+  const values = new Map()
+  const listeners = new Map()
+  const pending = new Map()
+  let port
+  let next = 0
+  let resolve
+  const ready = new Promise(done => { resolve = done })
+  const report = message => {
+    const text = String(message || '游戏运行出错').slice(0, 240)
+    if (port) port.postMessage({ error: text })
+    else ready.then(() => port.postMessage({ error: text }))
+  }
+  addEventListener('error', event => report(event.message))
+  addEventListener('unhandledrejection', event => report(event.reason?.message))
+  window.DeviceAPI = {
+    ready,
+    device(id) {
+      return {
+        isMapped: () => values.has(id),
+        readValue: async () => values.get(id) ?? null,
+        onValue(capability, fn) {
+          if (!listeners.has(id)) listeners.set(id, new Set())
+          listeners.get(id).add(fn)
+        },
+        offValue(capability, fn) { listeners.get(id)?.delete(fn) },
+        async invoke(capability, action, params) {
+          await ready
+          if (capability !== 'strength' || !['set', 'stop'].includes(action)) throw new Error('不支持的操作')
+          const request = ++next
+          return new Promise((done, fail) => {
+            pending.set(request, { done, fail })
+            port.postMessage({ request, id, value: action === 'stop' ? 0 : params?.value })
+          })
+        },
+      }
+    },
+  }
+  addEventListener('message', event => {
+    if (event.source !== parent || port || event.data !== 'game-studio' || !event.ports[0]) return
+    port = event.ports[0]
+    port.onmessage = ({ data }) => {
+      if (data.request) {
+        const waiter = pending.get(data.request)
+        pending.delete(data.request)
+        if (data.error) waiter?.fail(new Error(data.error))
+        else waiter?.done({ ok: true })
+        return
+      }
+      for (const [id, value] of Object.entries(data.values)) {
+        const changed = values.has(id) && value !== values.get(id)
+        values.set(id, value)
+        if (changed && value !== null) listeners.get(id)?.forEach(fn => fn(value))
+      }
+      resolve()
+    }
+  })
+})()

@@ -58,7 +58,7 @@ deviceService.onDeviceListChange?.(freeConsole.sweep);
 playCarrierBus.onPlayCarrierChange(event => { if (event.action === 'start') freeConsole.sweep(); });
 eventBus.subscribe(event => {
   if (event.type === 'session.mode' || event.type === 'client.route' || event.type === 'client.window') {
-    if ((event.type === 'client.route' && !/^\/free-console(?:[/?#]|$)/.test(event.path))
+    if ((event.type === 'client.route' && !/^\/(?:free-console|plays\/studio)(?:[/?#]|$)/.test(event.path))
       || (event.type === 'client.window' && (!event.visible || event.minimized))) freeConsole.suspend();
     else freeConsole.sweep();
   }
@@ -335,6 +335,7 @@ if (require.main === module) {
 // 导致 /bridge 握手 404、插件设备连不上。
 module.exports = app;
 module.exports.server = server;
+module.exports.freeConsole = freeConsole;
 module.exports.startRuntimeServices = startRuntimeServices;
 // A close event may already be draining the console and watchdog. External
 // cleanup must join that sequence, not close the transports ahead of it.

@@ -13,6 +13,7 @@ const zh = {
     devices: '设备管理',
     freeConsole: '自由控制台',
     plays: '游戏库',
+    studio: 'AI 游戏工坊',
     remote: '远程连接',
     browser: '游戏站',
     groupSystem: '系统',

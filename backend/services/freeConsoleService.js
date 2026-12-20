@@ -367,7 +367,13 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
     await invalidate(null);
   }
 
-  return { open, sync, send, close, sweep, suspend, beforeControlChange, shutdown, ownsOutputs, prepareTakeover,
+  // Private to the desktop host: end a short feedback pulse without stopping unrelated channels.
+  async function finishPulse(token, id) {
+    const run = outputs.get(id);
+    if (run?.session.token === token) await stopTarget(run.target, run);
+  }
+
+  return { open, sync, send, close, finishPulse, sweep, suspend, beforeControlChange, shutdown, ownsOutputs, prepareTakeover,
     enable: () => { disabled = false; } };
 }
 
