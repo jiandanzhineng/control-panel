@@ -229,7 +229,8 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
     if (!matches(target) || isPortBusy(target) || active.seen.get(target.id) !== `${target.epoch}/${target.type}`) throw stale();
   }
 
-  async function send(body) {
+  // holdMs is private to the desktop host: it replaces the device deadline instead of shortening it.
+  async function send(body, holdMs) {
     validateSend(body);
     const active = check(body);
     const lock = getLock();
@@ -269,7 +270,7 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
     const end = now() + body.seconds * 1000;
     const run = oldRun || (nonzero ? { target, session: active, end, levels: new Set() } : null);
     if (run) {
-      run.end = Math.min(run.end, end);
+      run.end = holdMs > 0 ? now() + holdMs : Math.min(run.end, end);
       outputs.set(target.id, run);
     }
     const operation = { id: target.id, cancelled: false, writing: false };
@@ -372,8 +373,13 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
     const run = outputs.get(id);
     if (run?.session.token === token) await stopTarget(run.target, run);
   }
+  // Private to the desktop host: it ends each output itself and sets the fallback deadline for the device.
+  function holdOutput(token, id, ms) {
+    const run = outputs.get(id);
+    if (run?.session.token === token && !run.invalid) run.end = now() + ms;
+  }
 
-  return { open, sync, send, close, finishPulse, sweep, suspend, beforeControlChange, shutdown, ownsOutputs, prepareTakeover,
+  return { open, sync, send, close, finishPulse, holdOutput, sweep, suspend, beforeControlChange, shutdown, ownsOutputs, prepareTakeover,
     enable: () => { disabled = false; } };
 }
 

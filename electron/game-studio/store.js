@@ -1,7 +1,9 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
-const { checkGame, parseReply, buildMessages, convertLegacyFeedback } = require('./game');
+const { createHash, randomUUID } = require('node:crypto');
+const { checkGame, parseReply, buildMessages } = require('./game');
+const { buildPackage, newGameId, GAME_ID } = require('./package');
+const { createClient } = require('./publish');
 
 const projectId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 
@@ -53,7 +55,7 @@ async function atomicWrite(file, data) {
   } finally { await fs.unlink(temp).catch(() => {}); }
 }
 
-function createStore(directory, secureStorage, completion = complete, record = () => {}) {
+function createStore(directory, secureStorage, completion = complete, record = () => {}, platform = createClient) {
   const configFile = path.join(directory, 'model.json');
   const projects = path.join(directory, 'projects');
   let generation;
@@ -110,6 +112,69 @@ function createStore(directory, secureStorage, completion = complete, record = (
     await atomicWrite(configFile, next);
     return publicConfig(next);
   }
+  // Builds the official package. The gameId is created once and saved before anything is sent.
+  async function release(method, project, data, attempt) {
+    const chosen = project.versions.find(v => v.version === data.version);
+    if (!chosen) throw new Error('版本不存在');
+    if (!GAME_ID.test(project.gameId || '')) {
+      project.gameId = newGameId();
+      await atomicWrite(file(project.id), project);
+    }
+    const trace = { project: project.id, version: chosen.version, trace: attempt.trace };
+    if (method === 'export') {
+      const pack = buildPackage(chosen, project.gameId);
+      record('game.export', { ...trace, ms: Date.now() - attempt.start });
+      return { project, name: pack.name, zip: pack.zip };
+    }
+    try {
+      const result = await publish(project, chosen, data);
+      record('game.publish', { ...trace, ms: Date.now() - attempt.start });
+      return result;
+    } catch (error) {
+      record('publish.failed', { ...trace, status: error.status, ms: Date.now() - attempt.start });
+      throw error;
+    }
+  }
+  // Each version keeps its submission and how far it got, so a retry resumes instead of filing a duplicate.
+  async function publish(project, chosen, data) {
+    // game-platform createSubmission counts UTF-8 bytes: author 2~40, title 2~100, description up to 2000.
+    const field = value => typeof value === 'string' ? value.trim() : '';
+    const bytes = value => Buffer.byteLength(value, 'utf8');
+    const meta = { title: field(data.title) || chosen.title, description: field(data.description), authorName: field(data.authorName) };
+    if (bytes(meta.authorName) < 2 || bytes(meta.authorName) > 40) throw new Error('作者名需为 2~40 字节（约 1~13 个汉字）');
+    if (bytes(meta.title) < 2 || bytes(meta.title) > 100) throw new Error('标题需为 2~100 字节（约 1~33 个汉字）');
+    if (bytes(meta.description) > 2000) throw new Error('简介过长（最多约 660 个汉字）');
+    const last = (project.publishes || []).findLast(p => p.version === chosen.version);
+    if (last && last.status !== 'draft') throw new Error('该版本已提交审核');
+    const client = platform({ token: data.token });
+    const pack = buildPackage(chosen, project.gameId, meta);
+    const hash = createHash('sha256').update(pack.zip).digest('hex');
+    const save = () => { project.updated = Date.now(); return atomicWrite(file(project.id), project); };
+    project.author = meta.authorName;
+    let entry = last;
+    let ticket = entry?.mode === 'local' ? { mode: 'local' } : null;
+    // An OSS ticket expires and cannot be fetched again: only an OSS draft that already holds this exact package can resume.
+    if (entry?.mode === 'oss-form' && !(entry.stage === 'uploaded' && entry.hash === hash)) {
+      entry.status = 'abandoned';
+      entry = null;
+    }
+    if (!entry) {
+      const { id, upload } = await client.create(meta);
+      ticket = upload;
+      entry = { version: chosen.version, gameVersion: pack.manifest.version, submissionId: id, mode: upload.mode,
+        stage: 'created', status: 'draft', at: Date.now() };
+      project.publishes = [...(project.publishes || []), entry];
+      await save();
+    }
+    if (entry.stage !== 'uploaded' || entry.hash !== hash) {
+      await client.upload(entry.submissionId, ticket, pack.zip, pack.name);
+      Object.assign(entry, { stage: 'uploaded', hash });
+      await save();
+    }
+    Object.assign(entry, { status: await client.complete(entry.submissionId), stage: 'submitted', at: Date.now() });
+    await save();
+    return { project, submission: { submissionId: entry.submissionId, status: entry.status } };
+  }
   async function update(method, data, attempt) {
     if (method === 'configure') return configure(data);
     if (method === 'clear') {
@@ -122,6 +187,7 @@ function createStore(directory, secureStorage, completion = complete, record = (
       return;
     }
     const project = data.id ? await read(data.id) : { id: randomUUID(), versions: [], turns: [], current: 0 };
+    if (method === 'export' || method === 'publish') return release(method, project, data, attempt);
     if (method === 'checkout') {
       const chosen = project.versions.find(v => v.version === data.version);
       if (!chosen) throw new Error('版本不存在');
@@ -159,13 +225,11 @@ function createStore(directory, secureStorage, completion = complete, record = (
           if (error instanceof TypeError) throw new Error('无法连接模型服务，请检查地址和网络');
           throw error;
         }
-        project.turns.push({ prompt, reply: result.reply, base: project.current });
+        project.turns.push({ prompt, reply: result.reply, base: project.current,
+          ...(result.questions && { questions: result.questions }) });
         project.title ||= prompt.slice(0, 36);
       } else if (method === 'import' && !data.id) {
         result = { game: checkGame(data.html) };
-      } else if (method === 'convert' && data.id && project.current === data.version) {
-        const base = project.versions.find(v => v.version === project.current);
-        result = { game: convertLegacyFeedback(base.html) };
       } else throw new Error('不支持的操作');
       if (result.game) {
         const version = project.versions.length + 1;

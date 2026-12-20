@@ -1,6 +1,9 @@
 const { createStore } = require('./store');
 const { createDevices } = require('./devices');
 const { createDiagnostics } = require('./diagnostics');
+const { AUTHOR_PAGE } = require('./publish');
+const path = require('node:path');
+const fs = require('node:fs/promises');
 const { getDeviceTypeName, getTypeCapabilityMap } = require('../../backend/devices/registry');
 
 function trusted(event, win, method) {
@@ -18,6 +21,18 @@ module.exports = function register({ electron, getWindow, hardware, directory, s
   const { record, recent } = createDiagnostics(directory);
   const store = createStore(directory, electron.safeStorage, undefined, record);
   const devices = createDevices(hardware, undefined, subscribe);
+  // The package is built and saved by the main process; the renderer only learns whether it was saved.
+  async function exportZip(data) {
+    const { project, name, zip } = await store('export', data);
+    const win = getWindow();
+    const selected = await electron.dialog.showSaveDialog(win, {
+      defaultPath: path.join(electron.app.getPath('downloads'), name),
+      filters: [{ name: '游戏包', extensions: ['zip'] }],
+    });
+    if (selected.canceled || !selected.filePath) return { project, saved: false };
+    await fs.writeFile(selected.filePath, zip);
+    return { project, saved: true };
+  }
   electron.ipcMain.handle('game-studio', async (event, method, data) => {
     try {
       if (!trusted(event, getWindow(), method)) throw new Error('请在本机游戏工坊操作');
@@ -28,6 +43,8 @@ module.exports = function register({ electron, getWindow, hardware, directory, s
         if (/^(game\.(ready|error)|device\.)/.test(data.event)) record(data.event, data);
         return {};
       }
+      if (method === 'authorPage') return { value: await electron.shell.openExternal(AUTHOR_PAGE) };
+      if (method === 'export') return { value: await exportZip(data) };
       if (!method.startsWith('devices.')) return { value: await store(method, data) };
       try {
         const value = await devices(method, data);
@@ -39,7 +56,8 @@ module.exports = function register({ electron, getWindow, hardware, directory, s
         throw error;
       }
     } catch (error) {
-      return { error: error.path ? '本地文件读写失败' : error.message || '操作失败' };
+      return { error: error.path ? '本地文件读写失败' : error.message || '操作失败',
+        ...(typeof error.code === 'string' && /^[A-Z_]{1,40}$/.test(error.code) && { code: error.code }) };
     }
   });
 };

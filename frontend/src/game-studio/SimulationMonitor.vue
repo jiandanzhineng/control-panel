@@ -33,7 +33,7 @@
           <output v-else>{{ values[role.id] }} {{ units[role.capability] }}</output>
         </div>
         <template v-if="isOutput(role)">
-          <div class="level"><i :style="{ width: `${(values[role.id] || 0) * (role.capability === 'strength' ? 5 : 1)}%` }" /></div>
+          <div class="level"><i :style="{ width: `${outputPercent(role.capability, values[role.id] || 0, official)}%` }" /></div>
           <div class="last">
             <span>{{ history[role.id]?.count || 0 }} {{ tr('次', 'hits') }}</span>
             <span v-if="history[role.id]">{{ tr('上次', 'Last') }} {{ format(role,history[role.id]!.value) }} · {{ history[role.id]!.time }}</span>
@@ -75,6 +75,7 @@ import { useI18n } from 'vue-i18n'
 import { ArrowDown, ArrowUp, Monitor, Operation } from '@element-plus/icons-vue'
 import type { Role } from './api'
 import { choices, groupDevices, inputValues, unitKey, type Mapping, type Model, type SimulatedDevice } from './simulation'
+import { formatOutput, outputPercent } from './official'
 
 const props = defineProps<{
   devices: SimulatedDevice[]
@@ -83,6 +84,8 @@ const props = defineProps<{
   values: Record<string, number | null>
   history: Record<string, { count: number; value: number; time: string }>
   label: (cap: string) => string
+  // v2 values are raw official ones: strength 0~255 shows as a percent, shock shows its voltage.
+  official?: boolean
 }>()
 const emit = defineEmits<{ input: [updates: Record<string, number>]; apply: [mapping: Mapping] }>()
 const { locale, t, te } = useI18n()
@@ -90,10 +93,10 @@ const tr = (zh: string, en: string) => locale.value === 'en' ? en : zh
 const limits: Record<string,number> = { heartRate: 240, distance: 2000, weight: 5000 }
 const units: Record<string,string> = { heartRate: 'bpm', distance: 'mm', weight: 'g', sphincterPressure: 'kPa', tiptoePressure: 'kPa' }
 const isOutput = (role: Role) => ['strength', 'shock'].includes(role.capability)
-const format = (role: Role, n: number) => role.capability === 'strength' ? `${n}%` : tr(`等级 ${n}`, `Level ${n}`)
+const format = (role: Role, n: number) => formatOutput(role.capability, n, props.official)
 const roles = computed(() => props.devices.flatMap(d => d.roles))
-const roleLabel = (role: Role) => roles.value.some(r => r.id !== role.id && r.capability === role.capability)
-  ? `${props.label(role.capability)} · ${role.id}` : props.label(role.capability)
+const roleLabel = (role: Role) => role.label || (roles.value.some(r => r.id !== role.id && r.capability === role.capability)
+  ? `${props.label(role.capability)} · ${role.id}` : props.label(role.capability))
 const active = computed(() => roles.value.some(r => isOutput(r) && props.values[r.id]))
 const modelName = (m: Model) => te(`deviceTypes.${m.type}`) ? t(`deviceTypes.${m.type}`) : m.name
 const binaryFoot = (d: SimulatedDevice, r: Role) => d.model.type === 'QTZ' && r.capability === 'tiptoePressure'
