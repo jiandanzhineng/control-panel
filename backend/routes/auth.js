@@ -135,6 +135,7 @@ router.delete('/me', async (req, res) => {
   const token = requireToken(req, res);
   if (!token) return;
   try {
+    await leaveRoomsBeforeLogout();
     await accountService.deleteMe(token);
     res.status(204).end();
   } catch (e) {

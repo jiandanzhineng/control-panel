@@ -18,7 +18,7 @@ class FakeMqtt {
     client.subscribe = (topics, opts, callback) => {
       client.subscriptions.push(...topics);
       client.subscribeOptions = opts;
-      callback(null);
+      callback(null, topics.map((topic) => ({ topic, qos: this.refuseSubscribe ? 0x87 : 1 })));
     };
     client.publish = (topic, payload, options, callback) => {
       this.publishes.push({ client, topic, payload: String(payload), options: { ...options } });

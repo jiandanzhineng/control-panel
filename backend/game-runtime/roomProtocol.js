@@ -1,6 +1,8 @@
 // 联机游戏房间线上协议（docs/guides/ROOM_PROTOCOL.md 第 2 节）。
 // 纯逻辑：信封校验、主题判定、序号与去重、发送前检查。不碰 MQTT 连接，便于用共用测试数据驱动。
 const PROTOCOL_VERSION = 1;
+// ISO 8601 日期时间（两端统一严格校验，避免 PC 收、手机丢）
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 const MAX_ENVELOPE_BYTES = 64 * 1024;
 const DEDUPE_LIMIT = 256;
 const TYPE_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -21,7 +23,7 @@ function isEnvelope(value) {
     && nonEmpty(value.type)
     && nonEmpty(value.senderConnectionEpoch)
     && Number.isSafeInteger(value.sequence) && value.sequence >= 0
-    && nonEmpty(value.timestamp) && !Number.isNaN(Date.parse(value.timestamp))
+    && nonEmpty(value.timestamp) && ISO_TIMESTAMP.test(value.timestamp) && !Number.isNaN(Date.parse(value.timestamp))
     && Object.prototype.hasOwnProperty.call(value, 'payload');
 }
 

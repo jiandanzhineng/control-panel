@@ -90,6 +90,13 @@ describe('create / join', () => {
     await expect(ctx.page.create({ capacity: 3 })).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
   });
 
+  test('broker 拒绝订阅（SUBACK >= 0x80）：不当作已连接，报 ROOM_UNAVAILABLE', async () => {
+    const ctx = setup({ self: HOST });
+    ctx.fake.refuseSubscribe = true;
+    await expect(ctx.page.create({ capacity: 3 })).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
+    expect(ctx.page.current()).toBeNull();
+  });
+
   test('加入别的游戏的房间：报 ROOM_CONFLICT，不调离开（可能是自己在别处的房间）', async () => {
     const ctx = setup({ self: PLAYER, api: createApi(PLAYER, 'remote-game') });
     await expect(ctx.page.join('CODE123')).rejects.toMatchObject({ code: 'ROOM_CONFLICT' });
@@ -243,6 +250,16 @@ describe('离开与生命周期', () => {
     const ctx = setup({ self: HOST });
     await ctx.page.create({ capacity: 3 });
     await ctx.service.shutdown();
+    await expectLeft(ctx, 'closeRoom');
+  });
+
+  test('leaveGame 只离开该游戏的房间，不误关其他联机游戏', async () => {
+    const ctx = setup({ self: HOST });
+    await ctx.page.create({ capacity: 3 });
+    await ctx.service.leaveGame('other-game', 'game-exit:grace-expired');
+    expect(ctx.page.current()).not.toBeNull();
+    expect(ctx.api.closeRoom).not.toHaveBeenCalled();
+    await ctx.service.leaveGame(ctx.page.gameId, 'game-exit:ended');
     await expectLeft(ctx, 'closeRoom');
   });
 

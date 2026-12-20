@@ -265,6 +265,13 @@ class RoomGameService {
   }
 
   /** 游戏停止 / 切走、退出登录、客户端退出：所有游戏页离开房间。 */
+  /** 只离开属于某个游戏的房间（游戏退出事件带 gameId 时用，避免误关后启动的联机游戏）。 */
+  async leaveGame(gameId, reason = 'lifecycle') {
+    const pages = Array.from(this.pages).filter((page) => page.gameId === gameId);
+    if (pages.some((page) => page.session || page.pending)) this.log(`leave ${gameId} rooms (${reason})`);
+    await Promise.all(pages.map((page) => page.leave().catch(() => {})));
+  }
+
   async leaveAll(reason = 'lifecycle') {
     const pages = Array.from(this.pages);
     if (pages.some((page) => page.session || page.pending)) this.log(`leave all rooms (${reason})`);
@@ -405,7 +412,11 @@ class RoomGameService {
   }
 
   async _afterConnect(session, client) {
-    await this._call(client, 'subscribe', [session.messenger.subscriptions(), { qos: 1 }]);
+    try {
+      await this._call(client, 'subscribe', [session.messenger.subscriptions(), { qos: 1 }]);
+    } catch (error) {
+      throw fail('ROOM_UNAVAILABLE', error?.message || '房间消息订阅失败');
+    }
     await this._call(client, 'publish', [
       session.messenger.presenceTopic(), JSON.stringify({ status: 'online' }), { qos: 1, retain: true },
     ]);
@@ -435,7 +446,12 @@ class RoomGameService {
       const timer = this.setTimer(() => finish(new Error('房间消息发送超时')), timeoutMs);
       client.once?.('close', onClose);
       try {
-        client[method](...args, (error) => finish(error || null));
+        client[method](...args, (error, granted) => {
+          // SUBACK 原因码 >= 0x80 表示被 broker（ACL）拒绝，不能当作已订阅
+          const refused = method === 'subscribe' && Array.isArray(granted)
+            && granted.some((item) => Number(item?.qos ?? item) >= 0x80);
+          finish(error || (refused ? new Error('房间消息订阅被拒绝') : null));
+        });
       } catch (error) {
         finish(error);
       }
@@ -645,7 +661,10 @@ function attachLifecycle(service = instance) {
   if (lifecycleAttached) return;
   lifecycleAttached = true;
   require('./playCarrierBus').onPlayCarrierChange((event) => {
-    if (event?.action === 'exit' && event.kind === 'bridge') void service.leaveAll(`game-exit:${event.reason || ''}`);
+    if (event?.action === 'exit' && event.kind === 'bridge') {
+      const reason = `game-exit:${event.reason || ''}`;
+      void (event.gameId ? service.leaveGame(event.gameId, reason) : service.leaveAll(reason));
+    }
     if (event?.action === 'start' && event.kind === 'host') void service.leaveAll('host-game-start');
   });
   require('./localSessionService').onChange(({ previous, next }) => {
