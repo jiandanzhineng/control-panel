@@ -98,6 +98,25 @@ const baseDevices = () => fakeDevices([
 ]);
 
 describe('game host runtime', () => {
+  test.each([false, true])('early stop write failure keeps the deadline (remote=%s)', remoteOutput => {
+    const devices = baseDevices();
+    const { host, time } = createHost(devices);
+    const session = {
+      remoteOutput, deviceMap: { punish: ['p1'] }, shockTimers: new Map(), errors: [],
+    };
+    host._scheduleShockStop(session, ['p1'], 1000);
+    const first = time.timers[0];
+    jest.spyOn(devices, 'invokeDeviceCapability').mockImplementationOnce(() => {
+      throw new Error('stop unavailable');
+    });
+    host._executeEffect(session, { type: 'device.shock-stop', role: 'punish' }, 10);
+    expect(session.errors.some(e => e.message.includes('stop unavailable'))).toBe(true);
+    expect(first.cleared).toBe(false);
+    first.fn();
+    expect(devices.calls).toContainEqual({ id: 'p1', capability: 'shock', action: 'stop', input: {} });
+    expect(session.shockTimers.size).toBe(0);
+  });
+
   test('SK02 guard follows host steps, and cannot survive stop', () => {
     const devices = baseDevices();
     devices.rows.get('lock1').type = 'SK02';
