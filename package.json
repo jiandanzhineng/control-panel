@@ -4,6 +4,8 @@
   "version": "1.0.45-beta.1",
   "main": "electron/main.js",
   "scripts": {
+    "lab": "electron scripts/game-lab.cjs",
+    "lab:smoke": "electron scripts/game-lab-smoke.cjs",
     "test:backend": "npm --prefix backend test -- --runInBand",
     "test:frontend": "npm --prefix frontend test",
     "check": "npm run test:backend && npm run test:frontend && npm run build:frontend",
@@ -124,13 +126,16 @@
     "electron-builder": "26.0.14"
   },
   "dependencies": {
+    "adm-zip": "^0.5.16",
     "concurrently": "^9.2.1",
     "cors": "^2.8.5",
+    "electron-updater": "^6.3.9",
     "eventsource": "^4.0.0",
     "express": "^5.1.0",
     "http-proxy-middleware": "^3.0.5",
-    "electron-updater": "^6.3.9",
     "mqtt": "^5.14.1",
-    "multer": "^1.4.5-lts.1"
+    "multer": "^1.4.5-lts.1",
+    "qrcode": "^1.5.4",
+    "selfsigned": "^5.5.0"
   }
 }
