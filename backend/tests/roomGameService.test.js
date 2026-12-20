@@ -78,23 +78,37 @@ describe('create / join', () => {
     const ctx = setup({ self: HOST, api });
     await expect(ctx.page.create({ capacity: 3 })).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
     expect(ctx.fake.clients).toHaveLength(0);
-    expect(api.leaveRoom).toHaveBeenCalledWith('account-token', 'r1');
+    expect(api.closeRoom).toHaveBeenCalledWith('account-token', 'r1');
+    expect(api.leaveRoom).not.toHaveBeenCalled();
   });
 
-  test('MQTT 连不上：报 ROOM_UNAVAILABLE，房主关房', async () => {
+  test('建房后获取 MQTT 凭据失败：房主调用 closeRoom 回滚', async () => {
+    const api = createApi(HOST);
+    api.getMqttCredential.mockRejectedValueOnce(apiError(502, 'mqtt token failed'));
+    const ctx = setup({ self: HOST, api });
+    await expect(ctx.page.create({ capacity: 3 })).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
+    expect(api.closeRoom).toHaveBeenCalledWith('account-token', 'r1');
+    expect(api.leaveRoom).not.toHaveBeenCalled();
+  });
+
+  test('MQTT 连不上：报 ROOM_UNAVAILABLE，房主关房并推 closed', async () => {
     const ctx = setup({ self: HOST });
     ctx.fake.failConnect = true;
     await expect(ctx.page.create({ capacity: 3 })).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
     expect(ctx.api.closeRoom).toHaveBeenCalledWith('account-token', 'r1');
     expect(ctx.page.current()).toBeNull();
+    expect(ctx.states()).toEqual(['connecting', 'closed']);
+    expect(ctx.roomChanges()).toEqual([]);
     await expect(ctx.page.create({ capacity: 3 })).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
+    expect(ctx.states()).toEqual(['connecting', 'closed', 'connecting', 'closed']);
   });
 
-  test('broker 拒绝订阅（SUBACK >= 0x80）：不当作已连接，报 ROOM_UNAVAILABLE', async () => {
+  test('broker 拒绝订阅（SUBACK >= 0x80）：不当作已连接，报 ROOM_UNAVAILABLE 并推 closed', async () => {
     const ctx = setup({ self: HOST });
     ctx.fake.refuseSubscribe = true;
     await expect(ctx.page.create({ capacity: 3 })).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
     expect(ctx.page.current()).toBeNull();
+    expect(ctx.states()).toEqual(['connecting', 'closed']);
   });
 
   test('加入别的游戏的房间：报 ROOM_CONFLICT，不调离开（可能是自己在别处的房间）', async () => {
@@ -134,6 +148,31 @@ describe('房间管理', () => {
     expect(info.status).toBe('active');
     expect(ctx.api.activateRoom).toHaveBeenCalledWith('account-token', 'r1');
     await ctx.timers.fire(10000);
+    await ctx.timers.fire(10000);
+    expect(ctx.api.heartbeat).toHaveBeenCalledTimes(2);
+    expect(ctx.api.heartbeat).toHaveBeenCalledWith('account-token', 'r1');
+  });
+
+  test('房主重进已 active 房间时立即续租并启动 10 秒心跳', async () => {
+    const api = createApi(HOST);
+    api.room.status = 'active';
+    const ctx = setup({ self: HOST, api });
+    await ctx.page.join('CODE123');
+    expect(ctx.api.heartbeat).toHaveBeenCalledTimes(1);
+    expect(ctx.timers.delays()).toContain(10000);
+    await ctx.timers.fire(10000);
+    expect(ctx.api.heartbeat).toHaveBeenCalledTimes(2);
+    expect(ctx.api.heartbeat).toHaveBeenCalledWith('account-token', 'r1');
+  });
+
+  test('房主轮询发现房间变为 active 时立即续租并补启 10 秒心跳', async () => {
+    const ctx = setup({ self: HOST });
+    await ctx.page.create({ capacity: 3 });
+    expect(ctx.timers.delays()).not.toContain(10000);
+    ctx.api.room.status = 'active';
+    await ctx.timers.fire(3000);
+    expect(ctx.api.heartbeat).toHaveBeenCalledTimes(1);
+    expect(ctx.timers.delays()).toContain(10000);
     await ctx.timers.fire(10000);
     expect(ctx.api.heartbeat).toHaveBeenCalledTimes(2);
     expect(ctx.api.heartbeat).toHaveBeenCalledWith('account-token', 'r1');
@@ -286,7 +325,8 @@ describe('离开与生命周期', () => {
     await expect(creating).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
     await closing;
     expect(ctx.fake.clients).toHaveLength(0);
-    expect(ctx.api.leaveRoom).toHaveBeenCalledWith('account-token', 'r1');
+    expect(ctx.api.closeRoom).toHaveBeenCalledWith('account-token', 'r1');
+    expect(ctx.api.leaveRoom).not.toHaveBeenCalled();
   });
 
   test('取消加入后马上重新加入：旧请求的回滚不会打到新会话', async () => {
@@ -303,6 +343,29 @@ describe('离开与生命周期', () => {
     expect(ctx.api.leaveRoom).toHaveBeenCalledTimes(1);
     await ctx.page.join('CODE123');
     expect(ctx.api.leaveRoom).toHaveBeenCalledTimes(1);
+    expect(ctx.page.current()).not.toBeNull();
+  });
+
+  test('MQTT 连接途中取消：旧回滚结束前新 join 保持 ROOM_BUSY', async () => {
+    const ctx = setup({ self: PLAYER });
+    let releaseLeave;
+    ctx.api.leaveRoom.mockImplementationOnce(() => new Promise((resolve) => { releaseLeave = resolve; }));
+    const originalConnect = ctx.fake.connect;
+    ctx.service.mqttConnect = (url, options) => {
+      const client = originalConnect(url, options);
+      client.subscribe = () => {}; // 卡在 MQTT 连接/订阅阶段
+      return client;
+    };
+    const first = ctx.page.join('CODE123');
+    await flush();
+    const leaving = ctx.page.leave();
+    await flush();
+    await expect(ctx.page.join('CODE123')).rejects.toMatchObject({ code: 'ROOM_BUSY' });
+    releaseLeave();
+    await expect(first).rejects.toMatchObject({ code: 'ROOM_UNAVAILABLE' });
+    await leaving;
+    ctx.service.mqttConnect = originalConnect;
+    await ctx.page.join('CODE123');
     expect(ctx.page.current()).not.toBeNull();
   });
 

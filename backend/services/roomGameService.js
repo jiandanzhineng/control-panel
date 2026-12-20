@@ -125,7 +125,7 @@ class RoomPage {
     return this._enter(token, () => this.service.api.createRoom(token, capacity, {
       gameId: this.gameId,
       gameVersion: this.gameVersion,
-    }));
+    }), { isCreate: true });
   }
 
   async join(joinCode) {
@@ -136,16 +136,17 @@ class RoomPage {
     return this._enter(token, () => this.service.api.joinRoom(token, code));
   }
 
-  _enter(token, request) {
+  _enter(token, request, { isCreate = false } = {}) {
     const marker = { aborted: false, promise: null };
     this.pending = marker;
-    marker.promise = this._enterOnce(token, request, marker);
+    marker.promise = this._enterOnce(token, request, marker, isCreate);
     return marker.promise;
   }
 
-  async _enterOnce(token, request, marker) {
+  async _enterOnce(token, request, marker, isCreate) {
     await null; // 让 _enter 先登记 promise，leave() 才能等到回滚结束
     let room = null;
+    let credential = null;
     let session = null;
     try {
       room = await this._api(request);
@@ -154,7 +155,7 @@ class RoomPage {
         room = null;
         throw fail('ROOM_CONFLICT', '这个房间不是当前游戏的房间');
       }
-      const credential = await this._api(() => this.service.api.getMqttCredential(token, room.id));
+      credential = await this._api(() => this.service.api.getMqttCredential(token, room.id));
       if (!isWss(credential?.brokerUrl)) throw fail('ROOM_UNAVAILABLE', '房间消息服务地址不安全，已拒绝连接');
       if (this.closed || marker.aborted) throw fail('ROOM_UNAVAILABLE', '游戏页已关闭');
       session = this.service._newSession(this, { token, room, credential });
@@ -162,11 +163,17 @@ class RoomPage {
       await this.service._connect(session);
       if (this.closed || marker.aborted || this.session !== session) throw fail('ROOM_UNAVAILABLE', '游戏页已关闭');
       this.service._startPolling(session);
+      if (session.role === 'host' && session.info?.status === 'active') {
+        this.service._startHeartbeat(session, { immediate: true });
+      }
       return session.info;
     } catch (error) {
       if (session && this.session === session) this.session = null;
       if (session) await this.service._teardown(session, { api: true, notify: false });
-      else if (room?.id) await this.service._leaveApi(token, room, null);
+      else if (room?.id) {
+        const rollbackUserId = credential?.userId || (isCreate ? room.hostUserId : null);
+        await this.service._leaveApi(token, room, rollbackUserId);
+      }
       throw error?.roomCode ? error : fail('ROOM_UNAVAILABLE', error?.message || '房间连接失败');
     } finally {
       if (this.pending === marker) this.pending = null;
@@ -328,6 +335,9 @@ class RoomGameService {
     if (info.status === 'closed' || !self || self.status !== 'joined') {
       void this._end(session, 'room-ended');
       return info;
+    }
+    if (!silent && session.role === 'host' && info.status === 'active' && session.page.session === session) {
+      this._startHeartbeat(session, { immediate: true });
     }
     if (changed && !silent && session.page.session === session) session.page._push('roomChange', info);
     return info;
@@ -571,18 +581,23 @@ class RoomGameService {
     tick();
   }
 
-  _startHeartbeat(session) {
+  _startHeartbeat(session, { immediate = false } = {}) {
     if (session.timers.heartbeat || session.ended) return;
+    const sendBeat = () => {
+      if (session.ended) return;
+      void Promise.resolve()
+        .then(() => this.api.heartbeat(session.token, session.roomId))
+        .catch(() => { /* 房间结束由轮询发现 */ });
+    };
     const beat = () => {
       session.timers.heartbeat = this.setTimer(() => {
         session.timers.heartbeat = null;
         if (session.ended) return;
-        void Promise.resolve()
-          .then(() => this.api.heartbeat(session.token, session.roomId))
-          .catch(() => { /* 房间结束由轮询发现 */ });
+        sendBeat();
         beat();
       }, this.heartbeatMs);
     };
+    if (immediate) sendBeat();
     beat();
   }
 
@@ -599,10 +614,16 @@ class RoomGameService {
     await this._teardown(session, { api: false, notify: true });
   }
 
-  /** 停心跳与轮询、发 offline、断 MQTT；api 为 true 时离开（房主即关房）。 */
-  async _teardown(session, { api, notify }) {
-    if (session.ended) return;
+  /** 停心跳与轮询、发 offline、断 MQTT；api 为 true 时离开（房主即关房）。并发调用复用同一 Promise。 */
+  _teardown(session, { api, notify }) {
+    if (session.teardownPromise) return session.teardownPromise;
+    if (session.ended) return Promise.resolve();
     session.ended = true;
+    session.teardownPromise = this._teardownOnce(session, { api, notify });
+    return session.teardownPromise;
+  }
+
+  async _teardownOnce(session, { api, notify }) {
     for (const name of Object.keys(session.timers)) this._clear(session, name);
     const client = session.client;
     session.client = null;
@@ -610,10 +631,9 @@ class RoomGameService {
     session.connected = false;
     if (notify) {
       session.page._push('roomChange', null);
-      this._setState(session, 'closed');
-    } else {
-      session.state = 'closed';
     }
+    // 只要连接曾离开过 closed（例如 create/join 已推过 connecting），回滚时也要推 closed，避免页面卡在 connecting
+    this._setState(session, 'closed');
     const closeMqtt = async () => {
       if (!client) return;
       if (wasConnected) {

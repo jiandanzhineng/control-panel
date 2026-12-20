@@ -28,6 +28,14 @@
 
 同一时间一个游戏页只能在一个房间里；已在房间时再调 `create` / `join` 报 `ROOM_BUSY`。
 
+补充约定：
+
+- 不在房间时调 `leave()` 是无操作，不报错。
+- 主动 `leave()` 后同样推送 `onRoomChange(null)` 和 `onConnectionChange("closed")`。
+- `join` 到的房间 `gameId` 不是当前游戏时报 `ROOM_CONFLICT`，且不调用服务端离开接口（服务端对已在房间里的人会直接返回原房间，调离开可能关掉用户在别处的房间）。
+- 服务端对 `activate`、`kick` 返回空内容时，客户端再查一次房间，保证返回 `RoomInfo`。
+- 页面所在游戏不满足信任规则时，任何调用都报 `ROOM_FORBIDDEN`。
+
 `RoomInfo`：
 
 ```ts
@@ -67,7 +75,7 @@
 - `payload` 是可 JSON 序列化的值；整条消息序列化后超过 64 KiB 报 `ROOM_PAYLOAD_TOO_LARGE`。
 - 未连接时发消息报 `ROOM_NOT_CONNECTED`，不排队。
 - 非房主调用房主方法报 `ROOM_NOT_HOST`。
-- 报错的发送不占用序号：下一条成功发送的 `sequence` 紧接上一条成功发送的。
+- 参数错误、未连接等**发送前**就报错的，不占用序号。消息已交给 MQTT 后才失败的（如等不到确认）仍占用序号：对方最多看到一个缺号并自动补发，不会因序号重复丢消息。
 
 ### 1.3 生命周期（客户端负责）
 
@@ -81,7 +89,7 @@
 ### 2.1 连接
 
 - 服务端：`api.undersilicon.cn` 的 `/rooms` 系列接口，带当前账号 Bearer token；MQTT 凭据由 `POST /rooms/:id/mqtt-token` 签发，`brokerUrl` 必须是 `wss:`，否则拒绝连接。
-- MQTT 5，`clean: true`，`clientId` / `username` / `password` 取自凭据。
+- MQTT 5 或 3.1.1（手机端 Dart `mqtt_client` 只支持 3.1.1，远程会话也一直用它连同一 broker；消息内容两端一致），`clean: true`，`clientId` / `username` / `password` 取自凭据。
 - 遗嘱：`rooms/<房间>/presence/<自己>`，内容 `{"status":"offline"}`，QoS 1，retain。
 - 连上后立即发 `{"status":"online"}` 到同一主题（QoS 1，retain）；正常关闭前发 `offline`。
 - 订阅（QoS 1）：所有人 `rooms/<房间>/events`、`rooms/<房间>/private/<自己>`；房主另加 `rooms/<房间>/commands/+`。
@@ -98,9 +106,9 @@
 | `roomSessionId` | 非空字符串 | `${房间ID}:${hostEpoch}` |
 | `messageId` | 非空字符串 | 发送方生成的 UUID |
 | `type` | 非空字符串 | 游戏自定义 |
-| `senderConnectionEpoch` | 非空字符串 | 发送方每次连接生成的 UUID |
-| `sequence` | 非负安全整数 | 按发送主题各自从 1 递增 |
-| `timestamp` | ISO 8601 字符串 | 发送时间 |
+| `senderConnectionEpoch` | 非空字符串 | 发送方的 UUID。每次 `create` / `join` 生成；MQTT 重连时可以沿用也可以换新 |
+| `sequence` | 非负安全整数 | 按发送主题各自从 1 递增，在整个房间会话内连续，重连不归零 |
+| `timestamp` | ISO 8601 字符串 | 发送时间。接收方按 `YYYY-MM-DDTHH:MM[:SS[.fff]]` 加 `Z` 或 `±HH:MM` 的格式校验，不接受其他写法 |
 | `payload` | 任意 JSON | 必须存在（可为 `null`） |
 
 ### 2.3 接收规则（按顺序判断，任一不满足即丢弃）
