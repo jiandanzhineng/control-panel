@@ -185,6 +185,19 @@ describe('gameRegistryService', () => {
     expect(service.meetsClientRequirement({ minClientVersion: '0.0.1' })).toBe(true);
   });
 
+  it('treats the bundled community baseline as official only from the official source with the right author', async () => {
+    const service = require('../services/gameRegistryService');
+    const row = (id, extra) => ({ ...registry().games[0], id, ...extra });
+    const games = [row('surge-edging', { official: false, authorName: 'DK' }), row('other', { official: false, authorName: 'DK' })];
+    mockRegistry({ schemaVersion: 2, games });
+    expect((await service.listForClient({ force: true })).games.map((g) => g.official)).toEqual([false, false]);
+    process.env.GAME_REGISTRY_URL = service.DEFAULT_SOURCE;
+    expect((await service.listForClient({ force: true })).games.map((g) => [g.id, g.official]))
+      .toEqual([['surge-edging', true], ['other', false]]);
+    games[0].authorName = 'someone';
+    expect((await service.listForClient({ force: true })).games[0].official).toBe(false);
+  });
+
   it('coalesces concurrent forced requests without committing an obsolete response', async () => {
     const service = require('../services/gameRegistryService');
     let finish;

@@ -193,6 +193,10 @@ def prepare(root, client_version, apply=False, read=fetch, *, lock=False, snapsh
     if snapshot is not None:
         if not seen:
             raise ValueError("Empty official catalog")
+        # The repository no longer ships offline baselines: a release must carry at least one game.
+        present = {d.name for d in games.iterdir() if (d / "index.html").is_file()}
+        if not candidates and not present:
+            raise ValueError("No compatible official game to bundle")
         for gid, pin in pins.items():
             if gid not in candidates or version(candidates[gid]["version"]) < version(pin["version"]):
                 raise ValueError(f"{gid}: missing or downgraded reviewed release")

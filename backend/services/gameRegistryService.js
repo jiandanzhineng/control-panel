@@ -24,6 +24,11 @@ const PACKAGE_HISTORY_LIMIT = 128;
 const DEFAULT_SOURCE = 'https://game.undersilicon.cn/registry.json';
 const CLIENT_VERSION = require('../package.json').version;
 const isOfficialSource = (source) => source === DEFAULT_SOURCE;
+// 与 scripts/bundle_official_games.py 的 COMMUNITY_ALLOWLIST 一致：这些社区游戏随客户端内置，
+// 只有官方目录里 id 与作者都对上的条目才当作官方基线（可在线更新内置副本）。
+const COMMUNITY_BASELINES = Object.freeze({ 'surge-edging': 'DK' });
+const isBundledCommunity = (entry) => typeof entry?.id === 'string'
+  && Object.hasOwn(COMMUNITY_BASELINES, entry.id) && entry.authorName === COMMUNITY_BASELINES[entry.id];
 const CLIENT_PLATFORM = 'desktop';
 const meetsClientVersion = (minimum) => minimum == null || minimum === '' ||
   (!!semver.valid(minimum) && !!semver.valid(CLIENT_VERSION) && semver.gte(CLIENT_VERSION, minimum));
@@ -267,8 +272,8 @@ function gameForClient(entry, source, builtinIds) {
   const manifest = entry.manifest || {};
   const version = entry.version || manifest.version || '0.0.0';
   const packageSha256 = typeof entry.packageSha256 === 'string' ? entry.packageSha256.toLowerCase() : '';
-  const official = isOfficialSource(source) && (typeof entry.official === 'boolean' ? entry.official
-    : entry.source === 'builtin' || builtinIds.has(entry.id.toLowerCase()));
+  const official = isOfficialSource(source) && (isBundledCommunity(entry) || (typeof entry.official === 'boolean' ? entry.official
+    : entry.source === 'builtin' || builtinIds.has(entry.id.toLowerCase())));
   // minClientVersion 在客户端内部始终是「本端生效的最低版本」，已按 minClientVersions 解析过。
   const minClientVersion = entryFloor(entry);
   return withPlayI18n({

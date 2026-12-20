@@ -164,4 +164,17 @@ describe('bridgeService speech actions', () => {
     expect(mockTranscribe).not.toHaveBeenCalled();
     expect(mockStatus).not.toHaveBeenCalled();
   });
+
+  it('opens offline commands only for the launched release that declares speech-commands', async () => {
+    const tokens = require('../services/gameLaunchTokenService');
+    const statusFor = async (token, id) => {
+      ws = new FakeWs();
+      MockWebSocketServer.instance.emit('connection', ws, {});
+      ws.emit('message', Buffer.from(JSON.stringify({ id: `i-${id}`, action: 'init', deviceMap: {}, params: {}, gameToken: token })));
+      ws.emit('message', Buffer.from(JSON.stringify({ id, action: 'speechCommandsStatus' })));
+      return (await waitForReply(ws, id)).result.ready;
+    };
+    expect(await statusFor(tokens.issue('word-quiz', { speechCommands: true }), 'p1')).toBe(true);
+    expect(await statusFor(tokens.issue('word-quiz'), 'p2')).toBe(false);
+  });
 });

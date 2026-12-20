@@ -108,6 +108,15 @@ test('build 生成 schema v2 registry、逐文件清单和内容寻址 zip 包',
   }
 });
 
+test('build 在没有游戏时生成空 registry，requireGames 时报错', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'registry-empty-'));
+  const opts = { checkVersionDrift: false, sourceRoots: [{ source: 'online', dir: path.join(tmp, 'games') }],
+    outFile: path.join(tmp, 'registry.json'), packagesDir: path.join(tmp, 'packages') };
+  await build(opts);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(opts.outFile, 'utf8')).games, []);
+  await assert.rejects(build({ ...opts, requireGames: true }), /未发现可发布游戏/);
+});
+
 function writeFixtureGame(root, folder, manifest, options = {}) {
   const dir = path.join(root, folder);
   fs.mkdirSync(dir, { recursive: true });

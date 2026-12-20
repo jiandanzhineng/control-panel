@@ -200,6 +200,11 @@ class BundleTests(unittest.TestCase):
         self.entries.pop()
         self.assertEqual(self.bundle(), ["pc-ok", "no-key"])
 
+    def test_release_without_any_compatible_game_fails(self):
+        self.add("future", minClientVersion="9.0.0")
+        with self.assertRaisesRegex(ValueError, "No compatible"):
+            self.bundle()
+
     def test_missing_games_directory_is_created(self):
         self.games.rmdir()
         self.add("real")

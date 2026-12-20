@@ -1092,24 +1092,14 @@ function resolveSessionGameId(session) {
   return gameLaunchTokenService.resolve(session.gameToken);
 }
 
-// 本机离线口令（KWS）按游戏清单 permissions 含 speech-commands 开放；
+// 本机离线口令（KWS）按启动时那一版清单 permissions 含 speech-commands 开放（权限随令牌签发）；
 // 背单词旧包未声明该权限，按 ID 保留兼容。
-const SPEECH_COMMANDS_PERMISSION = 'speech-commands';
 const LEGACY_SPEECH_COMMAND_GAMES = new Set(['vocab-game']);
 
-function gameAllowsSpeechCommands(gameId) {
-  if (!gameId) return false;
-  if (LEGACY_SPEECH_COMMAND_GAMES.has(gameId)) return true;
-  try {
-    const game = require('./gameService').getGameById(gameId);
-    return Array.isArray(game?.permissions) && game.permissions.includes(SPEECH_COMMANDS_PERMISSION);
-  } catch (_) {
-    return false;
-  }
-}
-
 function sessionAllowsSpeechCommands(session) {
-  return gameAllowsSpeechCommands(resolveSessionGameId(session));
+  const entry = gameLaunchTokenService.resolveEntry(session.gameToken);
+  if (!entry) return false;
+  return entry.speechCommands === true || LEGACY_SPEECH_COMMAND_GAMES.has(entry.gameId);
 }
 
 // 409 冲突时把云端当前内容带回页面（err.remote），其余只回错误码。

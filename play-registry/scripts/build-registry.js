@@ -398,7 +398,9 @@ async function build(options = {}) {
     }
   }
 
-  if (!games.length) throw new Error('未发现可发布游戏');
+  // 游戏源码已移到 undersilicon-games，正式目录由 game-platform 生成；本仓默认目录为空时
+  // 只生成空 registry（供本地静态站壳与 --local-registry 预览），显式要求时才报错。
+  if (!games.length && options.requireGames) throw new Error('未发现可发布游戏');
   // 同 fingerprintGame：用码点序保证跨环境确定性（游戏 id 目前全小写，防御性统一）
   games.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
