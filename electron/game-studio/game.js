@@ -1,5 +1,4 @@
 const { Script } = require('node:vm');
-const { parse } = require('acorn');
 const { getTypeCapabilityMap } = require('../../backend/devices/registry');
 
 const inputs = {
@@ -23,9 +22,11 @@ const instructions = `你是硅基之下游戏工坊的游戏开发者。按用�
 全局已注入 DeviceAPI，不要导入任何脚本。const d=DeviceAPI.device("key"); await DeviceAPI.ready;
 传感器用 d.onValue("buttonInput", value=>{}) 监听数值变化，或 await d.readValue("buttonInput") 取当前数值（可能 null）。
 输入支持 buttonInput(0松开/1按下)、heartRate(bpm)、sphincterPressure(kPa)、tiptoePressure(kPa)、distance(mm)、weight(g)。
-唯一硬件输出为短时电机反馈：DeviceAPI.device("motor").invoke("strength","set",{value:15})，value 为 0~20 的整数百分比，最长 1 秒，间隔至少 3 秒。
-电击或电刺激只能模拟：清单用 {"id":"spark","capabilities":["shock"]}，调用 DeviceAPI.device("spark").invoke("shock","pulse",{level:15})，level 为 1~100 的整数模拟等级。明确说明仅模拟，不得用电机代替。包含 shock 的游戏仅可模拟试玩。
-只在玩家主动开始后反馈。提供屏幕按钮等可独立操作的替代方案。不要假设有任何其他 API。
+硬件输出有两种，按用户说的选，不要互相替代：
+- 电机/震动：能力 strength，如 DeviceAPI.device("motor").invoke("strength","set",{value:40,seconds:3})。value 为 0~100 的整数强度百分比，seconds 为持续秒数（1~60 的整数，默认 1），到时自动停止；invoke("strength","stop") 立即停止。
+- 电击/电刺激：能力 shock，如 DeviceAPI.device("spark").invoke("shock","pulse",{level:30,seconds:1})。level 为 1~100 的整数强度百分比，seconds 为 1~10 的整数（默认 1）；invoke("shock","stop") 立即停止。
+同一角色再次调用会覆盖上一次的强度和时长；需要持续输出时在到时前再次调用。实际强度不会超过玩家在客户端设定的上限。
+游戏开始前不要输出。不要假设有任何其他 API。
 禁止外部资源、联网、跳转、存储、弹窗、访问父页面、动态执行代码、无限循环。不要写入个人信息或密钥。`;
 
 function checkGame(html) {
@@ -61,80 +62,6 @@ function checkGame(html) {
   return { html, title: manifest.title.trim(), devices };
 }
 
-function rewriteMotorCalls(body, id) {
-  const unsupported = () => { throw new Error('无法自动转换，请让模型改为纯模拟电击'); };
-  const direct = node => node?.type === 'CallExpression' && node.callee.type === 'MemberExpression' &&
-    !node.callee.computed && node.callee.object.name === 'DeviceAPI' && node.callee.property.name === 'device' &&
-    node.arguments.length === 1 && node.arguments[0].value === id;
-  const names = new Set();
-  const ambiguous = new Set();
-  const calls = [];
-  const stack = [];
-  try { stack.push(parse(body, { ecmaVersion: 'latest' })); } catch { unsupported(); }
-  while (stack.length) {
-    const node = stack.pop();
-    if (node.type === 'VariableDeclarator' || node.type === 'AssignmentExpression') {
-      const target = node.id || node.left;
-      const value = node.init || node.right;
-      if (target.type === 'Identifier' && value && value.value !== null) {
-        if (direct(value)) names.add(target.name);
-        else ambiguous.add(target.name);
-      }
-    }
-    if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression') {
-      const member = node.callee;
-      if ((member.computed ? member.property.value : member.property.name) === 'invoke') calls.push(node);
-    }
-    for (const child of Object.values(node)) {
-      if (Array.isArray(child)) {
-        for (const item of child) if (item?.type) stack.push(item);
-      } else if (child?.type) stack.push(child);
-    }
-  }
-  let pulses = 0;
-  for (const call of calls.sort((a, b) => b.start - a.start)) {
-    const target = call.callee.object;
-    const [cap, action, params] = call.arguments;
-    if (!(direct(target) || (target.type === 'Identifier' && names.has(target.name) && !ambiguous.has(target.name))) ||
-        cap?.value !== 'strength' || call.callee.computed) unsupported();
-    let level = 0;
-    if (action?.value === 'set' && call.arguments.length === 3) {
-      const field = params.type === 'ObjectExpression' && params.properties[0];
-      if (!field || params.properties.length !== 1 || field.computed || (field.key?.name ?? field.key?.value) !== 'value')
-        unsupported();
-      level = field.value.value;
-      if (!Number.isInteger(level) || level < 0 || level > 20) unsupported();
-    } else if (action?.value !== 'stop' || call.arguments.length !== 2) unsupported();
-    if (level) pulses++;
-    const replacement = level ? `('shock','pulse',{level:${level}})` : "('shock','stop')";
-    body = body.slice(0, call.callee.end) + replacement + body.slice(call.end);
-  }
-  return { body, pulses };
-}
-
-// Only translate the old, unambiguous single-motor contract. Never run model code here.
-function convertLegacyFeedback(html) {
-  const { devices } = checkGame(html);
-  const outputs = devices.filter(d => ['strength', 'shock'].includes(d.capability));
-  if (outputs.length !== 1 || outputs[0].capability !== 'strength' || !/电击|电刺激/.test(html))
-    throw new Error('不是可转换的旧版电击游戏');
-  let pulses = 0;
-  const next = html.replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)/gi, (_, open, body, close) => {
-    if (/\bid\s*=\s*["']game-manifest["']/i.test(open)) {
-      const manifest = JSON.parse(body);
-      const role = manifest.devices.find(d => d.id === outputs[0].id);
-      role.capabilities = ['shock'];
-      if (role.model && !modelCapabilities[outputs[0].model]?.includes('shock')) delete role.model;
-      return open + JSON.stringify(manifest).replace(/</g, '\\u003c') + close;
-    }
-    const script = rewriteMotorCalls(body, outputs[0].id);
-    pulses += script.pulses;
-    return open + script.body + close;
-  });
-  if (!pulses) throw new Error('没有找到可转换的电机调用，请让模型改为纯模拟电击');
-  return checkGame(next);
-}
-
 function parseReply(raw) {
   const text = raw.trim();
   const fenced = /```(?:html|htm)?\s*\r?\n([\s\S]*?)```/i.exec(text);
@@ -160,4 +87,4 @@ function buildMessages(project, prompt) {
   return messages;
 }
 
-module.exports = { inputs, capabilities, checkGame, parseReply, buildMessages, convertLegacyFeedback };
+module.exports = { inputs, capabilities, checkGame, parseReply, buildMessages };

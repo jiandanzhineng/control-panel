@@ -2,7 +2,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { createStore, endpoint } = require('../../electron/game-studio/store');
-const { checkGame, parseReply, convertLegacyFeedback } = require('../../electron/game-studio/game');
+const { checkGame, parseReply } = require('../../electron/game-studio/game');
 const { createDiagnostics } = require('../../electron/game-studio/diagnostics');
 const { createDevices } = require('../../electron/game-studio/devices');
 const { createFreeConsole } = require('../services/freeConsoleService');
@@ -98,8 +98,6 @@ test('the prompt and manifest use registered models; invalid model/capability pa
   await store('configure', config);
   await store('chat', { prompt: 'play' });
   expect(completion.mock.calls[0][2][0].content).toContain('"CUNZHI01":["sphincterPressure","tiptoePressure","strength","shock"]');
-  const old = html.replace('cunzhi01', 'TD01').replace('绿灯挑战', '电击');
-  expect(convertLegacyFeedback(old).devices[1]).toEqual({ id: 'motor', capability: 'shock' });
 });
 
 test('logs only known compatible simulation models and no hardware identifiers', async () => {
@@ -109,48 +107,94 @@ test('logs only known compatible simulation models and no hardware identifiers',
   expect((await log.recent()).map(row => row.model)).toEqual([undefined, undefined, undefined, 'CUNZHI01']);
 });
 
-test('legacy electric feedback is saved offline in a separate version, with the same input and no motor output', async () => {
-  const html = example.replaceAll('绿灯挑战', '电击挑战');
-  const { id } = await store('import', { html });
-  const next = await store('convert', { id, version: 1 });
-  expect(next.current).toBe(2);
-  expect(next.versions[0].html).toBe(html);
-  expect(next.versions[1].devices.map(d => d.capability)).toEqual(['buttonInput', 'shock']);
-  expect(next.versions[1].html).toContain(".invoke('shock','pulse',{level:12})");
-  expect(next.versions[1].html).not.toContain('strength');
-  expect(next.turns).toHaveLength(0);
-  expect(completion).not.toHaveBeenCalled();
-  await expect(store('convert', { id, version: 1 })).rejects.toThrow();
-  expect((await store('checkout', { id, version: 1 })).versions[0].html).toBe(html);
-});
+function console(type, capabilities, clock, data = {}) {
+  const write = jest.fn(async () => ({ ok: true }));
+  const service = createFreeConsole({
+    devices: { invokeDeviceCapabilityAndWait: write, getReportedProperties: () => data },
+    connections: { getControlConnection: () => ({ type: 'ble', connectionSeq: 1 }) },
+    bridge: { listDevicesWithCapabilities: () => [{ id: 'demo', type, data, capabilities }] },
+    now: () => clock.time, getLock: () => null,
+  });
+  return { write, service };
+}
+// Advance in small steps and keep the session alive, like the player's polling.
+async function tick(clock, ms, beat) {
+  for (let left = ms; left > 0; left -= 100) {
+    const step = Math.min(100, left);
+    clock.time += step;
+    await jest.advanceTimersByTimeAsync(step);
+    await beat?.();
+  }
+}
 
-test('does not guess at a conversion for normal, dynamic or multiple motor outputs', () => {
-  const old = example.replace('绿灯挑战', '电刺激');
-  for (const html of [example, old.replace('value: 12', 'value: points'),
-    old.replace("DeviceAPI.device('motor')", "// DeviceAPI.device('motor')"),
-    old.replace("DeviceAPI.device('motor')", "DeviceAPI.device('key')"),
-    old.replace("invoke('strength'", 'invoke(`strength`'),
-    old.replace('{"id":"motor"', '{"id":"other","capabilities":["strength"]},{"id":"motor"')])
-    expect(() => convertLegacyFeedback(html)).toThrow();
-  const named = old.replace("DeviceAPI.device('motor').invoke", "var m = DeviceAPI.device('motor'); m.invoke");
-  expect(convertLegacyFeedback(named).html).toContain("m.invoke('shock','pulse',{level:12})");
-  const assigned = named.replace('var m = DeviceAPI', 'var m = null; m = DeviceAPI');
-  expect(convertLegacyFeedback(assigned).html).toContain("m.invoke('shock','pulse',{level:12})");
-  expect(() => convertLegacyFeedback(assigned.replace('m.invoke', "m = DeviceAPI.device('key'); m.invoke"))).toThrow();
-});
-
-test('simulation-only feedback is not bindable even if a physical device advertises shock', async () => {
-  const hardware = {
-    open: async () => ({ session: 's' }), send: jest.fn(),
-    sync: () => ({ devices: [{ id: 'demo', epoch: '1', connected: true, capabilities: ['shock'], writableLevels: ['power'] }] }),
-  };
-  const api = createDevices(hardware);
+test('shock drives a real protected-mode device for the requested time', async () => {
+  jest.useFakeTimers();
+  const clock = { time: 0 };
+  const { write, service } = console('DIANJI', ['shock'], clock, { safe: 1 });
+  const api = createDevices(service, () => clock.time);
   const { session, devices } = await api('devices.open');
-  expect(devices[0].capabilities).not.toContain('shock');
-  const roles = [{ id: 'spark', target: 'demo', epoch: '1', capability: 'shock' }];
-  await expect(api('devices.start', { session, roles, limit: 10 })).rejects.toThrow('仅支持模拟');
-  await expect(api('devices.pulse', { session, id: 'spark', value: 12 })).rejects.toThrow();
-  expect(hardware.send).not.toHaveBeenCalled();
+  expect(devices[0].capabilities).toContain('shock');
+  await api('devices.start', { session, roles: [{ id: 'spark', target: 'demo', epoch: '1', capability: 'shock' }], limit: 100 });
+  await expect(api('devices.pulse', { session, id: 'spark', value: 50, seconds: 11 })).rejects.toThrow();
+  await api('devices.pulse', { session, id: 'spark', value: 50, seconds: 2 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'start', { voltage: 18 });
+  await tick(clock, 1500);
+  expect(write).toHaveBeenCalledTimes(1);
+  await tick(clock, 600);
+  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'stop', {});
+  await api('devices.pulse', { session, id: 'spark', value: 20 });
+  expect(write).toHaveBeenCalledTimes(3);
+  await api('devices.close', { session });
+  await service.shutdown();
+});
+
+test('motor and shock on one device end independently', async () => {
+  jest.useFakeTimers();
+  const clock = { time: 0 };
+  const { write, service } = console('CUNZHI01', ['strength', 'shock'], clock, { safe: 1 });
+  const api = createDevices(service, () => clock.time);
+  const { session } = await api('devices.open');
+  const beat = () => api('devices.sync', { session });
+  const roles = [{ id: 'motor', capability: 'strength' }, { id: 'spark', capability: 'shock' }]
+    .map(r => ({ ...r, target: 'demo', epoch: '1' }));
+  await api('devices.start', { session, roles, limit: 100 });
+  await api('devices.pulse', { session, id: 'motor', value: 40, seconds: 5 });
+  await api('devices.pulse', { session, id: 'spark', value: 30, seconds: 1 });
+  await tick(clock, 1100, beat);
+  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'stop', {});
+  expect(write.mock.calls.filter(c => c[1] === 'strength')).toHaveLength(1);
+  await tick(clock, 2000, beat);
+  await api('devices.pulse', { session, id: 'spark', value: 30 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'start', { voltage: 11 });
+  await tick(clock, 2000, beat);
+  expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 0 });
+  await api('devices.close', { session });
+  await service.shutdown();
+});
+
+test('a slow shock write does not cut the motor short on the same device', async () => {
+  jest.useFakeTimers();
+  const clock = { time: 0 };
+  const { write, service } = console('CUNZHI01', ['strength', 'shock'], clock, { safe: 1 });
+  const api = createDevices(service, () => clock.time);
+  const { session } = await api('devices.open');
+  const beat = () => api('devices.sync', { session });
+  const roles = [{ id: 'motor', capability: 'strength' }, { id: 'spark', capability: 'shock' }]
+    .map(r => ({ ...r, target: 'demo', epoch: '1' }));
+  await api('devices.start', { session, roles, limit: 100 });
+  await api('devices.pulse', { session, id: 'motor', value: 40, seconds: 10 });
+  write.mockImplementationOnce(() => new Promise(done => setTimeout(() => done({ ok: true }), 1150)));
+  const shock = api('devices.pulse', { session, id: 'spark', value: 1, seconds: 1 });
+  await tick(clock, 1200, beat);
+  await expect(shock).resolves.toBeUndefined();
+  expect(write).toHaveBeenCalledWith('demo', 'shock', 'start', { voltage: 1 });
+  await tick(clock, 1000, beat);
+  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'stop', {});
+  expect(write.mock.calls.filter(c => c[1] === 'strength')).toHaveLength(1);
+  await api('devices.pulse', { session, id: 'motor', value: 50, seconds: 2 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 128 });
+  await api('devices.close', { session });
+  await service.shutdown();
 });
 
 test('generation events retain timing, status, trace and failure stage, never the conversation or key', async () => {
@@ -218,35 +262,38 @@ test('diagnostic write failure does not block generation', async () => {
   await expect(log.recent()).rejects.toThrow('写入失败');
 });
 
-test('real feedback requires a selected role and binding, limits power, stops and rejects stale sessions', async () => {
+test('real feedback requires a selected role and binding, applies the limit, and rejects stale sessions', async () => {
   jest.useFakeTimers();
   let epoch = 1;
-  let time = 0;
+  const clock = { time: 0 };
   const write = jest.fn(async () => ({ ok: true }));
   const service = createFreeConsole({
     devices: { invokeDeviceCapabilityAndWait: write },
     connections: { getControlConnection: () => ({ type: 'ble', connectionSeq: epoch }) },
     bridge: { listDevicesWithCapabilities: () => [{ id: 'demo', type: 'TD01', data: { button0: 1 }, capabilities: ['strength', 'buttonInput'] }] },
-    now: () => time, getLock: () => null,
+    now: () => clock.time, getLock: () => null,
   });
-  const api = createDevices(service, () => time);
+  const api = createDevices(service, () => clock.time);
   const { session } = await api('devices.open');
   const request = { session, id: 'motor', value: 20 };
+  const beat = () => api('devices.sync', { session });
   await expect(api('devices.pulse', request)).rejects.toThrow();
   const roles = checkGame(example).devices.map(d => ({ ...d, target: 'demo', epoch: '1' }));
   expect((await api('devices.start', { session, roles, limit: 10 })).values.key).toBe(1);
-  await expect(api('devices.pulse', { ...request, value: 99 })).rejects.toThrow();
-  await expect(api('devices.pulse', { ...request, id: 'key' })).rejects.toThrow();
+  for (const bad of [{ value: 101 }, { id: 'key' }, { seconds: 61 }, { seconds: 0 }])
+    await expect(api('devices.pulse', { ...request, ...bad })).rejects.toThrow();
   await api('devices.pulse', request);
   await api('devices.pulse', request);
-  expect(write).toHaveBeenCalledTimes(1);
+  expect(write).toHaveBeenCalledTimes(2);
   expect(write).toHaveBeenCalledWith('demo', 'strength', 'set', { value: 26 });
-  await jest.advanceTimersByTimeAsync(670);
+  await tick(clock, 1000, beat);
   expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 0 });
-  time = 3100;
-  await api('devices.pulse', request);
+  await api('devices.pulse', { ...request, value: 5, seconds: 3 });
+  await tick(clock, 2000, beat);
+  expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 13 });
+  await tick(clock, 1000, beat);
+  expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 0 });
   await api('devices.close', { session });
-  expect(write).toHaveBeenCalledTimes(4);
   await expect(api('devices.pulse', request)).rejects.toThrow();
   const { session: next } = await api('devices.open');
   await api('devices.start', { session: next, roles, limit: 10 });
@@ -285,7 +332,7 @@ test('unconfirmed pulse stop remains an error even after automatic cleanup', asy
   const roles = [{ id: 'motor', target: 'demo', epoch: '1', capability: 'strength' }];
   await api('devices.start', { session, roles, limit: 10 });
   await api('devices.pulse', { session, id: 'motor', value: 8 });
-  await jest.advanceTimersByTimeAsync(670);
+  await jest.advanceTimersByTimeAsync(1000);
   await expect(api('devices.close', { session })).rejects.toThrow('停止未确认');
   expect(service.ownsOutputs()).toBe(true);
   await service.shutdown();

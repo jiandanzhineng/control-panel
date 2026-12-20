@@ -1,7 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { checkGame, parseReply, buildMessages, convertLegacyFeedback } = require('./game');
+const { checkGame, parseReply, buildMessages } = require('./game');
 
 const projectId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 
@@ -163,9 +163,6 @@ function createStore(directory, secureStorage, completion = complete, record = (
         project.title ||= prompt.slice(0, 36);
       } else if (method === 'import' && !data.id) {
         result = { game: checkGame(data.html) };
-      } else if (method === 'convert' && data.id && project.current === data.version) {
-        const base = project.versions.find(v => v.version === project.current);
-        result = { game: convertLegacyFeedback(base.html) };
       } else throw new Error('不支持的操作');
       if (result.game) {
         const version = project.versions.length + 1;

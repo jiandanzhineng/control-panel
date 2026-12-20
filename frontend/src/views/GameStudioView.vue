@@ -71,7 +71,7 @@
           </el-select>
         </div>
         <StudioPlayer v-if="current && project" :key="`${project.id}:${current.version}`" ref="player"
-          :game="current" :project-id="project.id" :busy="busy" @convert="convert" />
+          :game="current" :project-id="project.id" :busy="busy" />
         <div v-else class="empty">
           <div class="lights"><i/><i/><i/></div>
           <h2>{{ tr('绿灯挑战', 'Green light') }}</h2>
@@ -178,12 +178,6 @@ function load(id?: string) {
 function checkout(version: number) {
   return run(async () => {
     project.value = await call<Project>('checkout', { id: project.value?.id, version })
-    await refresh()
-  })
-}
-function convert() {
-  return run(async () => {
-    project.value = await call<Project>('convert', { id: project.value?.id, version: current.value?.version })
     await refresh()
   })
 }

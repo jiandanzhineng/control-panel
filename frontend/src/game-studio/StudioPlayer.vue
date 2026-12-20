@@ -4,17 +4,11 @@
       <strong>{{ game.title }}</strong>
       <el-radio-group :model-value="live ? 'live' : 'mock'" :disabled="busy || switching" @change="switchMode">
         <el-radio-button value="mock">{{ tr('模拟设备', 'Simulated') }}</el-radio-button>
-        <el-radio-button value="live" :disabled="!game.devices.length || mockOnly">{{ tr('真实设备', 'Hardware') }}</el-radio-button>
+        <el-radio-button value="live" :disabled="!game.devices.length">{{ tr('真实设备', 'Hardware') }}</el-radio-button>
       </el-radio-group>
       <el-button v-if="live" type="danger" :icon="SwitchButton" @click="stop">{{ tr('停止', 'Stop') }}</el-button>
       <el-button v-else :icon="RefreshRight" :title="tr('重新试玩', 'Restart')" :disabled="switching" @click="restart" />
     </header>
-    <div v-if="legacy" class="notice">
-      {{ tr('这版写的是电击，实际调用的是电机。', 'This version uses a motor for electric feedback.') }}
-      <el-button v-if="motorCount === 1" class="legacy-fix" size="small" :disabled="busy" @click="emit('convert')">{{ tr('另存电击模拟版', 'Save simulated version') }}</el-button>
-      <span v-else>{{ tr('涉及多个电机，请通过对话修改。', 'Multiple motors: use chat to revise.') }}</span>
-    </div>
-    <div v-else-if="mockOnly" class="notice">{{ tr('电击仅模拟，不连接真实设备', 'Simulated electric feedback only. Hardware is off.') }}</div>
     <div class="stage">
       <div v-if="!live && !simulationReady" class="stopped">
         <el-button v-if="catalogError" @click="loadModels">{{ tr('设备型号加载失败，重试', 'Retry loading device models') }}</el-button>
@@ -31,8 +25,8 @@
     <section v-if="live" class="dock">
       <div v-for="role of game.devices" :key="role.id" class="role">
         <span :title="role.id">{{ label(role.capability) }}</span>
-        <template v-if="role.capability === 'strength'">
-          <meter min="0" max="20" :value="values[role.id] || 0" />
+        <template v-if="isOutput(role.capability)">
+          <meter min="0" max="100" :value="values[role.id] || 0" />
           <output>{{ values[role.id] || 0 }}%</output>
         </template>
         <output v-else>{{ values[role.id] ?? '—' }}</output>
@@ -49,14 +43,14 @@
               :label="`${d.name} · ${d.id.slice(-6)}`" :value="keyOf(d)" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="game.devices.some(d => d.capability === 'strength')"
-          :label="tr('电机反馈上限（%，每次最长 1 秒）', 'Motor limit (%, max 1 second)')">
-          <el-input-number v-model="limit" :min="1" :max="20" :precision="0" />
+        <el-form-item v-if="game.devices.some(d => isOutput(d.capability))"
+          :label="tr('输出强度上限（%）', 'Output limit (%)')">
+          <el-input-number v-model="limit" :min="1" :max="100" :precision="0" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="cancelSelection">{{ tr('取消', 'Cancel') }}</el-button>
-        <el-button type="primary" :disabled="!canStart || switching" @click="start">{{ tr('授权本局并开始', 'Allow and start') }}</el-button>
+        <el-button type="primary" :disabled="!canStart || switching" @click="start">{{ tr('开始试玩', 'Start') }}</el-button>
       </template>
     </el-dialog>
   </section>
@@ -75,19 +69,15 @@ import SimulationMonitor from './SimulationMonitor.vue'
 import bridge from './page-bridge.js?raw'
 
 const props = defineProps<{ game: Version; projectId: string; busy: boolean }>()
-const emit = defineEmits<{ convert: [] }>()
 const { locale } = useI18n()
 const tr = (zh: string, en: string) => locale.value === 'en' ? en : zh
 const { activePlay } = useActivePlay()
 const { isOperatorRemote } = useRemoteSession()
 const labels: Record<string,string> = { buttonInput: '按键', heartRate: '心率', strength: '电机', shock: '电击', distance: '距离', weight: '重量', sphincterPressure: '压力', tiptoePressure: '脚踏压力' }
 const label = (cap: string) => tr(labels[cap] || cap, cap)
-const hasShock = props.game.devices.some(d => d.capability === 'shock')
-const motorCount = props.game.devices.filter(d => d.capability === 'strength').length
-const legacy = !hasShock && motorCount > 0 && /电击|电刺激/.test(props.game.html)
-const mockOnly = hasShock || legacy
+const isOutput = (cap: string) => cap === 'strength' || cap === 'shock'
 const live = ref(false), choosing = ref(false), switching = ref(false), mounted = ref(true)
-const generation = ref(0), limit = ref(10), fault = ref('')
+const generation = ref(0), limit = ref(100), fault = ref('')
 const devices = ref<Device[]>([]), binding = ref<Record<string,string>>({})
 const frame = ref<HTMLIFrameElement>()
 const values = ref<Record<string,number | null>>({})
@@ -199,10 +189,10 @@ function attach() {
       void fail(data.error.slice(0, 240))
       return
     }
-    const { id, request, value, capability } = data
-    const virtual = capability === 'shock' && !live.value
-    if (!Number.isSafeInteger(request) || !Number.isInteger(value) || value < 0 || value > (virtual ? 100 : 20) ||
-        !(virtual || capability === 'strength') || !props.game.devices.some(d => d.id === id && d.capability === capability)) {
+    const { id, request, value, capability, seconds } = data
+    if (!Number.isSafeInteger(request) || !Number.isInteger(value) || value < 0 || value > 100 || !Number.isInteger(seconds) ||
+        seconds < 1 || seconds > (capability === 'shock' ? 10 : 60) || !isOutput(capability) ||
+        !props.game.devices.some(d => d.id === id && d.capability === capability)) {
       deviceEvent('device.rejected', id)
       port1.postMessage({ request, error: 'Invalid device feedback' })
       return
@@ -210,9 +200,9 @@ function attach() {
     try {
       if (live.value) {
         if (document.hidden || !session || activePlay.value || isOperatorRemote.value) throw new Error('Device unavailable')
-        const result = await deviceCall<{ skipped: boolean } | undefined>('devices.pulse', { session, id, value })
+        const result = await deviceCall<{ skipped: boolean } | undefined>('devices.pulse', { session, id, value, seconds })
         if (port1 !== port) return
-        if (result?.skipped) { deviceEvent('device.cooldown', id); port1.postMessage({ request }); return }
+        if (result?.skipped) { port1.postMessage({ request }); return }
       }
       if (port1 !== port) return
       clearTimeout(feedback.get(id))
@@ -224,7 +214,7 @@ function attach() {
         feedback.set(id, setTimeout(() => {
           setValue(id, 0)
           deviceEvent('device.idle', id, 0)
-        }, 650))
+        }, seconds * 1000))
       }
       port1.postMessage({ request })
     } catch (e) { if (port === port1) void fail(String(e)) }
@@ -277,7 +267,7 @@ async function poll(token: string) {
 }
 async function switchMode(mode: unknown) {
   if (mode !== 'live') return stop()
-  if (switching.value || choosing.value || live.value || props.busy || mockOnly) return
+  if (switching.value || choosing.value || live.value || props.busy) return
   switching.value = true
   binding.value = {}
   try {
@@ -297,7 +287,7 @@ async function cancelSelection() {
   }
 }
 async function start() {
-  if (!canStart.value || switching.value || !session || props.busy || mockOnly) return
+  if (!canStart.value || switching.value || !session || props.busy) return
   const token = session
   switching.value = true
   const roles = props.game.devices.map((role, i) => ({ ...role, target: selected.value[i]!.id, epoch: selected.value[i]!.epoch }))

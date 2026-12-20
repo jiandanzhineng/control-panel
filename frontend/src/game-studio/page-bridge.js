@@ -28,15 +28,17 @@
         offValue(capability, fn) { listeners.get(id)?.delete(fn) },
         async invoke(capability, action, params) {
           await ready
-          const mockShock = capability === 'shock'
-          if ((!mockShock && capability !== 'strength') || (action !== 'stop' && action !== (mockShock ? 'pulse' : 'set')))
+          const shock = capability === 'shock'
+          if ((!shock && capability !== 'strength') || (action !== 'stop' && action !== 'set' && action !== 'pulse'))
             throw new Error('不支持的操作')
-          const value = action === 'stop' ? 0 : mockShock ? params?.level : params?.value
-          if (mockShock && action === 'pulse' && value === 0) throw new Error('无效的模拟等级')
+          // Round and clamp model-written numbers; the host validates the result again.
+          const clamp = (n, min, max, fallback) => Number.isFinite(Number(n)) ? Math.min(max, Math.max(min, Math.round(Number(n)))) : fallback
+          const value = action === 'stop' ? 0 : clamp(params?.level ?? params?.value, 0, 100, 0)
+          const seconds = clamp(params?.seconds, 1, shock ? 10 : 60, 1)
           const request = ++next
           return new Promise((done, fail) => {
             pending.set(request, { done, fail })
-            port.postMessage({ request, id, capability, value })
+            port.postMessage({ request, id, capability, value, seconds })
           })
         },
       }
