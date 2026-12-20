@@ -89,7 +89,7 @@
 ### 2.1 连接
 
 - 服务端：`api.undersilicon.cn` 的 `/rooms` 系列接口，带当前账号 Bearer token；MQTT 凭据由 `POST /rooms/:id/mqtt-token` 签发，`brokerUrl` 必须是 `wss:`，否则拒绝连接。
-- MQTT 5，`clean: true`，`clientId` / `username` / `password` 取自凭据。
+- MQTT 5 或 3.1.1（手机端 Dart `mqtt_client` 只支持 3.1.1，远程会话也一直用它连同一 broker；消息内容两端一致），`clean: true`，`clientId` / `username` / `password` 取自凭据。
 - 遗嘱：`rooms/<房间>/presence/<自己>`，内容 `{"status":"offline"}`，QoS 1，retain。
 - 连上后立即发 `{"status":"online"}` 到同一主题（QoS 1，retain）；正常关闭前发 `offline`。
 - 订阅（QoS 1）：所有人 `rooms/<房间>/events`、`rooms/<房间>/private/<自己>`；房主另加 `rooms/<房间>/commands/+`。
@@ -108,7 +108,7 @@
 | `type` | 非空字符串 | 游戏自定义 |
 | `senderConnectionEpoch` | 非空字符串 | 发送方的 UUID。每次 `create` / `join` 生成；MQTT 重连时可以沿用也可以换新 |
 | `sequence` | 非负安全整数 | 按发送主题各自从 1 递增，在整个房间会话内连续，重连不归零 |
-| `timestamp` | ISO 8601 字符串 | 发送时间 |
+| `timestamp` | ISO 8601 字符串 | 发送时间。接收方按 `YYYY-MM-DDTHH:MM[:SS[.fff]]` 加 `Z` 或 `±HH:MM` 的格式校验，不接受其他写法 |
 | `payload` | 任意 JSON | 必须存在（可为 `null`） |
 
 ### 2.3 接收规则（按顺序判断，任一不满足即丢弃）
