@@ -168,7 +168,19 @@ const registeredTypes = [
   new BaseDeviceType({
     type: 'HX01',
     name: '呼吸监测传感器',
-    capabilities: ['reporting', 'buttonInput'],
+    capabilities: {
+      breath: {},
+      reporting: {},
+      buttonInput: {
+        monitorData: [{ key: 'button0', name: '板载按键', unit: '状态', chart: false }],
+      },
+    },
+    operations: [
+      {
+        key: 'calibrateNoise', name: '环境底噪校准',
+        capability: 'breath', action: 'calibrateNoise', input: {},
+      },
+    ],
     close: (ctx) => ctx.writeProps({ report_delay_ms: 200 }),
   }),
 
