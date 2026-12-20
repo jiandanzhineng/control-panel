@@ -1257,6 +1257,7 @@ const en = {
     buttonStartUnsupported: 'This game runs on the controlled device. In remote mode, use Start directly.',
   },
   remoteGame: {
+    peerOffline: 'Controller offline',
     title: 'Remote game',
     desc: 'The device host runs the game. A client disconnect does not stop it.',
     roomStep: 'Connect room',
@@ -1286,6 +1287,12 @@ const en = {
     members: 'Room members',
     online: 'Online',
     kick: 'Remove from room',
+    roleOperator: 'Remote control',
+    roleOwner: 'Running here',
+    reconnecting: 'Reconnecting',
+    waitAuth: 'Waiting for authorization',
+    devices: 'Devices',
+    leaveConfirm: 'Leave this remote game room?',
   },
   remoteSession: {
     title: 'Remote session',
