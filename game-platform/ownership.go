@@ -63,6 +63,10 @@ func loadGameIDOwnership(ctx context.Context, q queryer, gameID string) (gameIDO
 			return gameIDOwnership{}, err
 		}
 		state.LatestVersion = version
+		// 代更只推进版本，即使撤销手工指定也不能把归属或分成转给服务账号。
+		if authorID == reviewCommunityActor {
+			continue
+		}
 		if submissionID == "" || stagedOfficial(authorID, authorIsAdmin) {
 			if !hasOfficial {
 				hasOfficial, officialAt = true, createdAt
@@ -192,6 +196,35 @@ func requireHigherVersion(version string, ownership gameIDOwnership) error {
 	}
 	if comparison <= 0 {
 		return fmt.Errorf("版本号 %s 必须高于该游戏 ID 当前最新版本 %s", version, ownership.LatestVersion)
+	}
+	return nil
+}
+
+func (a *App) requireCommunityOwner(ctx context.Context, q queryer, gameID string, owner gameIDOwnership) error {
+	// exists() 也包含仅指定归属、尚未首发的 ID；代更必须已有发布版本。
+	if !owner.exists() || owner.LatestVersion == "" || owner.Official || owner.OwnerAuthorID == "" || isReviewActor(owner.OwnerAuthorID) {
+		return errors.New("community update requires an existing community owner")
+	}
+	// 可信发布者的首发也可能是官方游戏，即使有可用于分成的归属账号。
+	official, err := a.registryOfficial(ctx, q, gameID, owner)
+	if err != nil {
+		return err
+	}
+	// 与重建目录时相同，旧版内置包还要按具体版本和包摘要认定。
+	if !official && !owner.Assigned && gameID == legacyBundledGameID {
+		var raw string
+		if err := q.QueryRowContext(ctx, `SELECT entry_json FROM releases WHERE game_id = ?
+			ORDER BY created_at DESC, rowid DESC LIMIT 1`, gameID).Scan(&raw); err != nil {
+			return err
+		}
+		entry, _, _, err := decodeRegistryEntry(raw)
+		if err != nil {
+			return err
+		}
+		official = verifiedBundledRelease(entry, owner)
+	}
+	if official {
+		return errors.New("community update cannot target an official game")
 	}
 	return nil
 }
@@ -348,8 +381,8 @@ func comparePrereleaseIdentifiers(left, right string) int {
 func (a *App) submissionArchive(ctx context.Context, submission Submission) ([]byte, error) {
 	if submission.Kind == "zip" {
 		body, err := a.store.Get(ctx, submission.ZipKey, a.config.MaxUploadBytes)
-		if err == nil && submission.UserID == reviewActor && submission.ZipKey != a.config.SubmissionPrefix+"/"+submission.ID+"/"+sha256Hex(body)+".zip" {
-			return nil, errors.New("official archive changed since staging")
+		if err == nil && isReviewActor(submission.UserID) && submission.ZipKey != a.config.SubmissionPrefix+"/"+submission.ID+"/"+sha256Hex(body)+".zip" {
+			return nil, errors.New("review archive changed since staging")
 		}
 		return body, err
 	}

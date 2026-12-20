@@ -61,7 +61,21 @@ python $ops stage $zip @pin --apply
 python $ops stage $zip @pin --new-official --apply
 ```
 
-服务端拒绝以下情况：该 ID 已有任何发布记录（含已下架）、指定归属或发布批准记录；其他作者有声明该 ID 的草稿、待审或退回 ZIP 投稿（待审/退回源包读不到也拒绝）。Git 投稿不在此检查，发布时仍按归属规则拦截。已有 ID 带开关会被拒，改用普通 `stage`。`inspect` 的 `ownership` 应为 `new`。`publish` 后首个 release 判为官方，registry `official: true`，打包时内置；后续版本用不带开关的 `stage`。
+服务端拒绝以下情况：该 ID 已有任何发布记录（含已下架）、指定归属或发布批准记录；其他作者有声明该 ID 的草稿、待审或退回 ZIP 投稿（待审/退回源包读不到也拒绝）。Git 投稿不在此检查，发布时仍按归属规则拦截。已有官方 ID 改用普通 `stage`，社区 ID 见下节。`inspect` 的 `ownership` 应为 `new`。`publish` 后首个 release 判为官方，registry `official: true`，打包时内置；后续版本用不带开关的 `stage`。
+
+### 管理员代更社区游戏
+
+仅在用户明确授权时，用 `--community-update` 为**已发布且有归属作者的非官方社区游戏**代更。版本必须严格高于当前最新版本；不接受新 ID（含仅指定作者、从未发布的 ID）、官方 ID、无归属或归属冲突的 ID。此开关只用于 `stage`，与 `--new-official` 互斥。
+
+```powershell
+$zip = '已审核的本地 ZIP 路径'
+Get-FileHash -LiteralPath $zip -Algorithm SHA256
+python $ops stage $zip @pin --community-update --apply
+```
+
+`@pin` 使用上文已核验的游戏 ID、版本和源包 SHA-256。`stage` 只创建待审投稿。用返回的 ID 重新 `inspect`，确认 `ownership: admin`、`authorName` 是原作者（如 `surge-edging` 的 `DK`），再按上文流程核对摘要和 `revision`，单独授权 `publish`。
+
+代更投稿使用不可登录的 `service:game-review-community`，记录暂存时的归属账号。批准和正式发布时都会复核，换成同名账号也会被拒绝。发布后核对 `source: community`、`official: false` 和原作者署名；游戏归属与分成归属均不变。
 
 ## 发布后验证与异常
 
