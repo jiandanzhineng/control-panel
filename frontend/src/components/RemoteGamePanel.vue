@@ -1,5 +1,5 @@
 <template>
-  <section class="remote-game" :class="{ standalone }">
+  <section v-if="!running" class="remote-game" :class="{ standalone }">
     <div v-if="!standalone" class="head">
       <div>
         <span class="eyebrow">CONTROL PANEL / REMOTE WORKSPACE</span>
@@ -69,14 +69,7 @@
         @command="sendDeviceCommand"
       />
 
-      <GameRuntimeView
-        v-if="status.role === 'owner' && status.snapshot?.running"
-        source="local"
-        embedded
-        :navigate-on-end="false"
-      />
-
-      <template v-else>
+      <template v-if="!status.snapshot?.running">
         <el-alert v-if="!status.authorized" type="info" :closable="false" :title="t('gameRuntime.waitAuth')" show-icon />
         <div v-if="status.authorized && !status.snapshot?.running" class="setup">
           <div class="setup-section">
@@ -109,34 +102,85 @@
             </div>
           </template>
         </div>
-        <GameRuntimeView
-          v-if="status.snapshot?.running"
-          source="remote"
-          embedded
-          :navigate-on-end="false"
-          :authorized="!!status.authorized"
-          :connection="connection"
-          :snapshot="status.snapshot || null"
-          :params-schema="runningParamsSchema"
-          :page-path="operatorPagePath"
-          @params="saveParams"
-        />
-        <div v-if="status.snapshot?.running" class="start-row">
-          <el-button type="danger" plain :disabled="status.role === 'operator' && !status.authorized" @click="stopRunningGame">
-            {{ t('remoteGame.stopGame') }}
-          </el-button>
-        </div>
       </template>
     </template>
   </section>
+
+  <!-- 运行中：和本地玩一样的全屏运行层（盖住侧边栏，只露出 40px 标题栏），停止用壳自带的浮动按钮 -->
+  <PlayCarrierShell v-else mode="iframe" :stoppable="canStop && !leaveConfirming" :stopping="stopping" @stop="stopRunningGame">
+    <div class="remote-run">
+      <RemoteRunBar
+        :game-name="runningGameName"
+        :role="status.role || ''"
+        :reconnecting="status.connected === false || connection === 'reconnecting'"
+        :peer-offline="status.role === 'owner' && status.operatorOnline === false"
+        :authorized="!!status.authorized"
+        :device-count="(status.devices || []).length"
+        :busy="busy"
+        @toggle-auth="toggleAuth"
+        @leave="confirmLeave"
+      >
+        <template #devices>
+          <!-- 运行层（2000）上的报错被抽屉遮罩（3000）盖住：抽屉里再显示一份 -->
+          <el-alert v-if="error" class="drawer-error" type="error" :title="error" show-icon @close="error = ''" />
+          <RemoteDevicePanel
+            v-if="status.authorized"
+            open
+            :devices="status.devices || []"
+            :authorized="!!status.authorized"
+            :connected="status.connected !== false"
+            :busy="busy"
+            :running="!!status.snapshot?.running"
+            :members="memberRows"
+            :authorized-user-id="status.role === 'owner' ? (status.operatorUserId || null) : null"
+            @authorize="authorizeMember"
+            @revoke="revokeMember"
+            @kick="kick"
+            @command="sendDeviceCommand"
+          />
+          <!-- 房主撤销授权后仍要能看见并踢出成员（与运行前工作区一致） -->
+          <div v-else-if="status.role === 'owner' && operatorRows.length" class="operators">
+            <div class="operators-head">{{ t('remoteGame.members') }}</div>
+            <div v-for="row in operatorRows" :key="row.userId" class="operator-row">
+              <span class="operator-id">{{ row.displayName }}</span>
+              <el-tag size="small" :type="row.online ? 'success' : 'info'">
+                {{ row.online ? t('remoteGame.online') : t('remoteGame.offline') }}
+              </el-tag>
+              <el-button size="small" type="danger" plain :loading="busy" @click="kick(row.userId)">
+                {{ t('remoteGame.kick') }}
+              </el-button>
+            </div>
+          </div>
+          <p v-else-if="status.role !== 'owner'" class="muted">{{ t('gameRuntime.waitAuth') }}</p>
+        </template>
+      </RemoteRunBar>
+      <el-alert v-if="error" class="run-error" type="error" :title="error" show-icon @close="error = ''" />
+      <GameRuntimeView v-if="status.role === 'owner'" source="local" embedded :navigate-on-end="false" />
+      <GameRuntimeView
+        v-else
+        source="remote"
+        embedded
+        :navigate-on-end="false"
+        :authorized="!!status.authorized"
+        :connection="connection"
+        :snapshot="status.snapshot || null"
+        :params-schema="runningParamsSchema"
+        :page-path="operatorPagePath"
+        @params="saveParams"
+      />
+    </div>
+  </PlayCarrierShell>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Refresh } from '@element-plus/icons-vue'
+import { ElMessageBox } from 'element-plus'
 import PlayParamsForm from './PlayParamsForm.vue'
 import RemoteDevicePanel from './RemoteDevicePanel.vue'
+import RemoteRunBar from './RemoteRunBar.vue'
+import PlayCarrierShell from './PlayCarrierShell.vue'
 import GameRuntimeView from '../views/GameRuntimeView.vue'
 import { stopGameRuntime } from '../api/gameRuntime'
 import { readRemoteGame } from '../play/gamePagePath'
@@ -163,6 +207,7 @@ import { withHiddenDefaults } from '../utils/paramVisibility'
 const { t } = useI18n()
 const props = withDefaults(defineProps<{ standalone?: boolean }>(), { standalone: false })
 const standalone = computed(() => props.standalone)
+const emit = defineEmits<{ running: [value: boolean] }>()
 const mode = ref<'owner' | 'operator'>('owner')
 const joinCode = ref('')
 const status = ref<RemoteGameStatus>({ active: false })
@@ -204,6 +249,29 @@ const visibleParams = computed(() => (selectedGame.value?.params || []).filter((
   !param.device || (selectedGame.value?.devices || []).find((role) => role.id === param.device)?.required !== false
     || !!deviceMap[param.device]?.length
 )))
+// 运行中切到全屏运行层；控制端未授权时不给停止按钮（与原「停止游戏」按钮的禁用条件一致）
+const running = computed(() => !!(status.value.active && status.value.snapshot?.running))
+const leaveConfirming = ref(false)
+const canStop = computed(() => !(status.value.role === 'operator' && !status.value.authorized))
+const runningGameName = computed(() => String((status.value.snapshot as any)?.gameName || status.value.snapshot?.title
+  || selectedGame.value?.title || status.value.snapshot?.gameId || gameId.value || ''))
+const stopping = ref(false)
+watch(running, (value) => {
+  emit('running', value)
+}, { immediate: true })
+
+// 离开确认放在面板里：局结束、运行层卸载后面板仍在，用户作答后 finally 一定会复位 leaveConfirming（不调用会误关其它弹框的 ElMessageBox.close()）；确认框 z-index 约 2001 起，低于停止按钮 2100，打开期间先收起停止按钮
+async function confirmLeave() {
+  leaveConfirming.value = true
+  try {
+    await ElMessageBox.confirm(t('remoteGame.leaveConfirm'), t('remoteGame.leave'), {
+      type: 'warning',
+      confirmButtonText: t('remoteGame.leave'),
+      cancelButtonText: t('common.cancel'),
+    })
+  } catch { return } finally { leaveConfirming.value = false }
+  await leave()
+}
 const controls = computed(() => controlsEnabled({
   authorized: !!status.value.authorized,
   running: !!status.value.snapshot?.running,
@@ -388,16 +456,17 @@ async function saveParams(value: Record<string, unknown>) {
   } catch (e: any) { error.value = e?.message || t('remoteGame.commandFailed') }
 }
 
+// 停止不受其它操作（授权、设备命令）的 busy 影响：按钮可点就必须真的发出停止
 async function stopRunningGame() {
-  if (busy.value) return
-  busy.value = true
+  if (stopping.value) return
+  stopping.value = true
   try {
     if (status.value.role === 'owner') await stopGameRuntime('user_stop')
     else await sendRemoteGameCommand('game.stop', { gameSessionId: status.value.gameSessionId || undefined, gameId: status.value.snapshot?.gameId || gameId.value || undefined, gameName: selectedGame.value?.title || undefined })
     error.value = ''
     await refresh()
   } catch (e: any) { error.value = e?.message || t('remoteGame.commandFailed') }
-  finally { busy.value = false }
+  finally { stopping.value = false }
 }
 
 // 远程主控画面只查询本机相同发行包，不后台安装。
@@ -515,4 +584,14 @@ onUnmounted(() => {
 .device-options { display: flex; gap: 8px 16px; align-items: center; flex-wrap: wrap; }
 .start-row { display: flex; justify-content: flex-end; }
 @media (max-width: 650px) { .map-row { grid-template-columns: 1fr; gap: 6px; } }
+/* 全屏运行层：状态栏 + 游戏撑满剩余高度；只在这里覆盖 GameRuntimeView 的 embedded 样式 */
+.drawer-error { margin-bottom: 12px; }
+.remote-run { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #f8fafc; }
+.run-error { flex: 0 0 auto; width: auto; margin: 8px 12px 0; }
+.remote-run :deep(.runtime-view.embedded) { flex: 1; min-height: 0; height: auto; }
+.remote-run :deep(.runtime-view.embedded .frame-wrap) { flex: 1; min-height: 0; }
+/* 右下角浮动停止按钮会压住参数面板，留位置（同本地玩非 embedded 的做法） */
+.remote-run :deep(.runtime-view.embedded .params-panel) { max-height: 55%; overflow-y: auto; }
+.remote-run :deep(.runtime-view.embedded .params-panel summary) { flex-wrap: wrap; align-items: center; row-gap: 4px; padding-right: 152px; }
+.remote-run :deep(.runtime-view.embedded .params-panel .params-form) { padding-bottom: 64px; }
 </style>

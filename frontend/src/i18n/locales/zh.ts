@@ -1257,6 +1257,7 @@ const zh = {
     buttonStartUnsupported: '该游戏在被控端运行，远程时请直接点「开始」',
   },
   remoteGame: {
+    peerOffline: '控制端离线',
     title: '远程游戏',
     desc: '由设备所在端执行游戏。对方断线不会停止本机游戏。',
     roomStep: '连接房间',
@@ -1286,6 +1287,12 @@ const zh = {
     members: '房间成员',
     online: '在线',
     kick: '移出房间',
+    roleOperator: '远程控制',
+    roleOwner: '本机执行',
+    reconnecting: '重连中',
+    waitAuth: '等待授权',
+    devices: '设备',
+    leaveConfirm: '确定离开远程游戏房间吗？',
   },
   remoteSession: {
     title: '远程连接',
