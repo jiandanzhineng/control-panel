@@ -37,7 +37,7 @@ const rows = ref<Entry[]>([])
 const events: Record<string, string> = {
   'chat.begin': '开始生成', 'chat.http': '接口响应', 'chat.reply': '收到回复', 'chat.saved': '保存完成',
   'chat.failed': '生成失败', 'chat.cancelled': '生成取消', 'game.ready': '加载试玩', 'game.error': '运行出错',
-  'game.import': '导入游戏', 'game.checkout': '切换版本', 'game.convert': '另存模拟版', 'game.delete': '删除游戏',
+  'game.import': '导入游戏', 'game.checkout': '切换版本', 'game.delete': '删除游戏',
   'device.input': '输入变化', 'device.output': '反馈触发', 'device.idle': '反馈结束', 'device.rejected': '拒绝指令',
   'device.cooldown': '冷却中', 'devices.open': '选择设备', 'devices.start': '开始真机试玩',
   'devices.close': '结束设备会话', 'devices.error': '设备异常',

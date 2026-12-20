@@ -4,17 +4,12 @@
       <strong>{{ game.title }}</strong>
       <el-radio-group :model-value="live ? 'live' : 'mock'" :disabled="busy || switching" @change="switchMode">
         <el-radio-button value="mock">{{ tr('模拟设备', 'Simulated') }}</el-radio-button>
-        <el-radio-button value="live" :disabled="!game.devices.length || mockOnly">{{ tr('真实设备', 'Hardware') }}</el-radio-button>
+        <el-radio-button value="live" :disabled="!game.devices.length">{{ tr('真实设备', 'Hardware') }}</el-radio-button>
       </el-radio-group>
       <el-button v-if="live" type="danger" :icon="SwitchButton" @click="stop">{{ tr('停止', 'Stop') }}</el-button>
       <el-button v-else :icon="RefreshRight" :title="tr('重新试玩', 'Restart')" :disabled="switching" @click="restart" />
     </header>
-    <div v-if="legacy" class="notice">
-      {{ tr('这版写的是电击，实际调用的是电机。', 'This version uses a motor for electric feedback.') }}
-      <el-button v-if="motorCount === 1" class="legacy-fix" size="small" :disabled="busy" @click="emit('convert')">{{ tr('另存电击模拟版', 'Save simulated version') }}</el-button>
-      <span v-else>{{ tr('涉及多个电机，请通过对话修改。', 'Multiple motors: use chat to revise.') }}</span>
-    </div>
-    <div v-else-if="mockOnly" class="notice">{{ tr('电击仅模拟，不连接真实设备', 'Simulated electric feedback only. Hardware is off.') }}</div>
+    <div v-if="!official" class="notice">{{ tr('这版用的是旧接口，请让 AI 更新到新接口后再发布', 'This version uses the old API. Ask the AI to update it before publishing.') }}</div>
     <div class="stage">
       <div v-if="!live && !simulationReady" class="stopped">
         <el-button v-if="catalogError" @click="loadModels">{{ tr('设备型号加载失败，重试', 'Retry loading device models') }}</el-button>
@@ -24,16 +19,18 @@
         :title="game.title" :srcdoc="source" referrerpolicy="no-referrer" @load="attach" />
       <div v-else class="stopped">{{ tr('试玩已停止', 'Preview stopped') }}</div>
       <SimulationMonitor v-if="mounted && !live && simulationReady && game.devices.length"
-        :devices="simulated" :models="models" :disabled="busy || switching || choosing"
+        :devices="simulated" :models="models" :disabled="busy || switching || choosing" :official="official"
         :values="values" :history="history" :label="label" @input="input" @apply="applyModels" />
     </div>
     <div v-if="fault" role="alert" class="fault">{{ fault }}</div>
     <section v-if="live" class="dock">
       <div v-for="role of game.devices" :key="role.id" class="role">
-        <span :title="role.id">{{ label(role.capability) }}</span>
-        <template v-if="role.capability === 'strength'">
-          <meter min="0" max="20" :value="values[role.id] || 0" />
-          <output>{{ values[role.id] || 0 }}%</output>
+        <span :title="role.id">{{ roleName(role) }}</span>
+        <output v-if="!(role.id in values)">{{ tr('未连接', 'Not mapped') }}</output>
+        <template v-else-if="isOutput(role.capability)">
+          <!-- Hardware shows what was actually sent: a percent, or the protected shock voltage (0~36 V). -->
+          <meter min="0" max="100" :value="units[role.id] === 'V' ? (values[role.id] || 0) * 100 / 36 : values[role.id] || 0" />
+          <output>{{ values[role.id] || 0 }}{{ units[role.id] === 'V' ? ' V' : '%' }}</output>
         </template>
         <output v-else>{{ values[role.id] ?? '—' }}</output>
       </div>
@@ -43,20 +40,21 @@
       <el-alert v-if="!devices.length" type="info" :closable="false"
         :title="tr('未发现已连接的本机设备', 'No connected local devices')" />
       <el-form label-position="top">
-        <el-form-item v-for="role in game.devices" :key="role.id" :label="`${label(role.capability)} · ${role.id}`">
-          <el-select v-model="binding[role.id]" :placeholder="tr('选择设备', 'Select device')">
+        <el-form-item v-for="role in game.devices" :key="role.id" :label="`${roleName(role)} · ${role.id}`">
+          <el-select v-model="binding[role.id]" :clearable="official && !isRequired(role)"
+            :placeholder="official && !isRequired(role) ? tr('可不选', 'Optional') : tr('选择设备', 'Select device')">
             <el-option v-for="d in devices.filter(d => d.capabilities.includes(role.capability))" :key="keyOf(d)"
               :label="`${d.name} · ${d.id.slice(-6)}`" :value="keyOf(d)" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="game.devices.some(d => d.capability === 'strength')"
-          :label="tr('电机反馈上限（%，每次最长 1 秒）', 'Motor limit (%, max 1 second)')">
-          <el-input-number v-model="limit" :min="1" :max="20" :precision="0" />
+        <el-form-item v-if="game.devices.some(d => isOutput(d.capability))"
+          :label="tr('输出强度上限（%）', 'Output limit (%)')">
+          <el-input-number v-model="limit" :min="1" :max="100" :precision="0" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="cancelSelection">{{ tr('取消', 'Cancel') }}</el-button>
-        <el-button type="primary" :disabled="!canStart || switching" @click="start">{{ tr('授权本局并开始', 'Allow and start') }}</el-button>
+        <el-button type="primary" :disabled="!canStart || switching" @click="start">{{ tr('开始试玩', 'Start') }}</el-button>
       </template>
     </el-dialog>
   </section>
@@ -71,23 +69,22 @@ import { useRemoteSession } from '../composables/useRemoteSession'
 import { getDeviceTypeConfigs } from '../api/devices'
 import { call, type Device, type Snapshot, type Version } from './api'
 import { defaultMapping, groupDevices, modelList, preferenceKey, unitKey, type Mapping, type Model } from './simulation'
+import { bridgeScript, buttonEvents, isOfficial, isOutput, isRequired, paramDefaults, SHOCK_MS, virtualDevice, type BridgeRoles,
+  stripBridge, validRequest } from './official'
 import SimulationMonitor from './SimulationMonitor.vue'
 import bridge from './page-bridge.js?raw'
 
 const props = defineProps<{ game: Version; projectId: string; busy: boolean }>()
-const emit = defineEmits<{ convert: [] }>()
 const { locale } = useI18n()
 const tr = (zh: string, en: string) => locale.value === 'en' ? en : zh
 const { activePlay } = useActivePlay()
 const { isOperatorRemote } = useRemoteSession()
 const labels: Record<string,string> = { buttonInput: '按键', heartRate: '心率', strength: '电机', shock: '电击', distance: '距离', weight: '重量', sphincterPressure: '压力', tiptoePressure: '脚踏压力' }
 const label = (cap: string) => tr(labels[cap] || cap, cap)
-const hasShock = props.game.devices.some(d => d.capability === 'shock')
-const motorCount = props.game.devices.filter(d => d.capability === 'strength').length
-const legacy = !hasShock && motorCount > 0 && /电击|电刺激/.test(props.game.html)
-const mockOnly = hasShock || legacy
+const official = isOfficial(props.game)
+const roleName = (role: { capability: string; label?: string }) => role.label || label(role.capability)
 const live = ref(false), choosing = ref(false), switching = ref(false), mounted = ref(true)
-const generation = ref(0), limit = ref(10), fault = ref('')
+const generation = ref(0), limit = ref(100), fault = ref('')
 const devices = ref<Device[]>([]), binding = ref<Record<string,string>>({})
 const frame = ref<HTMLIFrameElement>()
 const values = ref<Record<string,number | null>>({})
@@ -132,8 +129,17 @@ function applyModels(next: Mapping) {
 const keyOf = (d: Device) => JSON.stringify([d.id, d.epoch])
 const selected = computed(() => props.game.devices.map(role => devices.value.find(d =>
   keyOf(d) === binding.value[role.id] && d.capabilities.includes(role.capability))))
-const canStart = computed(() => selected.value.every(Boolean))
-const source = computed(() => `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data:; base-uri 'none'; form-action 'none'"><script>${bridge}<\/script>${props.game.html.replace(/<!doctype html>/i, '')}`)
+// Optional roles of a v2 game may stay unbound; the game sees them as unmapped.
+const canStart = computed(() => selected.value.some(Boolean) &&
+  props.game.devices.every((role, i) => selected.value[i] || (official && !isRequired(role))))
+// Changes only together with generation, so a new document is a new frame, never a navigation.
+const bridgeRoles = ref<BridgeRoles>({})
+const shim = computed(() => bridgeScript(bridge, official, official ? paramDefaults(props.game) : {}, bridgeRoles.value))
+// Live mode: the selected physical device of each bound role, and the unit of each output reading.
+let targets: Record<string, string> = {}
+const units = ref<Record<string, 'V' | '%'>>({})
+const pressedAt = new Map<string, number>()
+const source = computed(() => `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data:; base-uri 'none'; form-action 'none'"><script>${shim.value}<\/script>${(official ? stripBridge(props.game.html) : props.game.html).replace(/<!doctype html>/i, '')}`)
 const context = { project: props.projectId, version: props.game.version }
 function deviceCall<T = void>(method: string, payload: object = {}) {
   return call<T>(method, { ...context, ...payload })
@@ -163,12 +169,18 @@ function setValue(id: string, value: number) {
 }
 function input(updates: Record<string, number>) {
   if (live.value || !mounted.value) return
+  const events: Record<string, string[]> = {}
   for (const [id, value] of Object.entries(updates)) {
     if (values.value[id] === value) continue
     values.value[id] = value
     deviceEvent('device.input', id, value)
+    // v2 buttons are events: holding sends pushDown and pushUp, and a quick release adds pressed.
+    if (!official || props.game.devices.find(d => d.id === id)?.capability !== 'buttonInput') continue
+    events[id] = buttonEvents(value === 1, pressedAt.get(id), performance.now())
+    if (value === 1) pressedAt.set(id, performance.now())
+    else pressedAt.delete(id)
   }
-  port?.postMessage({ values: updates })
+  port?.postMessage({ values: updates, events })
 }
 function detach() {
   port?.close()
@@ -182,6 +194,9 @@ function restart() {
   history.value = {}
   lastTrace.clear()
   if (!live.value) values.value = Object.fromEntries(props.game.devices.map(d => [d.id, d.capability === 'heartRate' ? 75 : 0]))
+  pressedAt.clear()
+  bridgeRoles.value = Object.fromEntries(props.game.devices.filter(d => d.id in values.value)
+    .map(d => [d.id, { capability: d.capability, physical: live.value ? targets[d.id]! : virtualDevice(d.id) }]))
   generation.value++
   mounted.value = true
 }
@@ -199,33 +214,36 @@ function attach() {
       void fail(data.error.slice(0, 240))
       return
     }
-    const { id, request, value, capability } = data
-    const virtual = capability === 'shock' && !live.value
-    if (!Number.isSafeInteger(request) || !Number.isInteger(value) || value < 0 || value > (virtual ? 100 : 20) ||
-        !(virtual || capability === 'strength') || !props.game.devices.some(d => d.id === id && d.capability === capability)) {
+    const { id, request, value, capability, seconds } = data
+    if (!validRequest(data, props.game.devices, official) || (live.value && !(id in values.value))) {
       deviceEvent('device.rejected', id)
       port1.postMessage({ request, error: 'Invalid device feedback' })
       return
     }
     try {
+      let shown = value
       if (live.value) {
         if (document.hidden || !session || activePlay.value || isOperatorRemote.value) throw new Error('Device unavailable')
-        const result = await deviceCall<{ skipped: boolean } | undefined>('devices.pulse', { session, id, value })
+        // v2 strength holds until stop and the main process renews it; v2 shock stops 10 s after the last start.
+        const result = await deviceCall<{ skipped?: boolean; level?: number; voltage?: number } | undefined>(
+          official ? 'devices.output' : 'devices.pulse', official ? { session, id, value } : { session, id, value, seconds })
         if (port1 !== port) return
-        if (result?.skipped) { deviceEvent('device.cooldown', id); port1.postMessage({ request }); return }
+        if (result?.skipped) { port1.postMessage({ request }); return }
+        // Show what reached the device, not what the game asked for.
+        shown = official ? result?.voltage ?? result?.level ?? 0 : Math.min(limit.value, value)
+        if (official) units.value[id] = result?.voltage !== undefined ? 'V' : '%'
       }
       if (port1 !== port) return
       clearTimeout(feedback.get(id))
-      setValue(id, live.value ? Math.min(limit.value, value) : value)
+      setValue(id, shown)
       deviceEvent(value ? 'device.output' : 'device.idle', id, value)
-      if (value) {
-        if (!live.value) history.value[id] = { value, count: (history.value[id]?.count || 0) + 1,
-          time: new Date().toLocaleTimeString('en-GB', { hour12: false }) }
-        feedback.set(id, setTimeout(() => {
-          setValue(id, 0)
-          deviceEvent('device.idle', id, 0)
-        }, 650))
-      }
+      if (value && !live.value) history.value[id] = { value, count: (history.value[id]?.count || 0) + 1,
+        time: new Date().toLocaleTimeString('en-GB', { hour12: false }) }
+      const ends = !value ? 0 : official ? (capability === 'shock' ? SHOCK_MS : 0) : seconds * 1000
+      if (ends) feedback.set(id, setTimeout(() => {
+        setValue(id, 0)
+        deviceEvent('device.idle', id, 0)
+      }, ends))
       port1.postMessage({ request })
     } catch (e) { if (port === port1) void fail(String(e)) }
   }
@@ -270,14 +288,14 @@ async function poll(token: string) {
     devices.value = snapshot.devices
     if (live.value) {
       Object.assign(values.value, snapshot.values)
-      port?.postMessage({ values: snapshot.values })
+      port?.postMessage({ values: snapshot.values, events: snapshot.events })
     }
     timer = setTimeout(() => poll(token), live.value ? 100 : 700)
   } catch (err) { if (session === token) void fail(String(err)) }
 }
 async function switchMode(mode: unknown) {
   if (mode !== 'live') return stop()
-  if (switching.value || choosing.value || live.value || props.busy || mockOnly) return
+  if (switching.value || choosing.value || live.value || props.busy) return
   switching.value = true
   binding.value = {}
   try {
@@ -297,16 +315,19 @@ async function cancelSelection() {
   }
 }
 async function start() {
-  if (!canStart.value || switching.value || !session || props.busy || mockOnly) return
+  if (!canStart.value || switching.value || !session || props.busy) return
   const token = session
   switching.value = true
-  const roles = props.game.devices.map((role, i) => ({ ...role, target: selected.value[i]!.id, epoch: selected.value[i]!.epoch }))
+  const roles = props.game.devices.flatMap((role, i) => selected.value[i]
+    ? [{ id: role.id, capability: role.capability, target: selected.value[i]!.id, epoch: selected.value[i]!.epoch }] : [])
   try {
     const result = await deviceCall<Snapshot>('devices.start', { session, roles, limit: limit.value })
     if (token !== session || leaving) return
     choosing.value = false
     live.value = true
     values.value = Object.fromEntries(roles.map(r => [r.id, result.values[r.id] ?? null]))
+    targets = Object.fromEntries(roles.map(r => [r.id, r.target]))
+    units.value = {}
     restart()
   } catch (e) { await fail(String(e)) }
   finally { switching.value = false }

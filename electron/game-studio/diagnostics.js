@@ -5,7 +5,7 @@ const { isValidDeviceType, hasCapability } = require('../../backend/devices/regi
 
 const events = new Set([
   'chat.begin', 'chat.http', 'chat.reply', 'chat.saved', 'chat.failed', 'chat.cancelled',
-  'game.import', 'game.checkout', 'game.convert', 'game.delete', 'game.ready', 'game.error',
+  'game.import', 'game.checkout', 'game.delete', 'game.ready', 'game.error', 'game.export', 'game.publish', 'publish.failed',
   'device.input', 'device.output', 'device.idle', 'device.rejected', 'device.cooldown',
   'devices.open', 'devices.start', 'devices.close', 'devices.error',
 ]);

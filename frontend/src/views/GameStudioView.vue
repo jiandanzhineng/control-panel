@@ -15,7 +15,10 @@
         <template #dropdown>
           <el-dropdown-menu>
             <el-dropdown-item :icon="Upload" command="import">{{ tr('导入游戏', 'Import game') }}</el-dropdown-item>
-            <el-dropdown-item :icon="Download" command="export" :disabled="!current">{{ tr('导出当前版本', 'Export version') }}</el-dropdown-item>
+            <el-dropdown-item :icon="Box" command="package" :disabled="!current || !official">
+              {{ tr('导出游戏包（ZIP）', 'Export game package (ZIP)') }}
+            </el-dropdown-item>
+            <el-dropdown-item :icon="Download" command="export" :disabled="!current">{{ tr('导出工坊存档', 'Export studio archive') }}</el-dropdown-item>
             <el-dropdown-item :icon="Delete" divided command="delete" :disabled="!project">{{ tr('删除作品', 'Delete game') }}</el-dropdown-item>
           </el-dropdown-menu>
         </template>
@@ -42,11 +45,15 @@
           <template v-for="(turn, i) in project?.turns" :key="i">
             <p class="question">{{ turn.prompt }}</p>
             <p class="reply">{{ turn.reply }}</p>
+            <!-- Only the latest questions, asked about the version now selected, can be answered. -->
+            <StudioQuestions v-if="turn.questions && i === project!.turns.length - 1 && turn.base === project!.current"
+              :key="`${project!.id}:${i}`" :questions="turn.questions" :disabled="busy" @answer="answer" />
+            <ol v-else-if="turn.questions" class="asked"><li v-for="q in turn.questions" :key="q.question">{{ q.question }}</li></ol>
             <button v-if="turn.version" class="version" :disabled="busy || current?.version === turn.version"
               @click="checkout(turn.version)">v{{ turn.version }} · {{ turn.version === current?.version ? tr('当前版本', 'Current') : tr('恢复这版', 'Restore') }}</button>
           </template>
           <template v-if="generating">
-            <p class="question">{{ draft }}</p>
+            <p class="question">{{ pending }}</p>
             <p class="reply"><el-icon class="is-loading"><Loading /></el-icon> {{ tr('正在生成…', 'Generating…') }}</p>
           </template>
           <p v-if="error" role="alert">{{ error }}</p>
@@ -58,7 +65,7 @@
           <div>
             <button class="model" :disabled="busy || player?.isLive()" @click="configure">{{ config.model || tr('配置 API', 'Set up API') }}</button>
             <el-button v-if="generating" :icon="VideoPause" @click="cancel">{{ tr('取消', 'Cancel') }}</el-button>
-            <el-button v-else type="primary" :disabled="busy || !draft.trim()" :icon="Promotion" @click="send">{{ tr('发送', 'Send') }}</el-button>
+            <el-button v-else type="primary" :disabled="busy || !draft.trim()" :icon="Promotion" @click="send()">{{ tr('发送', 'Send') }}</el-button>
           </div>
         </div>
       </section>
@@ -69,9 +76,11 @@
             <el-option v-for="v in project?.versions.slice().reverse()" :key="v.version"
               :value="v.version" :label="`v${v.version} · ${v.title}`" />
           </el-select>
+          <el-button type="primary" plain :icon="Promotion" :disabled="busy || !official"
+            :title="official ? '' : legacyHint" @click="publishing = true">{{ tr('发布', 'Publish') }}</el-button>
         </div>
         <StudioPlayer v-if="current && project" :key="`${project.id}:${current.version}`" ref="player"
-          :game="current" :project-id="project.id" :busy="busy" @convert="convert" />
+          :game="current" :project-id="project.id" :busy="busy" />
         <div v-else class="empty">
           <div class="lights"><i/><i/><i/></div>
           <h2>{{ tr('绿灯挑战', 'Green light') }}</h2>
@@ -82,6 +91,8 @@
         </div>
       </section>
     </main>
+    <StudioPublish v-if="project && current" :open="publishing" :project="project" :game="current"
+      @close="publishing = false" @published="published" />
     <el-dialog v-model="settings" :title="tr('模型设置', 'Model settings')" width="min(470px,94vw)"
       append-to-body :close-on-click-modal="false" @closed="form.key = ''">
       <el-form label-position="top" @submit.prevent>
@@ -111,11 +122,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
-import { ElMessageBox } from 'element-plus'
-import { ArrowLeft, ChatLineRound, Check, Delete, Download, Loading, MoreFilled, Plus, Promotion, Setting, TopRight, Upload, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { ArrowLeft, Box, ChatLineRound, Check, Delete, Download, Loading, MoreFilled, Plus, Promotion, Setting, TopRight, Upload, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import { call, type Config, type Project, type Summary } from '../game-studio/api'
 import StudioPlayer from '../game-studio/StudioPlayer.vue'
 import StudioLog from '../game-studio/StudioLog.vue'
+import StudioQuestions from '../game-studio/StudioQuestions.vue'
+import StudioPublish from '../game-studio/StudioPublish.vue'
+import { isOfficial } from '../game-studio/official'
 import sample from '../game-studio/reaction.html?raw'
 
 const { locale, t } = useI18n()
@@ -125,10 +139,13 @@ const library = ref<Summary[]>([])
 const project = ref<Project>()
 const current = computed(() => project.value?.versions.find(v => v.version === project.value?.current))
 const player = ref<InstanceType<typeof StudioPlayer>>()
+const official = computed(() => !!current.value && isOfficial(current.value))
+const publishing = ref(false)
+const legacyHint = computed(() => tr('这版用的是旧接口，请让 AI 更新到新接口后再发布', 'This version uses the old API. Ask the AI to update it before publishing.'))
 const settings = ref(false), busy = ref(false), generating = ref(false)
 const config = ref<Config>({ baseUrl: '', model: '', hasKey: false })
 const form = ref({ baseUrl: '', model: '', key: '' })
-const draft = ref(''), error = ref(''), formError = ref('')
+const draft = ref(''), pending = ref(''), error = ref(''), formError = ref('')
 const history = ref<HTMLElement>(), picker = ref<HTMLInputElement>(), composer = ref<HTMLTextAreaElement>()
 const ideas = computed(() => current.value ? [
   tr('改成十轮，每轮时间逐渐缩短', 'Make it ten rounds, gradually faster'),
@@ -181,12 +198,6 @@ function checkout(version: number) {
     await refresh()
   })
 }
-function convert() {
-  return run(async () => {
-    project.value = await call<Project>('convert', { id: project.value?.id, version: current.value?.version })
-    await refresh()
-  })
-}
 function importGame(html: string) {
   return run(async () => {
     project.value = await call<Project>('import', { html })
@@ -205,8 +216,21 @@ async function importFile() {
     await importGame(game.html)
   } catch { error.value = tr('无效的游戏文件', 'Invalid game file') }
 }
+function published(next: Project) {
+  if (project.value?.id === next.id) project.value = next
+}
 async function fileAction(action: string) {
   if (action === 'import') return picker.value?.click()
+  if (action === 'package' && current.value && project.value) {
+    if (!official.value) { error.value = legacyHint.value; return }
+    const { id } = project.value
+    const version = current.value.version
+    return run(async () => {
+      const result = await call<{ project: Project; saved: boolean }>('export', { id, version })
+      if (project.value?.id === id) project.value = result.project
+      if (result.saved) ElMessage.success(tr('游戏包已导出', 'Game package exported'))
+    })
+  }
   if (action === 'export' && current.value) {
     const data = JSON.stringify({ format: 'undersilicon.game.v1', html: current.value.html })
     const link = document.createElement('a')
@@ -230,16 +254,23 @@ async function fileAction(action: string) {
 function keyDown(event: KeyboardEvent) {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void send() }
 }
-function send() {
-  if (!draft.value.trim() || busy.value) return
+// The draft is cleared only once its text was sent successfully. Cancel or failure keeps it.
+function send(prompt = draft.value.trim(), clearsDraft = true) {
+  if (!prompt || busy.value) return
   if (!config.value.model) return configure()
+  const sent = draft.value
   return run(async () => {
     generating.value = true
+    pending.value = prompt
     void scroll()
-    project.value = await call<Project>('chat', { prompt: draft.value, id: project.value?.id })
-    draft.value = ''
+    project.value = await call<Project>('chat', { prompt, id: project.value?.id })
+    if (clearsDraft && draft.value === sent) draft.value = ''
     await refresh()
   })
+}
+function answer(prompt: string) {
+  const extra = draft.value.trim()
+  return send(extra ? `${prompt}\n${tr('补充：', 'Also: ')}${extra}` : prompt, !!extra)
 }
 async function cancel() {
   try { await call('cancel') } catch (e) { error.value = message(e) }
@@ -277,6 +308,7 @@ button { cursor:pointer; border:0; background:none; font:inherit; text-align:lef
 .history p { white-space:pre-wrap; overflow-wrap:anywhere; margin:0 0 10px }
 .history .question { margin:16px 0 12px auto; padding:9px 13px; border-radius:8px; background:var(--accent-glow); max-width:92%; width:fit-content }
 .version { font-size:13px }
+.asked { margin:0 0 10px; padding-left:20px; font-size:13px; color:var(--text-secondary) }
 .version:disabled { color:var(--text-muted); cursor:default }
 .composer { margin:14px; border:1px solid var(--border-strong); border-radius:8px; padding:12px }
 .composer:focus-within { border-color:var(--accent) }

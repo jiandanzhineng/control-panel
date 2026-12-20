@@ -1,7 +1,7 @@
 {
   "name": "undersilicon",
   "private": true,
-  "version": "1.0.45-beta.3",
+  "version": "1.0.45-beta.4",
   "main": "electron/main.js",
   "scripts": {
     "lab": "electron scripts/game-lab.cjs",
@@ -126,7 +126,6 @@
     "electron-builder": "26.0.14"
   },
   "dependencies": {
-    "acorn": "^8.19.2",
     "adm-zip": "^0.5.16",
     "concurrently": "^9.2.1",
     "cors": "^2.8.5",
