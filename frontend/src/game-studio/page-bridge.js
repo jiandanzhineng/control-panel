@@ -1,9 +1,13 @@
 // Injected before the game. The host alone knows the selected physical devices.
 // official: the game targets the game site's DeviceAPI (v2), so this mirrors its names and semantics.
-// mapped: role ids bound to a device, known before the game runs like the official deviceMap.
-((official, params, mapped) => {
+// roles: { [role id]: { capability, physical } } for roles bound to a device, like the official deviceMap.
+((official, params, roles) => {
   const values = new Map()
+  // v2 subscriptions are keyed by capability (and event), like device-api-bridge.js. Old games key by role.
   const listeners = new Map()
+  const listen = (key, fn) => { if (!listeners.has(key)) listeners.set(key, new Set()); listeners.get(key).add(fn) }
+  const emit = (key, ...args) => listeners.get(key)?.forEach(fn => fn(...args))
+  const mapped = id => Object.hasOwn(roles, id)
   const pending = new Map()
   let port
   let next = 0
@@ -39,16 +43,22 @@
     ready,
     device(id) {
       return {
-        isMapped: () => mapped.includes(id),
-        readValue: async () => official ? (values.has(id) ? [values.get(id)] : []) : values.get(id) ?? null,
-        onValue(capability, fn) {
-          if (!listeners.has(id)) listeners.set(id, new Set())
-          listeners.get(id).add(fn)
+        isMapped: () => mapped(id),
+        async readValue(capability) {
+          if (!official) return values.get(id) ?? null
+          if (!mapped(id)) return []
+          if (roles[id].capability !== capability) throw new Error('设备不支持该能力')
+          return [capability === 'buttonInput' ? null : values.get(id) ?? null]
         },
-        offValue(capability, fn) { listeners.get(id)?.delete(fn) },
+        onValue(capability, fn) { listen(official ? `${id}:${capability}` : id, fn) },
+        offValue(capability, fn) { listeners.get(official ? `${id}:${capability}` : id)?.delete(fn) },
+        // buttonInput events: pushDown, pushUp and pressed.
+        on(capability, event, fn) { if (official) listen(`${id}:${capability}:${event}`, fn) },
+        off(capability, event, fn) { listeners.get(`${id}:${capability}:${event}`)?.delete(fn) },
         async invoke(capability, action, input) {
           await ready
-          if (official && !mapped.includes(id)) throw new Error('设备未映射')
+          // The official runtime answers null for a device the player did not map.
+          if (official && !mapped(id)) return null
           const body = official ? v2(capability, action, input) : legacy(capability, action, input)
           const request = ++next
           return new Promise((done, fail) => {
@@ -75,13 +85,22 @@
         else waiter?.done({ ok: true })
         return
       }
-      // Apply a device's whole sample before notifying any of its role listeners.
-      const sample = Object.entries(data.values)
+      const physical = id => roles[id]?.physical
+      for (const [id, names] of Object.entries(data.events || {})) {
+        for (const name of names) emit(`${id}:buttonInput:${name}`, { props: {}, changed: null,
+          msg: name === 'pressed' ? { method: 'action', action: 'key_clicked' } : { method: name === 'pushDown' ? 'low' : 'high' },
+          physicalId: physical(id) })
+      }
+      // Apply a device's whole sample before notifying any of its role listeners. v2 buttons carry no value.
+      const sample = Object.entries(data.values || {}).filter(([id]) => !official || roles[id]?.capability !== 'buttonInput')
       const changes = sample.filter(([id, value]) => values.has(id) && value !== values.get(id) && value !== null)
         .map(([id, value]) => [id, value, values.get(id)])
       for (const [id, value] of sample) values.set(id, value)
-      for (const [id, value, old] of changes) listeners.get(id)?.forEach(fn => official ? fn(value, old, id) : fn(value))
+      for (const [id, value, old] of changes) {
+        if (official) emit(`${id}:${roles[id]?.capability}`, value, old, physical(id))
+        else emit(id, value)
+      }
       resolve()
     }
   })
-})(__STUDIO_OFFICIAL__, __STUDIO_PARAMS__, __STUDIO_MAPPED__)
+})(__STUDIO_OFFICIAL__, __STUDIO_PARAMS__, __STUDIO_ROLES__)

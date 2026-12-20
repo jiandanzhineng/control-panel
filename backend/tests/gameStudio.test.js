@@ -369,7 +369,7 @@ test('unconfirmed pulse stop remains an error even after automatic cleanup', asy
 
 const AdmZip = require('adm-zip');
 const { buildPackage, platformCheck } = require('../../electron/game-studio/package');
-const { submit, apiBase } = require('../../electron/game-studio/publish');
+const { submit, apiBase, createClient } = require('../../electron/game-studio/publish');
 const BRIDGE = '<script src="/bridge-api/device-api-bridge.js"></script>';
 // Old studio games: no official bridge, and no v2 manifest fields.
 const legacyOf = html => html.replace(/<script src="\/bridge-api\/device-api-bridge\.js"><\/script>\r?\n?/, '')
@@ -381,7 +381,11 @@ test('v2 games load only the official bridge and declare the full manifest; old 
   expect(game.devices[0]).toEqual({ id: 'key', capability: 'buttonInput', required: false, label: '按键' });
   const legacy = checkGame(legacyOf(example));
   expect(legacy.api).toBeUndefined();
-  expect(legacy.devices.every(d => d.required)).toBe(true);
+  // Old archives keep the old checks and fields: no v2 schema, no resource rules.
+  expect(legacy.devices).toEqual([{ id: 'key', capability: 'buttonInput' }, { id: 'motor', capability: 'strength' }]);
+  const looseOld = legacyOf(example).replace('"devices":', '"params":"x","description":7,"devices":')
+    .replace('"label":"按键"', '"label":9,"required":"yes"').replace('<body>', '<body><a href="https://example.org">x</a>');
+  expect(checkGame(looseOld)).toMatchObject({ title: '绿灯挑战', devices: [{ id: 'key', capability: 'buttonInput' }, expect.anything()] });
   const params = example.replace('"devices":', '"params":[{"key":"rounds","label":"轮数","type":"number","default":5,"min":1}],"devices":');
   expect(checkGame(params).params[0]).toMatchObject({ key: 'rounds', default: 5 });
   for (const bad of [
@@ -473,48 +477,52 @@ test('publish uses the local upload route with the token and passes server error
   expect(() => apiBase('http://game.example.org')).toThrow();
 });
 
-test('the store records publishes on the project and never keeps the token', async () => {
-  const publisher = jest.fn(async () => ({ submissionId: 'sub_9', status: 'pending' }));
-  const call = createStore(dir, secure, completion, () => {}, publisher);
-  const { id } = await call('import', { html: example });
-  const { project } = await call('publish', { id, version: 1, token: 'secret-token', title: ' 新标题 ', authorName: '我' });
-  expect(publisher.mock.calls[0][0]).toMatchObject({ token: 'secret-token', title: '新标题', authorName: '我' });
-  expect(new AdmZip(publisher.mock.calls[0][0].zip).getEntries()[0].entryName).toBe('index.html');
-  expect(project.publishes).toEqual([{ version: 1, gameVersion: '1.0.1', submissionId: 'sub_9', status: 'pending', at: expect.any(Number) }]);
-  expect(project.author).toBe('我');
-  publisher.mockRejectedValueOnce(new Error('id is owned by another author'));
-  await expect(call('publish', { id, version: 1, token: 'secret-token', authorName: '我' })).rejects.toThrow('owned by another');
-  await expect(call('publish', { id, version: 1, token: 'secret-token', authorName: 'x' })).rejects.toThrow('作者名');
-  expect(publisher).toHaveBeenCalledTimes(2);
-  expect((await call('get', { id })).publishes).toHaveLength(1);
-  const files = await fs.readdir(path.join(dir, 'projects'));
-  for (const name of files) expect(await fs.readFile(path.join(dir, 'projects', name), 'utf8')).not.toContain('secret-token');
-});
-
-test('v2 shock holds until stop, renewing inside the 10 s channel limit while the session lives', async () => {
+test('v2 shock stops 10 s after the last start, is never renewed, and reports the voltage actually sent', async () => {
   jest.useFakeTimers();
   const clock = { time: 0 };
   const { write, service } = console('DIANJI', ['shock'], clock, { safe: 1 });
   const api = createDevices(service, () => clock.time);
   const { session } = await api('devices.open');
   const beat = () => api('devices.sync', { session });
-  await api('devices.start', { session, roles: [{ id: 'spark', target: 'demo', epoch: '1', capability: 'shock' }], limit: 100 });
+  await api('devices.start', { session, roles: [{ id: 'spark', target: 'demo', epoch: '1', capability: 'shock' }], limit: 50 });
   for (const value of [101, -1, 1.5]) await expect(api('devices.output', { session, id: 'spark', value })).rejects.toThrow();
-  await api('devices.output', { session, id: 'spark', value: 50 });
+  // Voltage 80 under a 50 % limit is level 50 on the protected 0~36 V range.
+  expect(await api('devices.output', { session, id: 'spark', value: 80 })).toEqual({ voltage: 18 });
   expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'start', { voltage: 18 });
-  await tick(clock, 30000, beat);
-  expect(write.mock.calls.every(c => c[2] === 'start')).toBe(true);
-  expect(write.mock.calls.length).toBeGreaterThanOrEqual(4);
-  await api('devices.output', { session, id: 'spark', value: 0 });
-  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'stop', {});
-  const count = write.mock.calls.length;
+  await tick(clock, 6000, beat);
+  expect(await api('devices.output', { session, id: 'spark', value: 24 })).toEqual({ voltage: 9 });
+  await tick(clock, 9500, beat);
+  expect(write.mock.calls.map(c => c[2])).toEqual(['start', 'start']);
+  await tick(clock, 600, beat);
+  expect(write.mock.calls.map(c => c[2])).toEqual(['start', 'start', 'stop']);
   await tick(clock, 12000, beat);
+  expect(write).toHaveBeenCalledTimes(3);
+  expect(await api('devices.output', { session, id: 'spark', value: 0 })).toEqual({ voltage: 0 });
+  await api('devices.close', { session });
+  await service.shutdown();
+});
+
+test('roles sharing one channel: a later set or stop cancels the earlier renewal', async () => {
+  jest.useFakeTimers();
+  const clock = { time: 0 };
+  const { write, service } = console('TD01', ['strength'], clock);
+  const api = createDevices(service, () => clock.time);
+  const { session } = await api('devices.open');
+  const beat = () => api('devices.sync', { session });
+  const roles = ['a', 'b'].map(id => ({ id, target: 'demo', epoch: '1', capability: 'strength' }));
+  await api('devices.start', { session, roles, limit: 100 });
+  await api('devices.output', { session, id: 'a', value: 255 });
+  await api('devices.output', { session, id: 'b', value: 128 });
+  await api('devices.output', { session, id: 'b', value: 0 });
+  expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 0 });
+  const count = write.mock.calls.length;
+  for (let i = 0; i < 950; i++) {
+    clock.time += 1000;
+    await jest.advanceTimersByTimeAsync(1000);
+    await beat();
+  }
   expect(write).toHaveBeenCalledTimes(count);
-  // A renderer that stops syncing lets the session lapse, and the console stops the output.
-  await api('devices.output', { session, id: 'spark', value: 20 });
-  await tick(clock, 6000);
-  expect(write).toHaveBeenLastCalledWith('demo', 'shock', 'stop', {});
-  await api('devices.close', { session }).catch(() => {});
+  await api('devices.close', { session });
   await service.shutdown();
 });
 
@@ -542,4 +550,136 @@ test('v2 strength maps 0~255 under the percent limit and outlasts the 900 s chan
   expect(write).toHaveBeenLastCalledWith('demo', 'strength', 'set', { value: 0 });
   await api('devices.close', { session });
   await service.shutdown();
+});
+
+test('a connection change found by sync ends the session at once: no renewal and no further output', async () => {
+  jest.useFakeTimers();
+  let epoch = 1;
+  const clock = { time: 0 };
+  const write = jest.fn(async () => ({ ok: true }));
+  const service = createFreeConsole({
+    devices: { invokeDeviceCapabilityAndWait: write, stopExecutionDeviceAndWait: async () => ({ confirmed: true }) },
+    connections: { getControlConnection: () => ({ type: 'ble', connectionSeq: epoch }) },
+    bridge: { listDevicesWithCapabilities: () => [{ id: 'demo', type: 'TD01', data: {}, capabilities: ['strength'] }] },
+    now: () => clock.time, getLock: () => null,
+  });
+  const close = jest.spyOn(service, 'close');
+  const api = createDevices(service, () => clock.time);
+  const { session } = await api('devices.open');
+  await api('devices.start', { session, roles: [{ id: 'motor', target: 'demo', epoch: '1', capability: 'strength' }], limit: 100 });
+  await api('devices.output', { session, id: 'motor', value: 200 });
+  epoch++;
+  await expect(api('devices.sync', { session })).rejects.toThrow('连接已变化');
+  expect(close).toHaveBeenCalledTimes(1);
+  await expect(api('devices.output', { session, id: 'motor', value: 10 })).rejects.toThrow('会话已结束');
+  await expect(api('devices.sync', { session })).rejects.toThrow('会话已结束');
+  const count = write.mock.calls.length;
+  clock.time += 1000 * 1000;
+  await jest.advanceTimersByTimeAsync(1000 * 1000);
+  expect(write).toHaveBeenCalledTimes(count);
+  await api('devices.close', { session }).catch(() => {});
+  expect(close).toHaveBeenCalledTimes(1);
+  await service.shutdown();
+});
+
+test('hardware button messages become the official pushDown, pushUp and pressed events', async () => {
+  let notify;
+  const devices = [{ type: 'ZIDONGSUO', id: 'key', epoch: '1', capabilities: ['buttonInput'], data: {}, connected: true, writableLevels: [] }];
+  const api = createDevices({ open: async () => ({ session: 'a' }), sync: () => ({ devices }) }, undefined, fn => { notify = fn; });
+  const { session } = await api('devices.open');
+  await api('devices.start', { session, roles: [{ id: 'key', target: 'key', epoch: '1', capability: 'buttonInput' }], limit: 1 });
+  for (const payload of [{ method: 'low' }, { method: 'high' }, { method: 'action', action: 'key_clicked' }, { method: 'other' }])
+    notify({ deviceId: 'key', payload });
+  expect((await api('devices.sync', { session })).events).toEqual({ key: ['pushDown', 'pushUp', 'pressed'] });
+  expect((await api('devices.sync', { session })).events).toBeUndefined();
+});
+
+test('only executable script tags count as the official bridge; export puts the manifest first', () => {
+  const head = '<meta charset="UTF-8">';
+  const old = legacyOf(example);
+  for (const inert of [`<!-- ${BRIDGE} -->`, `<template>${BRIDGE}</template>`, `<noscript>${BRIDGE}</noscript>`])
+    expect(checkGame(old.replace(head, `${head}${inert}`)).api).toBeUndefined();
+  // Bridge text inside a script body never counts, and any other script src stays forbidden.
+  expect(() => checkGame(old.replace(head, `${head}<script>const tag = '${BRIDGE.replace('</script>', '<\\/script>')}'</script>`))).toThrow();
+  expect(checkGame(example.replace(head, `${head}<!-- ${BRIDGE} -->`)).api).toBe(2);
+  // A model that put the bridge first still exports with the manifest ahead of it.
+  const bridgeFirst = example.replace(`${BRIDGE}\n`, '').replace(head, `${head}\n${BRIDGE}`);
+  expect(checkGame(bridgeFirst).api).toBe(2);
+  const { html } = buildPackage({ html: bridgeFirst, version: 1 }, 'studio-0123abcd');
+  expect(html.indexOf('id="game-manifest"')).toBeLessThan(html.indexOf(BRIDGE));
+  expect(() => platformCheck(bridgeFirst.replace('"title"', '"id":"studio-0123abcd","version":"1.0.1","title"'))).toThrow('precede');
+});
+
+// A fake game API whose failures can be armed for the next call to a path.
+function flakyApi(mode) {
+  const { calls, fetcher } = fakeApi(mode);
+  const failures = new Map();
+  const flaky = jest.fn(async (url, options) => {
+    const path = new URL(url).pathname;
+    if (failures.has(path)) {
+      calls.push({ url, ...options });
+      const message = failures.get(path);
+      failures.delete(path);
+      return new Response(JSON.stringify({ error: { code: 'X', message } }), { status: 400 });
+    }
+    return fetcher(url, options);
+  });
+  const platform = ({ token }) => createClient({ token, base, fetcher: flaky });
+  return { calls, failures, platform, paths: () => calls.map(c => new URL(c.url).pathname) };
+}
+const publishData = id => ({ id, version: 1, token: 'secret-token', title: '弹窗标题', description: '弹窗简介', authorName: '作者' });
+
+test('publish writes the dialog title and description into the package manifest and keeps no token', async () => {
+  const api = flakyApi('local');
+  const call = createStore(dir, secure, completion, () => {}, api.platform);
+  const { id } = await call('import', { html: example });
+  const { project } = await call('publish', publishData(id));
+  const upload = api.calls.find(c => c.url.endsWith('/local-upload'));
+  const html = new AdmZip(Buffer.from(await upload.body.get('file').arrayBuffer())).getEntries()[0].getData().toString('utf8');
+  expect(platformCheck(html)).toMatchObject({ title: '弹窗标题', description: '弹窗简介' });
+  expect(project.publishes).toEqual([expect.objectContaining({ version: 1, gameVersion: '1.0.1', submissionId: 'sub_1',
+    status: 'pending', stage: 'submitted', mode: 'local' })]);
+  for (const name of await fs.readdir(path.join(dir, 'projects')))
+    expect(await fs.readFile(path.join(dir, 'projects', name), 'utf8')).not.toContain('secret-token');
+  // A version under review is never sent again.
+  const before = api.calls.length;
+  await expect(call('publish', publishData(id))).rejects.toThrow('该版本已提交审核');
+  expect(api.calls).toHaveLength(before);
+});
+
+test('a failed complete resumes the same local draft: changed content is uploaded again, never a new submission', async () => {
+  const api = flakyApi('local');
+  const call = createStore(dir, secure, completion, () => {}, api.platform);
+  const { id } = await call('import', { html: example });
+  api.failures.set('/api/submissions/sub_1/complete', 'manifest id is owned by another author');
+  await expect(call('publish', publishData(id))).rejects.toThrow('owned by another author');
+  expect((await call('get', { id })).publishes[0]).toMatchObject({ status: 'draft', stage: 'uploaded' });
+  api.calls.length = 0;
+  await call('publish', publishData(id));
+  expect(api.paths()).toEqual(['/api/submissions/sub_1/complete']);
+  api.failures.set('/api/submissions/sub_1/complete', 'try again');
+  const other = await call('import', { html: example });
+  await expect(call('publish', publishData(other.id))).rejects.toThrow('try again');
+  api.calls.length = 0;
+  await call('publish', { ...publishData(other.id), title: '改过的标题' });
+  expect(api.paths()).toEqual(['/api/submissions/sub_1/local-upload', '/api/submissions/sub_1/complete']);
+  expect((await call('get', { id: other.id })).publishes).toHaveLength(1);
+});
+
+test('an OSS draft resumes only to complete; a failed OSS upload needs a new ticket and a new submission', async () => {
+  const api = flakyApi('oss-form');
+  const call = createStore(dir, secure, completion, () => {}, api.platform);
+  const { id } = await call('import', { html: example });
+  api.failures.set('/', 'upload denied');
+  await expect(call('publish', publishData(id))).rejects.toThrow('upload denied');
+  api.calls.length = 0;
+  await call('publish', publishData(id));
+  expect(api.paths()).toEqual(['/api/submissions', '/', '/api/submissions/sub_1/complete']);
+  expect((await call('get', { id })).publishes.map(p => p.status)).toEqual(['abandoned', 'pending']);
+  const other = await call('import', { html: example });
+  api.failures.set('/api/submissions/sub_1/complete', 'busy');
+  await expect(call('publish', publishData(other.id))).rejects.toThrow('busy');
+  api.calls.length = 0;
+  await call('publish', publishData(other.id));
+  expect(api.paths()).toEqual(['/api/submissions/sub_1/complete']);
 });

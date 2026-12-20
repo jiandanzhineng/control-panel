@@ -18,10 +18,25 @@ export function paramDefaults(game: Pick<Version, 'params'>) {
 
 // Literal values only; "<" is escaped so nothing can close the injected script element.
 const literal = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c')
-export function bridgeScript(bridge: string, official: boolean, params: Record<string, unknown>, mapped: string[]) {
-  return bridge.replace('__STUDIO_OFFICIAL__', literal(official)).replace('__STUDIO_PARAMS__', literal(params))
-    .replace('__STUDIO_MAPPED__', literal(mapped))
+export type BridgeRoles = Record<string, { capability: string; physical: string }>
+// One pass with a callback: no "$&"-style replacement patterns, and injected text is never scanned again.
+export function bridgeScript(bridge: string, official: boolean, params: Record<string, unknown>, roles: BridgeRoles) {
+  const slots: Record<string, unknown> = { OFFICIAL: official, PARAMS: params, ROLES: roles }
+  return bridge.replace(/__STUDIO_(OFFICIAL|PARAMS|ROLES)__/g, (_, key: string) => literal(slots[key]))
 }
+
+// The official runtime reports the physical device; simulated roles get a stable virtual one.
+export const virtualDevice = (role: string) => `virtual:${role}`
+
+// A release this soon after the press also counts as a click, like the device's key_clicked message.
+export const CLICK_MS = 600
+export function buttonEvents(down: boolean, pressedAt: number | undefined, now: number) {
+  if (down) return ['pushDown']
+  return pressedAt !== undefined && now - pressedAt <= CLICK_MS ? ['pushUp', 'pressed'] : ['pushUp']
+}
+
+// Official shock stops by itself this long after the last start.
+export const SHOCK_MS = 10000
 
 // Highest raw value a v2 output accepts: strength.set value 0~255, shock.start voltage 0~100.
 export const outputMax = (cap: string) => cap === 'shock' ? 100 : 255

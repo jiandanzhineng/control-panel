@@ -28,21 +28,22 @@ const instructions = `你是硅基之下游戏工坊的游戏开发者。按用�
 制作时一句话说明本次变化，接一个完整的 html 代码块。
 修改时保留用户未要求改变的内容，始终返回完整文件，不要省略旧代码。使用用户的语言。
 输出 <!doctype html> 到 </html> 的单文件页面，包含内联 CSS、普通内联 JS、响应式布局、计分、开始和重玩。
-游戏使用游戏站正式接口，head 内先放 <script src="${BRIDGE_SRC}"></script>，这是唯一允许的外部脚本，路径必须完全一致，放在其他脚本之前。
-然后放清单，例如 <script id="game-manifest" type="application/json">{"title":"节奏挑战","description":"跟着节拍按键，命中时电机反馈","howTo":"1. 点开始\\n2. 灯亮时按键","devices":[{"id":"key","label":"按键","capabilities":["buttonInput"],"required":true},{"id":"motor","label":"电机","capabilities":["strength"],"required":false}],"params":[{"key":"rounds","label":"轮数","type":"number","default":10,"min":3,"max":30}]}</script>。
+游戏使用游戏站正式接口。head 内先放清单，例如 <script id="game-manifest" type="application/json">{"title":"节奏挑战","description":"跟着节拍按键，命中时电机反馈","howTo":"1. 点开始\\n2. 灯亮时按键","devices":[{"id":"key","label":"按键","capabilities":["buttonInput"],"required":true},{"id":"motor","label":"电机","capabilities":["strength"],"required":false}],"params":[{"key":"rounds","label":"轮数","type":"number","default":10,"min":3,"max":30}]}</script>，
+紧接着放 <script src="${BRIDGE_SRC}"></script>。这是唯一允许的外部脚本，原样照抄，放在清单之后、其他脚本之前。
 清单 title 必填，description 写一句话玩法，howTo 可选写玩法步骤，不要写 id 和 version。
 纯屏幕游戏 devices 为 []。仅声明需要的角色，最多 8 个，每个 id 为唯一英文标识符，label 为简短名称，每角色只有一种能力；没有也能玩的设备写 "required":false。
 用户指定型号时在相应角色加 model 字段，如 {"id":"pressure","model":"CUNZHI01","capabilities":["sphincterPressure"]}。同一设备的不同功能用相同型号、不同 id。未指定型号时可省略 model。
 工坊支持的型号和对应能力：${JSON.stringify(modelCapabilities)}。不要虚构型号或功能，屏幕按钮不需要设备。CUNZHI01 不支持 buttonInput。
 params 可选，供玩家开局前调整，最多 12 个，每个有 key、label、type、default；type 只用 number、string、boolean、enum，enum 用 "enum":[取值] 列出选项。游戏用 DeviceAPI.params.rounds 读取，缺少时用默认值。
 DeviceAPI 由正式接口脚本提供，只能使用下面的写法：await DeviceAPI.ready; const d=DeviceAPI.device("key");
-required 为 false 的设备先用 d.isMapped() 判断，未连接时跳过对应输出或改用屏幕操作。
-传感器用 d.onValue("buttonInput", value=>{}) 监听数值变化，或 (await d.readValue("buttonInput"))[0] 取当前数值（返回数组，可能为空）。
-输入支持 buttonInput(0松开/1按下)、heartRate(bpm)、sphincterPressure(kPa)、tiptoePressure(kPa)、distance(mm)、weight(g)。
+required 为 false 的设备先用 d.isMapped() 判断；未连接设备的 invoke 返回 null，不会报错。
+按键 buttonInput 只有事件，没有数值，不要对按键用 onValue 或 readValue：d.on("buttonInput","pushDown",cb) 按下，"pushUp" 松开，"pressed" 单击（按下后松开）。
+数值传感器用 d.onValue("heartRate", (value, oldValue, physicalId)=>{}) 监听变化，或 (await d.readValue("heartRate"))[0] 取当前值（返回数组，可能为空或 null）。第一个参数写这个角色自己的能力。
+数值传感器支持 heartRate(bpm)、sphincterPressure(kPa)、tiptoePressure(kPa)、distance(mm)、weight(g)。
 硬件输出有两种，按用户说的选，不要互相替代：
-- 电机/震动：能力 strength。d.invoke("strength","set",{value:120}) 设定强度，value 为 0~255 的整数；d.invoke("strength","stop") 停止。
-- 电击/电刺激：能力 shock。d.invoke("shock","start",{voltage:30}) 开始，voltage 为 0~100 的整数；d.invoke("shock","stop") 停止。
-输出会一直保持到调用 stop，不会自动停止。短时反馈自己用 setTimeout 再调 stop；游戏结束、重玩和失败时停止全部输出。invoke 返回 Promise，用 .catch(()=>{}) 处理失败。实际强度不会超过玩家在客户端设定的上限。
+- 电机/震动：能力 strength。d.invoke("strength","set",{value:120}) 设定强度，value 为 0~255 的整数；输出一直保持到 d.invoke("strength","stop")，短时反馈自己用 setTimeout 再调 stop。
+- 电击/电刺激：能力 shock。d.invoke("shock","start",{voltage:30}) 开始，必须写 voltage，为 0~100 的整数；d.invoke("shock","stop") 停止。每次 start 后最多持续 10 秒自动停止（从最后一次 start 算起），需要更久时在 10 秒内再次 start。
+游戏结束、重玩和失败时停止全部输出。invoke 返回 Promise，用 .catch(()=>{}) 处理失败。实际强度不会超过玩家在客户端设定的上限。
 可用 DeviceAPI.log("info","说明") 写日志。游戏开始前不要输出。不要使用上面以外的 DeviceAPI 方法。
 禁止其他外部资源和脚本、联网、跳转、存储、弹窗、访问父页面、动态执行代码、无限循环。src 和 href 只能用 data: 或 # 开头的地址。不要写入个人信息或密钥。`;
 
@@ -74,27 +75,38 @@ function checkParams(rows) {
   });
 }
 
-// v2 games load the official bridge exactly once, in <head>, before any other executable script.
-function bridgeVersion(html) {
-  const tags = [...html.matchAll(BRIDGE_TAG)];
+// Comments, inert elements and script bodies cannot load a script. Blank them out, keeping every index,
+// so only real <script> tags count when looking for the official bridge.
+const INERT = /<!--[\s\S]*?(?:-->|$)|<(template|noscript|style|textarea|title|xmp)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>|$)/gi;
+const blank = value => value.replace(/[^\n]/g, ' ');
+function executableMarkup(html) {
+  return html.replace(INERT, (all, inert, open, body, close) => open ? open + blank(body) + close : blank(all));
+}
+
+// The executable official bridge tag: once, in <head>, before any other executable script. Null for old games.
+function findBridge(html) {
+  const markup = executableMarkup(html);
+  const tags = [...markup.matchAll(BRIDGE_TAG)];
   if (!tags.length) return null;
-  const head = html.search(/<\/head\s*>/i);
-  const firstScript = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)]
-    .find(([tag, attrs, body]) => !BRIDGE_ONE.test(tag) && !/\btype\s*=\s*["']application\/json["']/i.test(attrs) && body.trim());
+  const head = markup.search(/<\/head\s*>/i);
+  const firstScript = [...markup.matchAll(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi)].find(m => {
+    const [, attrs, body] = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/i.exec(html.slice(m.index, m.index + m[0].length)) || [];
+    return !BRIDGE_ONE.test(m[0]) && !/\btype\s*=\s*["']application\/json["']/i.test(attrs || '') && body?.trim();
+  });
   if (tags.length > 1 || head < 0 || tags[0].index > head || (firstScript && firstScript.index < tags[0].index))
     throw new Error('正式接口脚本只能在 head 内、其他脚本之前引入一次');
-  return 2;
+  return { index: tags[0].index, length: tags[0][0].length };
 }
 
 function checkGame(html) {
   if (typeof html !== 'string' || html.length > MAX_HTML || !/^\s*(?:<!doctype html>\s*)?<html\b/i.test(html)
       || !/<\/html>\s*$/i.test(html)) throw new Error('游戏文件不完整或过大');
-  const api = bridgeVersion(html);
+  const api = findBridge(html) ? 2 : undefined;
   // Allow only the official bridge's src; every other external script stays forbidden.
   const rest = html.replace(BRIDGE_TAG, '');
   if (/<(?:iframe|object|embed|base|form|link)\b|<meta\b[^>]*http-equiv|<script\b[^>]*\bsrc\s*=|\b(?:fetch|eval|WebSocket|XMLHttpRequest)\s*\(/i.test(rest))
     throw new Error('游戏需使用离线内联资源，不能联网、跳转或嵌入外部页面');
-  checkResources(html);
+  if (api) checkResources(html);
   let manifest;
   let scripts = 0;
   for (const [, attrs, body] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
@@ -118,13 +130,17 @@ function checkGame(html) {
     ids.add(id);
     const model = typeof row.model === 'string' ? row.model.trim().toUpperCase() : '';
     if (row.model != null && !modelCapabilities[model]?.includes(caps[0])) throw new Error('游戏设备型号不存在或不支持所选功能');
+    // Old studio games keep their original fields; the v2 schema applies only with the official bridge.
+    if (!api) return { id, capability: caps[0], ...(model && { model }) };
     const label = text(row.label, 40);
     const required = row.required == null ? true : row.required;
     if (typeof required !== 'boolean') throw new Error('游戏设备声明无效');
     return { id, capability: caps[0], required, ...(label && { label }), ...(model && { model }) };
   });
+  const title = manifest.title.trim();
+  if (!api) return { html, title, devices };
   const params = checkParams(manifest.params);
-  return { html, title: manifest.title.trim(), devices, ...(api && { api }),
+  return { html, title, devices, api,
     ...(text(manifest.description, 300) && { description: text(manifest.description, 300) }),
     ...(text(manifest.howTo, 2000) && { howTo: text(manifest.howTo, 2000) }),
     ...(params.length && { params }) };
@@ -174,7 +190,7 @@ function parseReply(raw) {
 }
 
 // Old studio versions used a private API. Any edit migrates them to the official one.
-const LEGACY_NOTE = '这一版用的是旧的工坊接口（invoke 用 0~100 百分比、seconds 自动停止、pulse/level）。请按现在的正式接口写法改写：引入正式接口脚本，补全清单，输出改为保持到 stop。\n\n';
+const LEGACY_NOTE = '这一版用的是旧的工坊接口（invoke 用 0~100 百分比、seconds 自动停止、pulse/level，按键用 onValue）。请按现在的正式接口写法改写：引入正式接口脚本，补全清单，按键改用事件，电机输出保持到 stop。\n\n';
 
 function buildMessages(project, prompt) {
   const messages = [{ role: 'system', content: instructions }];
@@ -188,4 +204,4 @@ function buildMessages(project, prompt) {
   return messages;
 }
 
-module.exports = { inputs, capabilities, checkGame, parseReply, buildMessages, BRIDGE_SRC, BRIDGE_TAG };
+module.exports = { inputs, capabilities, checkGame, parseReply, buildMessages, findBridge, BRIDGE_SRC, BRIDGE_TAG };

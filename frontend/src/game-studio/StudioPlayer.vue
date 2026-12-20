@@ -28,8 +28,9 @@
         <span :title="role.id">{{ roleName(role) }}</span>
         <output v-if="!(role.id in values)">{{ tr('未连接', 'Not mapped') }}</output>
         <template v-else-if="isOutput(role.capability)">
-          <meter min="0" max="100" :value="outputPercent(role.capability, values[role.id] || 0, official)" />
-          <output>{{ formatOutput(role.capability, values[role.id] || 0, official) }}</output>
+          <!-- Hardware shows what was actually sent: a percent, or the protected shock voltage (0~36 V). -->
+          <meter min="0" max="100" :value="units[role.id] === 'V' ? (values[role.id] || 0) * 100 / 36 : values[role.id] || 0" />
+          <output>{{ values[role.id] || 0 }}{{ units[role.id] === 'V' ? ' V' : '%' }}</output>
         </template>
         <output v-else>{{ values[role.id] ?? '—' }}</output>
       </div>
@@ -68,7 +69,7 @@ import { useRemoteSession } from '../composables/useRemoteSession'
 import { getDeviceTypeConfigs } from '../api/devices'
 import { call, type Device, type Snapshot, type Version } from './api'
 import { defaultMapping, groupDevices, modelList, preferenceKey, unitKey, type Mapping, type Model } from './simulation'
-import { bridgeScript, formatOutput, isOfficial, isOutput, isRequired, limitOutput, outputPercent, paramDefaults,
+import { bridgeScript, buttonEvents, isOfficial, isOutput, isRequired, paramDefaults, SHOCK_MS, virtualDevice, type BridgeRoles,
   stripBridge, validRequest } from './official'
 import SimulationMonitor from './SimulationMonitor.vue'
 import bridge from './page-bridge.js?raw'
@@ -132,8 +133,12 @@ const selected = computed(() => props.game.devices.map(role => devices.value.fin
 const canStart = computed(() => selected.value.some(Boolean) &&
   props.game.devices.every((role, i) => selected.value[i] || (official && !isRequired(role))))
 // Changes only together with generation, so a new document is a new frame, never a navigation.
-const mapped = ref<string[]>([])
-const shim = computed(() => bridgeScript(bridge, official, official ? paramDefaults(props.game) : {}, mapped.value))
+const bridgeRoles = ref<BridgeRoles>({})
+const shim = computed(() => bridgeScript(bridge, official, official ? paramDefaults(props.game) : {}, bridgeRoles.value))
+// Live mode: the selected physical device of each bound role, and the unit of each output reading.
+let targets: Record<string, string> = {}
+const units = ref<Record<string, 'V' | '%'>>({})
+const pressedAt = new Map<string, number>()
 const source = computed(() => `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data:; base-uri 'none'; form-action 'none'"><script>${shim.value}<\/script>${(official ? stripBridge(props.game.html) : props.game.html).replace(/<!doctype html>/i, '')}`)
 const context = { project: props.projectId, version: props.game.version }
 function deviceCall<T = void>(method: string, payload: object = {}) {
@@ -164,12 +169,18 @@ function setValue(id: string, value: number) {
 }
 function input(updates: Record<string, number>) {
   if (live.value || !mounted.value) return
+  const events: Record<string, string[]> = {}
   for (const [id, value] of Object.entries(updates)) {
     if (values.value[id] === value) continue
     values.value[id] = value
     deviceEvent('device.input', id, value)
+    // v2 buttons are events: holding sends pushDown and pushUp, and a quick release adds pressed.
+    if (!official || props.game.devices.find(d => d.id === id)?.capability !== 'buttonInput') continue
+    events[id] = buttonEvents(value === 1, pressedAt.get(id), performance.now())
+    if (value === 1) pressedAt.set(id, performance.now())
+    else pressedAt.delete(id)
   }
-  port?.postMessage({ values: updates })
+  port?.postMessage({ values: updates, events })
 }
 function detach() {
   port?.close()
@@ -183,7 +194,9 @@ function restart() {
   history.value = {}
   lastTrace.clear()
   if (!live.value) values.value = Object.fromEntries(props.game.devices.map(d => [d.id, d.capability === 'heartRate' ? 75 : 0]))
-  mapped.value = Object.keys(values.value)
+  pressedAt.clear()
+  bridgeRoles.value = Object.fromEntries(props.game.devices.filter(d => d.id in values.value)
+    .map(d => [d.id, { capability: d.capability, physical: live.value ? targets[d.id]! : virtualDevice(d.id) }]))
   generation.value++
   mounted.value = true
 }
@@ -208,29 +221,29 @@ function attach() {
       return
     }
     try {
+      let shown = value
       if (live.value) {
         if (document.hidden || !session || activePlay.value || isOperatorRemote.value) throw new Error('Device unavailable')
-        // v2 outputs hold until stop; the main process renews the channel while the session lives.
-        const result = await deviceCall<{ skipped: boolean } | undefined>(official ? 'devices.output' : 'devices.pulse',
-          official ? { session, id, value } : { session, id, value, seconds })
+        // v2 strength holds until stop and the main process renews it; v2 shock stops 10 s after the last start.
+        const result = await deviceCall<{ skipped?: boolean; level?: number; voltage?: number } | undefined>(
+          official ? 'devices.output' : 'devices.pulse', official ? { session, id, value } : { session, id, value, seconds })
         if (port1 !== port) return
         if (result?.skipped) { port1.postMessage({ request }); return }
+        // Show what reached the device, not what the game asked for.
+        shown = official ? result?.voltage ?? result?.level ?? 0 : Math.min(limit.value, value)
+        if (official) units.value[id] = result?.voltage !== undefined ? 'V' : '%'
       }
       if (port1 !== port) return
       clearTimeout(feedback.get(id))
-      setValue(id, live.value ? limitOutput(capability, value, limit.value, official) : value)
+      setValue(id, shown)
       deviceEvent(value ? 'device.output' : 'device.idle', id, value)
-      if (value && official) {
-        if (!live.value) history.value[id] = { value, count: (history.value[id]?.count || 0) + 1,
-          time: new Date().toLocaleTimeString('en-GB', { hour12: false }) }
-      } else if (value) {
-        if (!live.value) history.value[id] = { value, count: (history.value[id]?.count || 0) + 1,
-          time: new Date().toLocaleTimeString('en-GB', { hour12: false }) }
-        feedback.set(id, setTimeout(() => {
-          setValue(id, 0)
-          deviceEvent('device.idle', id, 0)
-        }, seconds * 1000))
-      }
+      if (value && !live.value) history.value[id] = { value, count: (history.value[id]?.count || 0) + 1,
+        time: new Date().toLocaleTimeString('en-GB', { hour12: false }) }
+      const ends = !value ? 0 : official ? (capability === 'shock' ? SHOCK_MS : 0) : seconds * 1000
+      if (ends) feedback.set(id, setTimeout(() => {
+        setValue(id, 0)
+        deviceEvent('device.idle', id, 0)
+      }, ends))
       port1.postMessage({ request })
     } catch (e) { if (port === port1) void fail(String(e)) }
   }
@@ -275,7 +288,7 @@ async function poll(token: string) {
     devices.value = snapshot.devices
     if (live.value) {
       Object.assign(values.value, snapshot.values)
-      port?.postMessage({ values: snapshot.values })
+      port?.postMessage({ values: snapshot.values, events: snapshot.events })
     }
     timer = setTimeout(() => poll(token), live.value ? 100 : 700)
   } catch (err) { if (session === token) void fail(String(err)) }
@@ -313,6 +326,8 @@ async function start() {
     choosing.value = false
     live.value = true
     values.value = Object.fromEntries(roles.map(r => [r.id, result.values[r.id] ?? null]))
+    targets = Object.fromEntries(roles.map(r => [r.id, r.target]))
+    units.value = {}
     restart()
   } catch (e) { await fail(String(e)) }
   finally { switching.value = false }

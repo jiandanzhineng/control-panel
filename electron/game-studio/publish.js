@@ -36,33 +36,51 @@ async function request(fetcher, url, options, stage) {
 }
 
 // Requests come from the main process: no Origin header, so the API's CORS gate does not apply.
-async function submit({ token, zip, name, authorName, title, description, base = apiBase(), fetcher = fetch }) {
+// game-platform has no route to fetch an upload ticket again, so callers keep the one create returns.
+function createClient({ token, base = apiBase(), fetcher = fetch }) {
   if (typeof token !== 'string' || !token.trim() || token.length > 4096) {
     throw Object.assign(new Error('请先登录账号'), { code: 'AUTH_REQUIRED' });
   }
   const auth = { Authorization: `Bearer ${token.trim()}` };
   const json = { ...auth, 'Content-Type': 'application/json' };
-  const created = await (await request(fetcher, `${base}/api/submissions`, { method: 'POST', headers: json,
-    body: JSON.stringify({ authorName, title, description, kind: 'zip', gitUrl: '' }) }, '创建投稿')).json();
-  const id = created?.submission?.id;
-  const upload = created?.upload;
-  if (typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id) || !upload) throw new Error('游戏站返回的投稿信息无效');
-  const file = () => new Blob([zip], { type: 'application/zip' });
-  const form = new FormData();
-  if (upload.mode === 'oss-form') {
-    const action = new URL(upload.action);
-    if (action.protocol !== 'https:') throw new Error('游戏站返回的上传地址无效');
-    for (const [key, value] of Object.entries(upload.fields || {})) form.append(key, String(value));
-    form.append('file', file(), name);
-    await request(fetcher, action.href, { method: 'POST', body: form }, '上传游戏包');
-  } else if (upload.mode === 'local') {
-    form.append('file', file(), name);
-    await request(fetcher, `${base}/api/submissions/${encodeURIComponent(id)}/local-upload`,
-      { method: 'POST', headers: auth, body: form }, '上传游戏包');
-  } else throw new Error('游戏站返回了未知的上传方式');
-  const done = await (await request(fetcher, `${base}/api/submissions/${encodeURIComponent(id)}/complete`,
-    { method: 'POST', headers: json, body: '{}' }, '提交审核')).json();
-  return { submissionId: id, status: typeof done?.submission?.status === 'string' ? done.submission.status : 'pending' };
+  const at = id => `${base}/api/submissions/${encodeURIComponent(id)}`;
+  return {
+    async create({ authorName, title, description }) {
+      const created = await (await request(fetcher, `${base}/api/submissions`, { method: 'POST', headers: json,
+        body: JSON.stringify({ authorName, title, description, kind: 'zip', gitUrl: '' }) }, '创建投稿')).json();
+      const id = created?.submission?.id;
+      const upload = created?.upload;
+      if (typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id) || !['oss-form', 'local'].includes(upload?.mode))
+        throw new Error('游戏站返回的投稿信息无效');
+      return { id, upload };
+    },
+    // A local upload needs no ticket: the route takes the token, so a draft can be uploaded again later.
+    async upload(id, upload, zip, name) {
+      const form = new FormData();
+      const file = new Blob([zip], { type: 'application/zip' });
+      if (upload.mode === 'oss-form') {
+        const action = new URL(upload.action);
+        if (action.protocol !== 'https:') throw new Error('游戏站返回的上传地址无效');
+        for (const [key, value] of Object.entries(upload.fields || {})) form.append(key, String(value));
+        form.append('file', file, name);
+        await request(fetcher, action.href, { method: 'POST', body: form }, '上传游戏包');
+      } else if (upload.mode === 'local') {
+        form.append('file', file, name);
+        await request(fetcher, `${at(id)}/local-upload`, { method: 'POST', headers: auth, body: form }, '上传游戏包');
+      } else throw new Error('游戏站返回了未知的上传方式');
+    },
+    async complete(id) {
+      const done = await (await request(fetcher, `${at(id)}/complete`, { method: 'POST', headers: json, body: '{}' }, '提交审核')).json();
+      return typeof done?.submission?.status === 'string' ? done.submission.status : 'pending';
+    },
+  };
 }
 
-module.exports = { submit, apiBase, AUTHOR_PAGE, DEFAULT_API };
+async function submit({ zip, name, ...options }) {
+  const client = createClient(options);
+  const { id, upload } = await client.create(options);
+  await client.upload(id, upload, zip, name);
+  return { submissionId: id, status: await client.complete(id) };
+}
+
+module.exports = { createClient, submit, apiBase, AUTHOR_PAGE, DEFAULT_API };

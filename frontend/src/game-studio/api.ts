@@ -11,7 +11,11 @@ export interface Version {
   description?: string
   params?: Param[]
 }
-export interface Publish { version: number; gameVersion: string; submissionId: string; status: string; at: number }
+// status: draft until complete succeeds, then the server's (pending, ...); abandoned for an expired OSS draft.
+export interface Publish {
+  version: number; gameVersion: string; submissionId: string; status: string; at: number
+  mode?: 'oss-form' | 'local'; stage?: 'created' | 'uploaded' | 'submitted'
+}
 export interface Summary { id: string; title: string; current: number }
 export interface Project extends Summary {
   turns: { prompt: string; reply: string; base: number; version?: number; questions?: Question[] }[]
@@ -26,6 +30,8 @@ export interface Snapshot {
   session?: string
   devices: Device[]
   values: Record<string, number | null>
+  // buttonInput events since the last sync, per role: pushDown, pushUp or pressed.
+  events?: Record<string, string[]>
 }
 
 declare global {

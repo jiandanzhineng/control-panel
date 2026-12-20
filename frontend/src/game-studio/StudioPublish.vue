@@ -20,12 +20,15 @@
         <el-input v-model="form.authorName" maxlength="40" />
       </el-form-item>
       <p class="hint">{{ tr('提交后由游戏站人工审核，通过后上线', 'The game site reviews every submission before it goes live.') }}</p>
+      <el-alert v-if="submitted" type="info" :closable="false" show-icon
+        :title="tr('该版本已提交审核，修改后生成新版本再发布', 'This version was already submitted. Publish a newer version instead.')" />
       <p v-if="last" class="hint">{{ tr('上次提交', 'Last submitted') }}：v{{ last.version }} · {{ last.gameVersion }} · {{ new Date(last.at).toLocaleString() }}</p>
       <p v-if="error" role="alert">{{ error }}</p>
     </el-form>
     <template #footer>
       <el-button @click="close">{{ done ? tr('关闭', 'Close') : tr('取消', 'Cancel') }}</el-button>
-      <el-button v-if="!done" type="primary" :loading="sending" :disabled="!form.title.trim() || !form.authorName.trim()" @click="send">
+      <el-button v-if="submitted && !done" @click="authorPage">{{ tr('查看投稿进度', 'View submission status') }}</el-button>
+      <el-button v-if="!done" type="primary" :loading="sending" :disabled="!!submitted || !form.title.trim() || !form.authorName.trim()" @click="send">
         {{ tr('提交审核', 'Submit') }}
       </el-button>
     </template>
@@ -48,7 +51,10 @@ const tr = (zh: string, en: string) => locale.value === 'en' ? en : zh
 const form = ref({ title: '', description: '', authorName: '' })
 const sending = ref(false), error = ref('')
 const done = ref<Publish>()
-const last = computed(() => props.project.publishes?.at(-1))
+const last = computed(() => props.project.publishes?.filter(p => p.status !== 'draft' && p.status !== 'abandoned').at(-1))
+// The latest record of this version. Once past draft, the same version is never sent again.
+const mine = computed(() => props.project.publishes?.filter(p => p.version === props.game.version).at(-1))
+const submitted = computed(() => mine.value && mine.value.status !== 'draft' ? mine.value : undefined)
 
 watch(() => props.open, open => {
   if (!open) return
@@ -78,7 +84,7 @@ async function send() {
   try {
     const { project } = await call<{ project: Project }>('publish', { id: props.project.id, version: props.game.version,
       token, ...form.value })
-    done.value = project.publishes?.at(-1)
+    done.value = project.publishes?.filter(p => p.version === props.game.version).at(-1)
     emit('published', project)
   } catch (e) {
     const failure = e as Error & { code?: string }
