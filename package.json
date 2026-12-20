@@ -126,6 +126,7 @@
     "electron-builder": "26.0.14"
   },
   "dependencies": {
+    "acorn": "^8.19.2",
     "adm-zip": "^0.5.16",
     "concurrently": "^9.2.1",
     "cors": "^2.8.5",
