@@ -22,6 +22,8 @@ const ConsoleModel = (() => {
     heating: ['加热状态', 'Heating status'], mag_accuracy: ['磁力计精度', 'Magnetic accuracy'],
     hr_contact: ['接触状态', 'Skin contact'], breath_state: ['呼吸状态', 'Breathing state'],
     breath_intensity: ['呼吸强度', 'Breathing intensity', '%'],
+    sensitivity: ['灵敏度', 'Sensitivity'],
+    breath_action_en: ['呼吸事件上报', 'Breathing event reporting'],
   }
   const metrics = {
     heartRate: ['heart_rate', 'rr_interval', 'hr_status'],
