@@ -30,7 +30,17 @@
   - `d.onValue(cap, value => {})`；`await d.readValue(cap)`，返回数组（与正式运行时一致，取 `[0]`）
   - `d.isMapped()`（`required:false` 的设备先判断再用）
   - `DeviceAPI.params`、`DeviceAPI.log(level,msg)`
-- 输出保持到调用 stop 为止，不会自动停止，这与正式运行时一致。游戏需要定时停止时自己用 setTimeout。宿主在游戏结束、停止、离开页面、断连时强制停止全部输出。
+- strength 输出保持到调用 stop 为止。shock 与正式运行时一致：每次 start 后最多持续 10 秒（以最后一次 start 计时）自动停止，要持续电击须在 10 秒内再次 start。游戏需要定时停止时自己用 setTimeout。宿主在游戏结束、停止、离开页面、断连时强制停止全部输出。
+
+### 1.1 与正式运行时逐条对齐（2026-12-20 审核后补充）
+
+- 按键 `buttonInput` 没有数值，只有事件：`d.on('buttonInput','pushDown',cb)`（按下）、`'pushUp'`（松开）、`'pressed'`（单击）。不要对按键使用 onValue/readValue。工坊的模拟和真机都按这三个事件派发。
+- 连续数值（heartRate、压力、distance、weight）用 onValue/readValue，按 capability 区分订阅；onValue 回调 `(value, oldValue, physicalId)`，readValue 返回数组。
+- 未映射的可选设备调用 invoke 时不抛错，返回 null（与正式运行时一致）。
+- shock 的 start 要显式传 voltage（缺省按 24 处理）。工坊真机走自由控制台的保护档，实际电压上限为 36，界面显示实际下发的电压。
+- 正式桥标签必须是可执行的 `<script src="/bridge-api/device-api-bridge.js"></script>`，且放在 game-manifest 之后。注释和 template 里的标签不算。
+- 发布弹窗里改的标题和简介写进上传包的 manifest。
+- 同一版本的投稿失败后重试：沿用上次的投稿记录续传，不重复建投稿；该版本已在审核中时提示，不再重复提交。
 - 仍然禁止：其他外部资源、联网、跳转、存储、弹窗、访问父页面、动态执行代码。
 - 需求澄清环节（questions 代码块）保持不变。
 
