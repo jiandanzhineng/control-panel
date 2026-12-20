@@ -1,0 +1,36 @@
+*{box-sizing:border-box}
+:root{color-scheme:dark;font:14px system-ui,"Microsoft Yahei",sans-serif;color:#e9eced;background:#121416}
+body,h2{margin:0}
+header,#bar{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid #323438}
+header{height:66px;background:#1c1e21}
+strong{font-size:18px;margin-right:10px}
+#root,#name,#version{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+#root,#version{flex:1;color:#99a3b1;font:12px monospace}
+#watch{color:#75d4bc;font-size:12px}
+button,select,input{font:inherit;background:#25282c;border:1px solid #3d4147;border-radius:6px;padding:8px 12px;color:inherit;flex-shrink:0}
+button,select{cursor:pointer}
+button:hover:enabled{border-color:#c2a870;background:#393632}
+button.primary,#choose{background:#e6c87e;color:#151410;border-color:#e6c87e;font-weight:600}
+button.primary:hover:enabled,#choose:hover{background:#f3d999}
+button:disabled{opacity:.42;cursor:default}
+main{height:calc(100vh - 66px);display:grid;grid-template-columns:248px minmax(0,1fr)}
+nav{border-right:1px solid #303339;background:#191b1e;padding:16px 10px;overflow:auto}
+nav input{width:100%;background:#101215}
+#count{font-size:12px;color:#9fa4ac;margin:18px 10px 8px}
+#rows button{display:block;width:100%;border:1px solid transparent;text-align:left;padding:12px;background:none;margin-bottom:3px;overflow-wrap:anywhere}
+#rows button:hover{background:#24272a}
+#rows button[aria-current=true]{background:#302c24;border-color:#665737;color:#efcf86}
+#rows small{display:block;margin-top:6px;color:#9aa2ae;font:12px monospace}
+#rows .invalid,#notice,#pairError{color:#ffa887}
+section{min-width:0;display:flex;flex-direction:column}
+#bar{min-height:60px;padding:12px 16px;flex-wrap:wrap}
+#name{max-width:38%}
+#notice{padding:9px 16px;background:#362920;overflow-wrap:anywhere}
+#stage{min-height:0;flex:1;display:grid;place-items:center;text-align:center;background:#101214}
+iframe{border:0;width:100%;height:100%;display:block}
+h2{font-size:19px;font-weight:600;overflow-wrap:anywhere}
+p{color:#afb8c4}
+dialog{width:360px;text-align:center;background:#1d2023;color:inherit;border:1px solid #414448;border-radius:8px;padding:24px}
+dialog::backdrop{background:#0009}
+dialog img{display:block;margin:20px auto 8px}
+dialog button{margin:4px}

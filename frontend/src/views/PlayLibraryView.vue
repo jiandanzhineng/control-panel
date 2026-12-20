@@ -7,6 +7,9 @@
         <p class="lib-subtitle">{{ t('plays.desc') }}</p>
       </div>
       <div class="lib-header__actions">
+        <el-button v-if="openLab && !remoteSession.isOperatorRemote.value" :icon="FolderOpened" @click="openLab">
+          {{ locale === 'zh' ? '本地开发' : 'Local lab' }}
+        </el-button>
         <div class="lib-contribute">
           <!-- 远程主控模式下 /browser 被锁，投稿页打不开，直接隐藏 -->
           <el-tooltip
@@ -218,7 +221,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ChatLineSquare, Close, Loading, MoreFilled, Operation, Reading, Refresh, Search, TopRight, Upload } from '@element-plus/icons-vue';
+import { ChatLineSquare, Close, FolderOpened, Loading, MoreFilled, Operation, Reading, Refresh, Search, TopRight, Upload } from '@element-plus/icons-vue';
 import { track } from '../analytics';
 import { trackPlayEnd } from '../playAnalytics';
 import { clearActivePlay, setActivePlay, useActivePlay } from '../composables/useActivePlay';
@@ -271,6 +274,7 @@ interface PluginCard {
 
 const router = useRouter();
 const { t, te, locale } = useI18n();
+const openLab = window.openGameLab;
 const { activePlay } = useActivePlay();
 const remoteSession = useRemoteSession();
 

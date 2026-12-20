@@ -1261,6 +1261,7 @@ app.whenReady().then(() => {
   registerPluginIpcHandlers();
   registerBrowserDeviceIpcHandlers();
   registerGameHostIpcHandlers();
+  require('./game-lab').register(() => mainWindow);
   registerLocalAppWindowHandlers();
   setupWebviewHandling();
   startBackendThenWindow();

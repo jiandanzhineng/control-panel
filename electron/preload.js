@@ -647,6 +647,7 @@ window.browserDeviceApi = {
 
 // GameHost 启动导航：主进程在 launch 时 send('game-host:navigate', { path })，
 // 前端（App.vue）监听后 router.push 到原生配置页。
+window.openGameLab = () => ipcRenderer.invoke('game-lab:open');
 window.gameHostNav = {
   onNavigate: (cb) => {
     const listener = (_event, data) => {

@@ -46,6 +46,7 @@ interface BleDisconnectResult {
 }
 
 interface Window {
+  openGameLab?: () => Promise<void>;
   windowApi?: {
     customTitleBar?: boolean;
     getSettings: () => Promise<WindowSettings>;
