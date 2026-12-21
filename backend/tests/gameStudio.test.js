@@ -60,7 +60,7 @@ test('free chat uses only the login token and preserves the encrypted personal c
   expect(completion).toHaveBeenCalledTimes(1);
   const [cfg, key] = completion.mock.calls[0];
   expect(cfg).toEqual(FREE_CONFIG);
-  expect(cfg.model).toBe('deepseek-v4-flash');
+  expect(cfg.model).toBe('deepseek-v4.1-flash');
   expect(endpoint(cfg.baseUrl)).toBe('https://mqtt.undersilicon.cn:8790/v1/game-studio/chat/completions');
   expect(key).toBe(token);
   await log.recent();

@@ -208,8 +208,8 @@ async function run(task: () => Promise<void>) {
 function providerDrafts() {
   return {
     free: { baseUrl: '', model: '' },
-    tako: { baseUrl: takoUrl, model: 'deepseek-v4-pro' },
-    deepseek: { baseUrl: deepseekUrl, model: 'deepseek-v4-flash' },
+    tako: { baseUrl: takoUrl, model: 'deepseek-v4.1-flash' },
+    deepseek: { baseUrl: deepseekUrl, model: 'deepseek-v4.1-flash' },
     custom: { baseUrl: '', model: '' },
   }
 }

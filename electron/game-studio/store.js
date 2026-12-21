@@ -6,7 +6,7 @@ const { buildPackage, newGameId, GAME_ID } = require('./package');
 const { createClient } = require('./publish');
 
 const projectId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
-const FREE_CONFIG = { baseUrl: 'https://mqtt.undersilicon.cn:8790/v1/game-studio', model: 'deepseek-v4-flash', free: true };
+const FREE_CONFIG = { baseUrl: 'https://mqtt.undersilicon.cn:8790/v1/game-studio', model: 'deepseek-v4.1-flash', free: true };
 const freeErrors = {
   AUTH_REQUIRED: '未登录或登录已失效，请重新登录',
   FREE_QUOTA: '免费额度已用完，请在「模型设置」中配置自己的 API 继续使用。',
