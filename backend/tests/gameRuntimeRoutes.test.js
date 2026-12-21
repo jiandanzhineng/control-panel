@@ -3,6 +3,7 @@ const request = require('supertest');
 
 jest.mock('../services/bridgeService', () => ({
   exitCurrent: jest.fn(() => ({ ok: true })),
+  getActiveSessions: jest.fn(() => []),
 }));
 jest.mock('../services/localAppProcessService', () => ({
   stopAll: jest.fn(async () => ({ ok: true })),
@@ -18,6 +19,7 @@ jest.mock('../game-runtime/gameHostService', () => ({
   })),
   stop: jest.fn(() => ({ running: false })),
   getStatus: jest.fn(() => ({
+    active: true,
     running: true,
     runtimeMode: 'host',
     gameId: 'surge-edging',
@@ -33,6 +35,7 @@ function app() {
   const server = express();
   server.use(express.json());
   server.use('/api/games', gamesRouter);
+  server.use('/api/game-runtime', require('../routes/gameRuntime'));
   return server;
 }
 
@@ -64,6 +67,12 @@ describe('host game routes', () => {
     expect(res.body.running).toBe(true);
     expect(res.body.runtimeMode).toBe('host');
     expect(res.body.snapshot.phase).toBe('INITIAL_CALM');
+  });
+
+  test('games status exposes session ownership independently of the core timer', async () => {
+    gameHost.getStatus.mockReturnValueOnce({ active: true, sessionId: 'ready', running: false, runtimeMode: 'host' });
+    const res = await request(app()).get('/api/games/status').expect(200);
+    expect(res.body).toMatchObject({ active: true, running: false, sessionId: 'ready' });
   });
 
   test('surge-edging start is delegated to the host runtime', async () => {
@@ -98,5 +107,19 @@ describe('host game routes', () => {
     expect(res.status).toBe(200);
     expect(gameHost.stop).toHaveBeenCalled();
     expect(bridgeService.exitCurrent).toHaveBeenCalled();
+  });
+
+  test.each([
+    ['waiting for input', { active: true, sessionId: 'idle', running: false }, 'host-renderer', true],
+    ['already stopped', { active: false, running: false }, 'host-renderer', false],
+    ['page game', { active: true, sessionId: 'idle', running: false }, 'play', false],
+    ['browser', { active: true, sessionId: 'idle', running: false }, 'browser', false],
+    ['running', { active: true, sessionId: 'live', running: true }, 'play', true],
+  ])('runtime stop handles renderer ownership: %s', async (_, status, kind, release) => {
+    bridgeService.exitCurrent.mockClear();
+    bridgeService.getActiveSessions.mockReturnValue([{ kind }]);
+    gameHost.getStatus.mockReturnValueOnce(status);
+    await request(app()).post('/api/game-runtime/stop').send({ reason: 'user_stop' }).expect(200);
+    expect(bridgeService.exitCurrent).toHaveBeenCalledTimes(release ? 1 : 0);
   });
 });

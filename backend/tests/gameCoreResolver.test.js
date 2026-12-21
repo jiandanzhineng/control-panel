@@ -123,24 +123,26 @@ afterAll(() => {
   cleanupTempDirs();
 });
 
-describe('内置核心兜底', () => {
-  test('surge-edging 返回可运行的内置核心', () => {
+describe('客户端不内置游戏核心', () => {
+  test('没有安装包时 surge-edging / pressure-edging-v2 都不是托管游戏', () => {
     const { resolver } = makeResolver();
-    const core = resolver.createCore('surge-edging');
-    expect(core.snapshot().gameId).toBe('surge-edging');
-    const result = core.step({ nowMs: 0, events: [] });
-    expect(typeof result).toBe('object');
-    expect(result.snapshot).toBeTruthy();
-    expect(Array.isArray(result.effects)).toBe(true);
+    for (const id of ['surge-edging', 'pressure-edging-v2']) {
+      expect(resolver.isHostGame(id)).toBe(false);
+      expect(() => resolver.createCore(id)).toThrow(expect.objectContaining({ code: 'GAME_NOT_HOSTED' }));
+    }
+    expect(resolver.listHostGames()).toEqual([]);
   });
 
-  test('pressure-edging-v2 返回可运行的内置核心', () => {
+  test('条目声明托管但包内没有托管清单时判为不兼容', () => {
+    const dir = makeTempDir();
+    writeFile(path.join(dir, 'index.html'), manifestScript(pkgManifest('old-split', '1.0.0')) +
+      '<script src="/bridge-api/game-runtime-bridge.js"></script>');
     const { resolver } = makeResolver();
-    const core = resolver.createCore('pressure-edging-v2', { params: {}, random: () => 0.5 });
-    expect(core.snapshot().gameId).toBe('pressure-edging-v2');
-    const result = core.step({ nowMs: 0, events: [] });
-    expect(result.snapshot).toBeTruthy();
-    expect(Array.isArray(result.effects)).toBe(true);
+    expect(() => resolver.assertCompatible({ id: 'old-split', version: '1.0.0', runtime: 'host' },
+      pkgManifest('old-split', '1.0.0'), dir)).toThrow(expect.objectContaining({ code: 'GAME_RUNTIME_INCOMPATIBLE' }));
+    // 页面游戏（含旧版拆分页）按页面运行，不再去找客户端内置核心
+    expect(() => resolver.assertCompatible({ id: 'surge-edging', version: '1.0.0' },
+      pkgManifest('surge-edging', '1.0.0'), dir)).not.toThrow();
   });
 
   test('未知 id 抛 GAME_NOT_HOSTED', () => {
@@ -190,28 +192,27 @@ describe('包内宿主核心', () => {
     expect(resolved.dir).toBe(path.join(gameRoot, 'local-pkg'));
   });
 
-  test('listHostGames 同时包含内置行与包行，包行 source 为 package', () => {
-    const { resolver } = makeResolver({ packages: [pkgGame()] });
+  test('listHostGames 只列出已安装的托管包，内置包 source 为 builtin、缓存包为 package', () => {
+    const local = pkgGame({ id: 'local-pkg', extra: { params: [{ key: 'duration', default: 5 }] } });
+    local.cached = false;
+    const { resolver } = makeResolver({ packages: [pkgGame(), local] });
     const rows = resolver.listHostGames();
-    const ids = rows.map((row) => row.id);
-    expect(ids).toEqual(expect.arrayContaining(['surge-edging', 'pressure-edging-v2', 'pkg-game']));
-    const builtin = rows.find((row) => row.id === 'surge-edging');
+    expect(rows.map((row) => row.id).sort()).toEqual(['local-pkg', 'pkg-game']);
+    const builtin = rows.find((row) => row.id === 'local-pkg');
     expect(builtin.source).toBe('builtin');
     expect(builtin.runtimeMode).toBe('host');
-    expect(Array.isArray(builtin.params)).toBe(true);
-    expect(builtin.params.length).toBeGreaterThan(0);
+    expect(builtin.params).toEqual([{ key: 'duration', default: 5 }]);
     const pkg = rows.find((row) => row.id === 'pkg-game');
     expect(pkg.source).toBe('package');
     expect(pkg.version).toBe('1.0.0');
   });
 
-  test('同 id 的包行覆盖内置行', () => {
-    const pkg = pkgGame({ id: 'surge-edging', version: '9.9.9' });
+  test('surge-edging 使用包内核心', () => {
+    const pkg = pkgGame({ id: 'surge-edging', version: '1.4.6' });
     const { resolver } = makeResolver({ packages: [pkg] });
-    const rows = resolver.listHostGames();
-    const row = rows.find((item) => item.id === 'surge-edging');
-    expect(row.source).toBe('package');
-    expect(row.version).toBe('9.9.9');
+    const row = resolver.listHostGames().find((item) => item.id === 'surge-edging');
+    expect(row).toMatchObject({ source: 'package', version: '1.4.6', runtimeMode: 'host' });
+    expect(resolver.createCore('surge-edging').snapshot().marker).toBe('pkg-core');
   });
 
   test('列表结果按 listTtlMs 缓存，避免热路径重复扫描', () => {
@@ -267,7 +268,7 @@ describe('包内核心损坏', () => {
     expect(error.message).toContain('必要方法');
   });
 
-  test('包内核心损坏时不混用同 id 内置核心', () => {
+  test('包内核心损坏时直接报错（没有可回退的内置核心）', () => {
     const pkg = pkgGame({ id: 'surge-edging', version: '1.4.1', core: MISSING_STEP_CORE });
     const { resolver } = makeResolver({ packages: [pkg] });
     expect(() => resolver.createCore('surge-edging')).toThrow(/缺少必要方法/);

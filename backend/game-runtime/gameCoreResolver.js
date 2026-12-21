@@ -4,8 +4,6 @@ const Module = require('module');
 const { Script } = require('vm');
 const gameService = require('../services/gameService');
 const gameCacheService = require('../services/gameCacheService');
-const surgeCore = require('./cores/surge-edging-core');
-const pressureV2Core = require('./cores/pressure-edging-v2-core');
 
 const DEFAULT_CORE_FILE = 'game-core.js';
 const DEFAULT_LIST_TTL_MS = 5000;
@@ -14,15 +12,7 @@ const GAMES_PREFIX = '/games/';
 // 拆分游戏的宿主核心必须实现的接口，与 gameHostService 的调用面保持一致
 const CORE_METHODS = ['start', 'step', 'snapshot', 'pause', 'resume', 'stop', 'setParams', 'action'];
 
-// 仅配套的内置页面可以使用旧式独立核心；网站升级包不能静默借用旧核心。
-const BUILTIN_CORES = {
-  [surgeCore.GAME_ID]: surgeCore.SurgeEdgingCore,
-  [pressureV2Core.GAME_ID]: pressureV2Core.PressureEdgingV2Core,
-};
-const BUILTIN_MANIFESTS = [
-  require('./cores/surge-edging-manifest'),
-  require('./cores/pressure-edging-v2-manifest'),
-];
+const RUNTIME_BRIDGE = /<script\b[^>]*\bsrc\s*=\s*["']\/bridge-api\/game-runtime-bridge\.js(?:\?[^"']*)?["']/i;
 
 function coreError(code, message) {
   const error = new Error(message);
@@ -76,14 +66,6 @@ class GameCoreResolver {
     const cached = this.listCache;
     if (cached && nowMs - cached.atMs < this.listTtlMs) return cached.rows;
     const byId = new Map();
-    for (const manifest of BUILTIN_MANIFESTS) {
-      const row = this._rowFromManifest(manifest, 'builtin', '');
-      if (row) {
-        const game = this.getGameById(row.id);
-        if (!game?.cached && game?.release) row.release = game.release;
-        if (!game?.cached) byId.set(row.id, row);
-      }
-    }
     for (const row of this._scanPackageRows()) byId.set(row.id, row);
     const rows = Array.from(byId.values());
     this.listCache = { atMs: nowMs, rows };
@@ -126,7 +108,8 @@ class GameCoreResolver {
         continue;
       }
       if (!pkg) continue;
-      const row = this._rowFromManifest(pkg.manifest, 'package', game.folder || '');
+      // 来源跟随包位置：随客户端内置的包是 builtin，前端远程身份比对依赖它
+      const row = this._rowFromManifest(pkg.manifest, pkg.source, game.folder || '');
       if (row) rows.push({ ...row, ...(game.release && { release: game.release }),
         ...(game.release?.packageSha256 && { packageSha256: game.release.packageSha256 }) });
     }
@@ -136,7 +119,6 @@ class GameCoreResolver {
   isHostGame(gameId, game) {
     const id = String(gameId == null ? '' : gameId).trim();
     if (!id) return false;
-    if (Object.hasOwn(BUILTIN_CORES, id) && !game?.cached) return true;
     try {
       return game ? game.runtime === 'host' : !!this.resolveGamePackage(id);
     } catch (error) {
@@ -151,14 +133,14 @@ class GameCoreResolver {
     };
     if (!manifest || manifest.id !== game.id || manifest.version !== game.version) invalid();
     if (manifest.runtime !== 'host') {
-      if (Object.hasOwn(BUILTIN_CORES, game.id) || game.runtime === 'host') invalid();
+      // 客户端不再内置任何游戏核心：未声明 runtime:host 的包只能按页面游戏运行。
+      if (game.runtime === 'host') invalid();
       return;
     }
     const dir = stagedDir || this._packageDir(game);
-    const html = this.readFile(path.join(dir, 'index.html'), 'utf8');
+    const html = String(this.readFile(path.join(dir, 'index.html'), 'utf8'));
     const corePath = this._corePath(dir, manifest.core);
-    if (!/<script\b[^>]*\bsrc\s*=\s*["']\/bridge-api\/game-runtime-bridge\.js(?:\?[^"']*)?["']/i.test(html)
-        || !this.existsSync(corePath)) invalid();
+    if (!RUNTIME_BRIDGE.test(html) || !this.existsSync(corePath)) invalid();
     if (stagedDir) {
       // Parse, don't execute a downloaded module during install. A malformed core cannot replace
       // the working selection merely because its hash and file path are valid.
@@ -280,7 +262,6 @@ class GameCoreResolver {
         throw coreError('GAME_CORE_INVALID', `游戏包核心不可用：${error?.message || error}`);
       }
     }
-    if (Object.hasOwn(BUILTIN_CORES, id) && !game?.cached) return new BUILTIN_CORES[id]({ params, random });
     throw coreError('GAME_NOT_HOSTED', `该游戏尚未接入 HostRuntime：${id}`);
   }
 

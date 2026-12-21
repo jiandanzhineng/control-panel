@@ -587,7 +587,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { trackPlayStart } from '../playAnalytics';
 import { mappedDeviceCount, mappedDeviceMacs, mappedDeviceTypes, mappedRoles } from '../playSession';
 import { setActivePlay } from '../composables/useActivePlay';
-import { isHostRuntime, requestGameStart } from '../play/launchGame';
+import { gameLaunchWarning, isHostRuntime, requestGameStart } from '../play/launchGame';
 import { gameMetadataUrl, needsGamePreparation, releaseError, type GameMetadata, type GameRelease } from '../play/gameRelease';
 import { assertLocalRelease, getGameSelection, isSkippedRelease, OFFICIAL_REGISTRY, parseRelease, pinnedGameUrl, releaseKey, skipRelease, type CatalogGame, type GameSelection, type ReleaseIdentity } from '../play/gameCatalog';
 import { chooseGameRelease } from '../composables/chooseGameRelease';
@@ -608,6 +608,7 @@ import { friendlyMessage } from '../api/errorMessage';
 import { getModels, type ModelEntry } from '../api/models';
 import { needsFrontendOccupy } from '../remote/remotePlay';
 import { decideRemoteHostLaunch, matchesRemoteRelease, remoteStartFields, type RemoteHostLaunchDecision, type RemoteRelease } from '../remote/remoteHostLaunch';
+import { activeRemoteGameSessionId } from '../remote/remoteHostRun';
 import { getRemoteGameStatus, sendRemoteGameCommand } from '../api/remoteGame';
 import { listHostGames } from '../api/gameRuntime';
 import { currentLocale } from '../i18n';
@@ -1550,18 +1551,24 @@ async function resetToDefault() {
 }
 
 /** 进入外部载体（插件 / 外部游戏）的统一确认框，文案按 type 微调 */
-function carrierConfirmConfig(externalUrl: string, homeUrl: string): { title: string; message: string } {
+function carrierConfirmConfig(meta: PlayDetail): { title: string; message: string } | null {
   if (carrierType.value === 'plugin') {
     return {
       title: t('playConfig.pluginConfirmTitle'),
-      message: t('playConfig.pluginConfirm', { site: homeUrl ? `（${homeUrl}）` : '' }),
+      message: t('playConfig.pluginConfirm', { site: meta.homeUrl ? `（${meta.homeUrl}）` : '' }),
+    };
+  }
+  const warning = gameLaunchWarning(meta);
+  if (!warning) return null;
+  if (warning === 'package') {
+    return {
+      title: t('playConfig.externalPackageTitle'),
+      message: t('playConfig.externalPackageConfirm', { name: title.value, source: meta.release?.registrySource || meta.externalUrl || '' }),
     };
   }
   return {
     title: t('playConfig.externalConfirmTitle'),
-    message: externalUrl
-      ? t('playConfig.externalConfirm', { url: externalUrl })
-      : t('playConfig.externalPackageConfirm', { name: title.value }),
+    message: t('playConfig.externalConfirm', { url: meta.externalUrl }),
   };
 }
 
@@ -1607,8 +1614,8 @@ const remoteHostDecision = ref<RemoteHostLaunchDecision>('local');
 
 // 主控端远程模式下，分离式游戏的逻辑在被控端跑（§4.5）：被控端托管列表里有它且版本一致
 // → 'remote'；被控端没有或版本不一致 → 明确报错，不静默退回本机跑（与手机端一致）。
-async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string; remoteRunning: boolean; remoteRow?: RemoteRelease }> {
-  const none = { decision: 'local' as RemoteHostLaunchDecision, localVersion: '', remoteVersion: '', remoteRunning: false };
+async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string; remoteSessionId: string | null; remoteRow?: RemoteRelease }> {
+  const none = { decision: 'local' as RemoteHostLaunchDecision, localVersion: '', remoteVersion: '', remoteSessionId: null };
   if (!remoteSession.isOperatorRemote.value || carrierType.value !== 'game') return none;
   // 本机清单取不到时宁可报错，不能当成「不是分离式」去本机跑
   const localHost = await listHostGames();
@@ -1631,7 +1638,7 @@ async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunch
   const remoteRow = remoteGames.find((game) => game.id === launchId.value && game.runtimeMode === 'host');
   const remoteVersion = String(remoteRow?.version || remoteRow?.release?.version || '');
   const confirmed = decision !== 'remote' || (!!pinned && !!remoteRow && matchesRemoteRelease(pinned, remoteRow));
-  return { decision: confirmed ? decision : 'version_mismatch', localVersion, remoteVersion, remoteRow, remoteRunning: !!status?.snapshot?.running };
+  return { decision: confirmed ? decision : 'version_mismatch', localVersion, remoteVersion, remoteRow, remoteSessionId: activeRemoteGameSessionId(status) };
 }
 
 function remoteHostBlockedError(result: { decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string }): Error {
@@ -1712,14 +1719,11 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
   }
 
   const id = launchId.value;
-  const registryGame = carrierType.value === 'game' && meta.release?.kind === 'cache';
   const externalUrl = meta.externalUrl || '';
   startBusy.value = true;
   try {
-    if (carrierType.value === 'plugin' || externalUrl || registryGame) {
-      const cfg = carrierConfirmConfig(externalUrl, meta.homeUrl || '');
-      if (!(await openCarrierConfirm(cfg)) || play.value !== meta) return;
-    }
+    const cfg = carrierConfirmConfig(meta);
+    if (cfg && (!(await openCarrierConfirm(cfg)) || play.value !== meta)) return;
     saveConfig();
     // 启动参数：hidden 参数一律用 manifest 默认值，忽略本地保存的旧值。
     const snapshot = () => JSON.stringify({ mapping: deviceMapping, values: withHiddenDefaults(meta.params, parameters) });
@@ -1764,7 +1768,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
         return;
       }
       // 被控端还在跑上一局分离式游戏：先停掉，避免两局同时驱动同一批设备
-      if (remoteHost.remoteRunning) await sendRemoteGameCommand('game.stop', {}).catch(() => {});
+      if (remoteHost.remoteSessionId) await sendRemoteGameCommand('game.stop', { gameSessionId: remoteHost.remoteSessionId }).catch(() => {});
       if (play.value !== meta) return;
       checkConfig();
       const started = await requestGameStart(

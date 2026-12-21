@@ -178,6 +178,8 @@ function init(server) {
           replaceActiveSession();
         }
         session = new GameSession(ws, {
+          kind: msg.hostRenderer === true && !config.gameToken && !Object.keys(config.deviceMap).length
+            ? 'host-renderer' : 'play',
           deviceMap: config.deviceMap,
           params: config.params,
           gameToken: config.gameToken,
@@ -348,7 +350,7 @@ function handleMessage(session, msg) {
 
       case 'speechCommandsStatus': {
         const reason = remoteSpeechReason();
-        const supported = resolveSessionGameId(session) === 'vocab-game';
+        const supported = sessionAllowsSpeechCommands(session);
         session.send({ id, result: {
           ready: supported && !reason, mode: 'kws', model: VOCAB_KWS_MODEL,
           ...(reason ? { reason: 'REMOTE_LOCKED' } : {}),
@@ -357,7 +359,7 @@ function handleMessage(session, msg) {
       }
 
       case 'speechCommandsStart': {
-        if (remoteSpeechReason() || resolveSessionGameId(session) !== 'vocab-game') {
+        if (remoteSpeechReason() || !sessionAllowsSpeechCommands(session)) {
           session.send({ id, error: '当前游戏不可使用本机口令', code: 'NO_KWS' });
           break;
         }
@@ -1090,6 +1092,16 @@ function emitSystemLog(session, level, message, meta) {
 // 令牌由 /api/games/:id/start 按游戏签发，bridge init 回传；页面传来的 gameId 不参与。
 function resolveSessionGameId(session) {
   return gameLaunchTokenService.resolve(session.gameToken);
+}
+
+// 本机离线口令（KWS）按启动时那一版清单 permissions 含 speech-commands 开放（权限随令牌签发）；
+// 背单词旧包未声明该权限，按 ID 保留兼容。
+const LEGACY_SPEECH_COMMAND_GAMES = new Set(['vocab-game']);
+
+function sessionAllowsSpeechCommands(session) {
+  const entry = gameLaunchTokenService.resolveEntry(session.gameToken);
+  if (!entry) return false;
+  return entry.speechCommands === true || LEGACY_SPEECH_COMMAND_GAMES.has(entry.gameId);
 }
 
 // 409 冲突时把云端当前内容带回页面（err.remote），其余只回错误码。

@@ -406,7 +406,7 @@ describe('remote game service', () => {
     expect(host.stop).toHaveBeenCalled();
   });
 
-  test('remote device commands use device service and protect mapped running devices', async () => {
+  test.each([true, false])('remote device commands protect devices mapped to a session (running=%s)', async (running) => {
     const { host, owner, operator } = pair();
     const device = {
       id: 'dev-1', name: '刺激器', type: 'TD01', connected: true,
@@ -432,6 +432,7 @@ describe('remote game service', () => {
       type: 'game.start',
       payload: { gameId: 'surge-edging', deviceMap: { sensor: ['dev-1'] } },
     });
+    host.status.running = host.status.snapshot.running = running;
     expect(await operator.command({
       type: 'devices.invoke',
       payload: { deviceId: 'dev-1', capability: 'strength', action: 'set', input: { value: 30 } },
@@ -1267,7 +1268,7 @@ describe('remote game service', () => {
     await owner.stop();
   });
 
-  test('emergencyStop stops operator outputs and a remote game but keeps the session', async () => {
+  test.each([true, false])('emergencyStop stops operator outputs and a remote game but keeps the room (running=%s)', async (running) => {
     const { host, owner, operator } = pair();
     const device = {
       id: 'dev-1', name: '刺激器', type: 'TD01', connected: true,
@@ -1284,8 +1285,7 @@ describe('remote game service', () => {
     await owner.authorize();
     await flush();
     await operator.command({ type: 'game.start', payload: { gameId: 'surge-edging', deviceMap: {} } });
-    // 测试用的假 host 不记录来源，这里按真实 gameHostService 的语义补上
-    host.status.source = 'remote';
+    host.status.running = host.status.snapshot.running = running;
     await operator.command({
       type: 'devices.invoke',
       payload: { deviceId: 'dev-1', capability: 'strength', action: 'set', input: { value: 30 } },
@@ -1379,14 +1379,14 @@ describe('remote game play occupancy', () => {
     await owner.stop();
   });
 
-  test('occupy is rejected while the host runs a local play (HOST_PLAY_ACTIVE)', async () => {
+  test.each([true, false])('a local host session blocks remote occupancy (running=%s)', async (running) => {
     const { host, owner, operator } = pair();
     await owner.create({ token: 'owner' });
     await operator.join({ token: 'operator', joinCode: 'JOIN123' });
     await owner.authorize();
     await flush();
     // 被控端本机（HostRuntime，source 缺省 local）在跑：主控端启动必须被拒
-    host.status = { active: true, running: true, source: 'local', snapshot: { running: true } };
+    host.status = { active: true, running, source: 'local', snapshot: { running } };
 
     const denied = await operator.command({ type: 'play.occupy', payload: { gameId: 'surge-edging' } });
     expect(denied).toMatchObject({ ok: false, code: 'HOST_PLAY_ACTIVE' });

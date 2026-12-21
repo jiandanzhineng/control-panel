@@ -114,7 +114,9 @@ async function startGame({
   // 页面游戏云存档的 gameId 由宿主持有：签发一次启动令牌，前端拼进 iframe URL。
   // 只给已登记的游戏签令牌（未登记的外部页面不带云存档身份），与原路由一致。
   // 联机房间身份按实际启动的版本写进令牌：gameId/gameVersion 由宿主定，页面不能指定。
-  const gameToken = gameLaunchTokenService.issue(game?.id, { agentClientId, room: roomGameTrust.describe(game) });
+  // 本机离线口令权限也按实际启动的这一版清单写进令牌，换版本不会沿用另一版的权限。
+  const speechCommands = Array.isArray(game?.permissions) && game.permissions.includes('speech-commands');
+  const gameToken = gameLaunchTokenService.issue(game?.id, { agentClientId, room: roomGameTrust.describe(game), speechCommands });
   return {
     ok: true,
     version: game?.version,

@@ -17,7 +17,7 @@ function prune(now = Date.now()) {
 
 /** 按游戏 id 签发一次令牌；id 不合法（如外部游戏的稳定 id）返回 null。 */
 // room：联机房间身份 { gameId, gameVersion, gamePath }，仅受信且声明 room 权限的游戏有（见 roomGameTrust）。
-function issue(gameId, { agentClientId = null, room = null } = {}) {
+function issue(gameId, { agentClientId = null, room = null, speechCommands = false } = {}) {
   const id = typeof gameId === 'string' ? gameId : '';
   if (!GAME_ID_RE.test(id)) return null;
   const token = crypto.randomBytes(24).toString('base64url');
@@ -27,6 +27,7 @@ function issue(gameId, { agentClientId = null, room = null } = {}) {
     gameId: id,
     agentClientId: typeof agentClientId === 'string' && agentClientId ? agentClientId : null,
     room: room && room.gameId === id ? { ...room } : null,
+    speechCommands: speechCommands === true,
     expiresAt: now + TOKEN_TTL_MS,
   });
   return token;

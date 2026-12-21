@@ -476,7 +476,7 @@ const loadRegistry = refreshCatalog;
 async function loadStatus() {
   try {
     const status = await fetch('/api/games/status').then((r) => r.json());
-    if (status?.running && status.runtimeMode === 'host') {
+    if (status?.active && status.runtimeMode === 'host') {
       setActivePlay({
         carrierType: 'game',
         id: status.gameId,

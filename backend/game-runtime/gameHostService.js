@@ -1,6 +1,6 @@
 const { randomUUID } = require('crypto');
 // 已接入 HostRuntime 的游戏与它们的 core 都来自统一解析器：
-// 游戏包里的 game-core.js 优先，内置 cores/ 兜底（见 docs/architecture/split-game-contract.md）
+// 游戏包必须自带 game-core.js（manifest runtime:"host"），客户端不再内置任何游戏核心（见 docs/architecture/split-game-contract.md）
 const coreResolver = require('./gameCoreResolver');
 const { GameCoreRuntime } = require('./gameCoreRuntime');
 const { GameStateStream } = require('./gameStateStream');
@@ -204,7 +204,8 @@ class GameHostService {
     }
     const snapshot = session.runtime.snapshot();
     return {
-      active: !!snapshot.running,
+      // 会话从初始化起就占用映射设备；核心可能等画面里的开始动作才计时。
+      active: true,
       running: !!snapshot.running,
       runtimeMode: 'host',
       sessionId: session.sessionId,
@@ -326,8 +327,9 @@ class GameHostService {
     if (!hasStopAll) this._resetMappedDevices(session, reason);
     this._clearRemoteWatchdog(session);
     this._clearTick(session);
+    // 远程端只收到快照和本局 ID；核心未提供 ended 时也不能把停局帧当成待命帧。
     this.endedSnapshot = { ...snapshotForRelease(result.snapshot || session.runtime.snapshot(), session.release),
-      gameSessionId: session.sessionId };
+      gameSessionId: session.sessionId, ended: true };
     this.session = null;
     this._notify();
     // 结束快照不能等窗口合并：直接发一次全量，订阅者立刻看到 ended

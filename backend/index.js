@@ -83,7 +83,10 @@ app.use('/api', browserApiCors);
 app.use('/v1', require('./routes/voiceCompletions'));
 app.use(express.json());
 
+const activeResponses = new Set();
 app.use((req, res, next) => {
+  activeResponses.add(res);
+  res.once('close', () => activeResponses.delete(res));
   const start = Date.now();
   res.on('finish', () => {
     const ms = Date.now() - start;
@@ -180,6 +183,13 @@ function closeHttpServer() {
       if (error) reject(error);
       else resolve();
     });
+    // Electron 退出时窗口还在订阅 SSE。只结束这些长响应，普通请求仍由 server.close 等待完成。
+    for (const res of activeResponses) {
+      if (res.headersSent && !res.writableEnded && /^text\/event-stream(?:;|$)/i.test(res.getHeader('content-type'))) {
+        // close() 首次清理空闲连接时 SSE 尚未结束，写完后再清理一次，避免窗口继续复用。
+        res.end(() => server.closeIdleConnections());
+      }
+    }
   });
 }
 
@@ -242,9 +252,6 @@ app.use('/bridge-api', requireInternalBridgeAccess, express.static(path.join(__d
 app.use('/games/proxy', require('./routes/gameProxy'));
 app.use('/games/cache', express.static(gameCacheService.getCacheRoot()));
 app.use('/games', express.static(gameService.getGameRoot()));
-if (!process.env.BACKEND_GAMES_DIR) {
-  app.use('/games/surge-edging', express.static(gameService.bundledRenderer));
-}
 
 // Routes
 // 主控端远程模式过滤：设备接口只返回本会话投影来的设备、本机专属接口 423（不在远程模式时直接放行）

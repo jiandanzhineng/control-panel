@@ -1,6 +1,7 @@
 // 画面流（SSE）的帧格式与状态文档形状：两端的进流首帧都必须是「本地 rev + 实时状态」，
 // 之后每条 patch 都能 apply 到上一帧的 state 上，且结果与 getStatus() 同形。
 // 这里直接调服务的 subscribeState / getStateEvent（路由只是把它们转成 SSE 文本）。
+require('./helpers/hostFixtureEnv').useHostFixtureGames();
 const { EventEmitter } = require('events');
 const { RemoteGameService } = require('../services/remoteGameService');
 const { GameHostService } = require('../game-runtime/gameHostService');
@@ -104,7 +105,7 @@ function fakeClock() {
 }
 
 const flush = async () => { for (let i = 0; i < 40; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
-const GAMES = [{ id: 'surge-edging', runtimeMode: 'host', devices: [] }];
+const GAMES = [{ id: 'host-fixture', runtimeMode: 'host', devices: [] }];
 
 function makePair() {
   const broker = new FakeBroker();
@@ -142,7 +143,7 @@ describe('画面流状态文档形状', () => {
     const frames = [{ type: 'snapshot', ...owner.getStateEvent() }];
     owner.subscribeState((event) => frames.push(event));
 
-    await operator.command({ type: 'game.start', payload: { gameId: 'surge-edging', deviceMap: {} } });
+    await operator.command({ type: 'game.start', payload: { gameId: 'host-fixture', deviceMap: {} } });
     await flush();
     clock.fire(50); // 合并窗口到点
     host.status = { ...host.status, snapshot: { ...host.status.snapshot, currentPressure: 9 } };
@@ -193,7 +194,7 @@ describe('画面流状态文档形状', () => {
     const frames = [{ type: 'snapshot', ...operator.getStateEvent() }];
     operator.subscribeState((event) => frames.push(event));
 
-    await operator.command({ type: 'game.start', payload: { gameId: 'surge-edging', deviceMap: {} } });
+    await operator.command({ type: 'game.start', payload: { gameId: 'host-fixture', deviceMap: {} } });
     await flush();
     clock.fire(50);
 
@@ -232,7 +233,7 @@ describe('画面流状态文档形状', () => {
 
     const frames = [{ type: 'snapshot', ...host.getStateEvent() }];
     host.subscribeState((event) => frames.push(event));
-    host.start({ gameId: 'surge-edging', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
+    host.start({ gameId: 'host-fixture', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
     fire();
     devices.emit({ deviceId: 's1', changes: { pressure: { new: 12.4 } }, nextData: { pressure: 12.4 } });
     fire();

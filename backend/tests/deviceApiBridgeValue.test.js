@@ -22,6 +22,20 @@ function reply(ws, request, result) {
 }
 
 describe('browser DeviceAPI capability values', () => {
+  it.each([['?runtime=host', true], ['?runtime=remote', false], ['', false]])(
+    'identifies the local host renderer on init: %s', (search, hostRenderer) => {
+      const context = {
+        window: {}, document: { getElementById: () => null },
+        location: { protocol: 'http:', host: 'localhost:5278', search },
+        WebSocket: FakeWebSocket, URLSearchParams, Promise, Map, setTimeout: jest.fn(),
+      };
+      vm.runInNewContext(fs.readFileSync(bridgePath, 'utf8'), context);
+      const ws = FakeWebSocket.instances.pop();
+      ws.onopen();
+      expect(ws.sent[0]).toMatchObject({ action: 'init', hostRenderer });
+    },
+  );
+
   it('holds initial list and mapping reads until the bridge handshake completes', async () => {
     const context = {
       window: {}, document: { getElementById: () => null },

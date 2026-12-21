@@ -1,3 +1,5 @@
+> 2026-12-20：背单词游戏、词库与生成脚本 `tools/vocab-bank/` 已迁到游戏仓 `undersilicon-games`，本仓不再保留。下文路径相对游戏仓，仅作历史参考。
+
 # 背单词词库（ECDICT 生成）
 
 `backend/games/vocab-game/banks/` 下的 `gaokao.js` / `cet4.js` / `cet6.js` / `ielts.js` 由 `tools/vocab-bank/build_banks.py` 从 ECDICT 生成，勿手改。
