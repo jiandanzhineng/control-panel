@@ -25,6 +25,8 @@ type Submission struct {
 	ReleaseID   string `json:"releaseId,omitempty"`
 	// AuthorIsAdmin 记录投稿人身份，发布事务按它判断能否更新官方保留的 game_id。
 	AuthorIsAdmin bool `json:"authorIsAdmin,omitempty"`
+	// 仅社区代更保存暂存时的归属账号；署名不唯一，不能用来校验归属。
+	StagedOwnerID string `json:"-"`
 	// GameID / GameIDStatus 只在审核后台列表里填充，用于显示「新游戏 / 更新（原作者）/ ID 冲突」。
 	GameID       string `json:"gameId,omitempty"`
 	GameIDStatus string `json:"gameIdStatus,omitempty"`

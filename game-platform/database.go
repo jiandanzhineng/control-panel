@@ -69,6 +69,7 @@ func migrate(db *sql.DB) error {
 			reviewed_by TEXT REFERENCES identities(id),
 			release_id TEXT NOT NULL DEFAULT '',
 			author_is_admin INTEGER NOT NULL DEFAULT 0,
+			staged_owner_id TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`,
@@ -139,6 +140,15 @@ func migrate(db *sql.DB) error {
 		}
 	} else if err != nil {
 		return err
+	}
+	var hasStagedOwner int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('submissions') WHERE name = 'staged_owner_id'`).Scan(&hasStagedOwner); err != nil {
+		return err
+	}
+	if hasStagedOwner == 0 {
+		if _, err := db.Exec(`ALTER TABLE submissions ADD COLUMN staged_owner_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
 	}
 	return migratePhoneIdentities(db)
 }
@@ -251,7 +261,7 @@ func scanSubmission(scanner interface{ Scan(...any) error }) (Submission, error)
 	err := scanner.Scan(
 		&submission.ID, &submission.UserID, &submission.AuthorName, &submission.Title, &submission.Description,
 		&submission.Kind, &submission.GitURL, &submission.ZipKey, &submission.Status, &submission.ReviewNote,
-		&reviewedBy, &submission.ReleaseID, &submission.AuthorIsAdmin, &submission.CreatedAt, &submission.UpdatedAt,
+		&reviewedBy, &submission.ReleaseID, &submission.AuthorIsAdmin, &submission.StagedOwnerID, &submission.CreatedAt, &submission.UpdatedAt,
 	)
 	if err != nil {
 		return Submission{}, err
@@ -264,7 +274,7 @@ func scanSubmission(scanner interface{ Scan(...any) error }) (Submission, error)
 
 const submissionSelect = `SELECT s.id, s.author_id, s.author_name, s.title, s.description,
 	s.kind, s.git_url, s.zip_key, s.status, s.review_note,
-	COALESCE(reviewer.email, CASE WHEN reviewer.id = 'service:game-review' THEN reviewer.id ELSE '' END), s.release_id, s.author_is_admin, s.created_at, s.updated_at
+	COALESCE(reviewer.email, CASE WHEN reviewer.id = 'service:game-review' THEN reviewer.id ELSE '' END), s.release_id, s.author_is_admin, s.staged_owner_id, s.created_at, s.updated_at
 	FROM submissions s
 	LEFT JOIN identities reviewer ON reviewer.id = s.reviewed_by`
 
