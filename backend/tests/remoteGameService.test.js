@@ -1395,12 +1395,22 @@ describe('remote game play occupancy', () => {
     // 被控端本机 bridge（页面式玩法 / 插件）在跑时同样拒绝
     host.status = { active: false, running: false, snapshot: null };
     const bridgeService = require('../services/bridgeService');
-    const spy = jest.spyOn(bridgeService, 'getActiveSessions').mockReturnValue([{ id: 's1' }]);
+    const spy = jest.spyOn(bridgeService, 'getActiveSessions').mockReturnValue([{ id: 's1', kind: 'play' }]);
     try {
       const busy = await operator.command({ type: 'play.occupy', payload: { gameId: 'surge-edging' } });
       expect(busy).toMatchObject({ ok: false, code: 'HOST_PLAY_ACTIVE' });
     } finally {
       spy.mockRestore();
+    }
+
+    // 残留的 host-renderer 渲染桥不算本地玩法，不拦截下一局远控游戏
+    const rendererSpy = jest.spyOn(bridgeService, 'getActiveSessions').mockReturnValue([{ id: 'hr-1', kind: 'host-renderer' }]);
+    try {
+      expect(owner.hasLocalPlay()).toBe(false);
+      const started = await operator.command({ type: 'game.start', payload: { gameId: 'surge-edging', deviceMap: {} } });
+      expect(started).toMatchObject({ ok: true });
+    } finally {
+      rendererSpy.mockRestore();
     }
     await owner.stop();
   });

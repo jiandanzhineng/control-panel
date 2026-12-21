@@ -363,13 +363,15 @@ class RemoteGameService {
 
   /**
    * 被控端本地是否正在跑玩法（bridge 活跃 session 或本机来源的 HostRuntime）。
-   * 注意：只看「被控端本机」的载体；主控端起在跑的 HostRuntime（source=remote）不算。
+   * 注意：只看「被控端本机」的载体；主控端起在跑的 HostRuntime（source=remote）不算，
+   * HostRuntime 页面的渲染桥（kind=host-renderer）也不算独立本地玩法（宿主机状态已由上面判定）。
    */
   hasLocalPlay() {
     const status = this._hostStatus();
     if (status?.active && (status.source || 'local') === 'local') return true;
     try {
-      return (require('./bridgeService').getActiveSessions?.() || []).length > 0;
+      const sessions = require('./bridgeService').getActiveSessions?.() || [];
+      return sessions.some((session) => session?.kind !== 'host-renderer');
     } catch (_) {
       return false;
     }

@@ -228,6 +228,7 @@ import { track } from '../analytics';
 import { trackPlayEnd } from '../playAnalytics';
 import { clearActivePlay, setActivePlay, useActivePlay } from '../composables/useActivePlay';
 import { useRemoteSession } from '../composables/useRemoteSession';
+import { shouldRecordActiveHostPlay } from '../remote/remoteOwnerGame';
 import LocalAppCard from '../components/LocalAppCard.vue';
 import { currentLocale } from '../i18n';
 import { localizePlay } from '../i18n/play';
@@ -476,7 +477,8 @@ const loadRegistry = refreshCatalog;
 async function loadStatus() {
   try {
     const status = await fetch('/api/games/status').then((r) => r.json());
-    if (status?.active && status.runtimeMode === 'host') {
+    // 仅在被控端远程会话 live 时忽略 source === 'remote'；会话结束后托管局若仍在跑，保留 /plays 停止入口
+    if (shouldRecordActiveHostPlay(status, remoteSession.ui.value)) {
       setActivePlay({
         carrierType: 'game',
         id: status.gameId,
@@ -720,6 +722,12 @@ watch(locale, () => {
   void loadAll();
 });
 watch(changed, () => { void loadLocalGames(); });
+watch(
+  () => remoteSession.ui.value.isOwner && remoteSession.ui.value.live,
+  (liveOwner, prevLiveOwner) => {
+    if (prevLiveOwner && !liveOwner) void loadStatus();
+  },
+);
 onMounted(loadAll);
 </script>
 

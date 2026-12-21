@@ -1329,6 +1329,7 @@ const en = {
     goLogin: 'Sign in',
     entryDesc: 'Share this client for remote control, or enter a room code to control another one.',
     entryOpen: 'Open remote session',
+    viewGame: 'View screen',
     bar: {
       operator: 'Controlling {name}\'s client',
       operatorPending: 'Waiting for {name} to allow control…',

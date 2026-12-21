@@ -1329,6 +1329,7 @@ const zh = {
     goLogin: '去登录',
     entryDesc: '开启远程让别人控制本机，或输入房间码控制别人的客户端。',
     entryOpen: '打开远程连接',
+    viewGame: '查看画面',
     bar: {
       operator: '正在控制：{name} 的客户端',
       operatorPending: '等待 {name} 允许控制…',

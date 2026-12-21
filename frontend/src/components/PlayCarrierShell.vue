@@ -8,7 +8,7 @@
     页面持有 webview 引用、绑定 did-navigate 等事件，再通过 props(address/canBack/...) 回填状态，
     通过 emits(back/forward/reload/...) 接收按钮指令并调用载体方法。
   -->
-  <div class="play-carrier-shell" :class="{ 'is-overlay': isOverlay }">
+  <div class="play-carrier-shell" :class="{ 'is-overlay': isOverlay, 'has-remote-bar': isOverlay && hasRemoteBar }">
     <!-- iframe(游戏)：无工具栏，仅浮动停止按钮，保持与改造前一致的运行体验 -->
     <template v-if="mode === 'iframe'">
       <slot />
@@ -56,6 +56,8 @@
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { ArrowLeft, ArrowRight, Close, HomeFilled, Lock, Refresh, Warning } from '@element-plus/icons-vue';
+import { useRemoteSession } from '../composables/useRemoteSession';
+import { barVisible } from '../remote/remoteSessionState';
 
 const { t } = useI18n();
 const props = withDefaults(
@@ -94,6 +96,8 @@ const emit = defineEmits<{
 }>();
 
 const isOverlay = computed(() => props.mode === 'iframe' || props.mode === 'webview');
+const remoteSession = useRemoteSession();
+const hasRemoteBar = computed(() => barVisible(remoteSession.ui.value));
 const showStop = computed(() => props.mode !== 'browser' && props.stoppable);
 const isHttps = computed(() => String(props.address || '').startsWith('https:'));
 
@@ -127,6 +131,11 @@ function submitNavigate() {
   /* 让出顶部 40px 自绘标题栏：Windows 下它是唯一的窗口拖动区，且右上角有系统按钮 */
   top: 40px;
   z-index: 2000;
+}
+
+/* 远程会话条可见时再让出 36px，确保急停/踢出/操作记录等远程控制入口始终可见可点 */
+.play-carrier-shell.is-overlay.has-remote-bar {
+  top: 76px;
 }
 
 .toolbar {

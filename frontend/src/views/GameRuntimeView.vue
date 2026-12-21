@@ -88,6 +88,7 @@ const emit = defineEmits<{ params: [value: Record<string, unknown>] }>()
 const { t } = useI18n(); const route = useRoute(); const router = useRouter()
 const localSnapshot = ref<GameRuntimeSnapshot | null>(null)
 const localActive = ref(false)
+const attachedRemote = ref(false)
 const localConnection = ref<'live' | 'reconnecting' | 'idle'>('idle')
 const schema = ref<Array<Record<string, any>>>([])
 const draft = reactive<Record<string, any>>({})
@@ -111,6 +112,7 @@ const pageError = ref('')
 let stream: GameStateStreamHandle | null = null
 let stopWait: (() => void) | null = null
 let unmounted = false
+let finished = false
 let failures = 0
 let lastParams: Record<string, unknown> = {}
 let lastGameId = ''
@@ -159,12 +161,24 @@ async function ensurePagePath(gameId: string, sessionPath?: string, sessionRelea
 }
 
 function applyStatus(status: any) {
+  const wasRemote = attachedRemote.value
   localActive.value = !!status?.active
+  if (localActive.value) {
+    attachedRemote.value = status?.source === 'remote'
+    finished = false
+  }
   localSnapshot.value = restoreFromStatus(status) as GameRuntimeSnapshot | null
   localConnection.value = 'live'; failures = 0
   const gameId = status?.gameId || status?.snapshot?.gameId || ''
   if (gameId) void ensurePagePath(gameId, status?.gamePath, status?.release)
-  if (localActive.value && gameId) setActivePlay({ carrierType: 'game', id: gameId, title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
+  // 被控端 attach 远程局时不写本地 activePlay 恢复记录，避免下次启动误“继续上局”。
+  if (localActive.value && gameId && status?.source !== 'remote') {
+    setActivePlay({ carrierType: 'game', id: gameId, title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
+  }
+  if (wasRemote && !localActive.value && props.navigateOnEnd && props.source === 'local') {
+    attachedRemote.value = false
+    finish('ended', true)
+  }
 }
 
 // 兜底拉取：SSE 不可用时由状态流客户端调用；也用于「延迟启动」后的立即刷新
@@ -232,9 +246,12 @@ async function stop() {
   }
 }
 
-function finish(reason: string) {
-  if (!props.navigateOnEnd) return
-  clearActivePlay(); if (reason && route.name === 'game_runtime') router.push('/plays')
+function finish(reason: string, remoteOverride?: boolean) {
+  if (!props.navigateOnEnd || finished) return
+  finished = true
+  const isRemote = remoteOverride ?? attachedRemote.value
+  if (!isRemote) clearActivePlay()
+  if (reason && route.name === 'game_runtime') router.push(isRemote ? '/remote' : '/plays')
 }
 
 // 取消等待：与「停止」不同，这里只是不启动游戏，同样要关掉语音监听。

@@ -190,7 +190,7 @@ function init(server) {
         activeSession = session;
         pendingDisconnect = null;
         session.send({ id: msg.id, result: { sessionId: session.id, ready: true } });
-        notifyCarrierStart();
+        notifyCarrierStart(session);
         return;
       }
 
@@ -786,14 +786,15 @@ function buildReverseMap(deviceMap) {
 
 function replaceActiveSession() {
   if (!activeSession) return;
-  resetSessionDevices(activeSession);
+  const session = activeSession;
+  resetSessionDevices(session);
   try {
-    if (activeSession.ws && activeSession.ws.readyState === 1) {
-      activeSession.ws.close(4000, 'Replaced by a new play session');
+    if (session.ws && session.ws.readyState === 1) {
+      session.ws.close(4000, 'Replaced by a new play session');
     }
   } catch (_) {}
-  removeSession(activeSession);
-  notifyCarrierExit('replaced');
+  removeSession(session);
+  notifyCarrierExit('replaced', session);
 }
 
 function isSameSessionConfig(session, config) {
@@ -815,7 +816,7 @@ function resetActiveSession(reason) {
     }
   } catch (_) {}
   removeSession(session);
-  notifyCarrierExit(reason || 'exit');
+  notifyCarrierExit(reason || 'exit', session);
 }
 
 function scheduleGracefulClose(session) {
@@ -826,7 +827,7 @@ function scheduleGracefulClose(session) {
     if (!session.active) return;
     resetSessionDevices(session);
     removeSession(session);
-    notifyCarrierExit('grace-expired');
+    notifyCarrierExit('grace-expired', session);
   }, DISCONNECT_GRACE_MS);
 }
 
@@ -1147,18 +1148,21 @@ function transcribeForSession(msg) {
 
 // 本机（页面式游戏 / 插件）开始与退出玩法：广播给远程占用仲裁。
 // bridge 的 init 就是「本机开始一次玩法」；复位路径（显式退出 / 被顶替 / 宽限超时）即退出。
-function notifyCarrierStart() {
+// host-renderer 只是 HostRuntime 页面的渲染桥（本身不是独立本地玩法），由 gameHostService 负责广播载体事件。
+function notifyCarrierStart(session = activeSession) {
+  if (session?.kind === 'host-renderer') return;
   // iframe 游戏没有单独的 gameId 通道：启动时签发的令牌能反查游戏 id，
   // 让全局事件流（game.started）与远程占用仲裁拿到同一个 id。
-  const gameId = activeSession?.gameToken
-    ? (require('./gameLaunchTokenService').resolve(activeSession.gameToken) || null)
+  const gameId = session?.gameToken
+    ? (require('./gameLaunchTokenService').resolve(session.gameToken) || null)
     : null;
   playCarrierBus.emitPlayCarrierStart({ kind: 'bridge', gameId });
 }
 
-function notifyCarrierExit(reason) {
-  const gameId = activeSession?.gameToken
-    ? (require('./gameLaunchTokenService').resolve(activeSession.gameToken) || null)
+function notifyCarrierExit(reason, session = activeSession) {
+  if (session?.kind === 'host-renderer') return;
+  const gameId = session?.gameToken
+    ? (require('./gameLaunchTokenService').resolve(session.gameToken) || null)
     : null;
   playCarrierBus.emitPlayCarrierExit({ kind: 'bridge', reason, gameId });
 }
