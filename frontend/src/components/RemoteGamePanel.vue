@@ -1,5 +1,5 @@
 <template>
-  <section v-if="!running" class="remote-game" :class="{ standalone }">
+  <section v-if="!inGame" class="remote-game" :class="{ standalone }">
     <div v-if="!standalone" class="head">
       <div>
         <span class="eyebrow">CONTROL PANEL / REMOTE WORKSPACE</span>
@@ -11,9 +11,9 @@
     <el-alert v-if="error" type="error" :title="error" show-icon @close="error = ''" />
 
     <div v-if="status.active" class="remote-steps" aria-label="remote game steps">
-      <span class="step" :class="{ current: !status.authorized && !status.snapshot?.running }">1 · {{ t('remoteGame.roomStep') }}</span>
-      <span class="step" :class="{ current: status.authorized && !status.snapshot?.running }">2 · {{ t('remoteGame.authStep') }}</span>
-      <span class="step" :class="{ current: !!status.snapshot?.running }">3 · {{ t('remoteGame.gameStep') }}</span>
+      <span class="step" :class="{ current: !status.authorized }">1 · {{ t('remoteGame.roomStep') }}</span>
+      <span class="step" :class="{ current: status.authorized }">2 · {{ t('remoteGame.authStep') }}</span>
+      <span class="step">3 · {{ t('remoteGame.gameStep') }}</span>
     </div>
 
     <template v-if="!status.active">
@@ -60,7 +60,7 @@
         :authorized="!!status.authorized"
         :connected="status.connected !== false"
         :busy="busy"
-        :running="!!status.snapshot?.running"
+        :running="inGame"
         :members="memberRows"
         :authorized-user-id="status.role === 'owner' ? (status.operatorUserId || null) : null"
         @authorize="authorizeMember"
@@ -69,9 +69,9 @@
         @command="sendDeviceCommand"
       />
 
-      <template v-if="!status.snapshot?.running">
-        <el-alert v-if="!status.authorized" type="info" :closable="false" :title="t('gameRuntime.waitAuth')" show-icon />
-        <div v-if="status.authorized && !status.snapshot?.running" class="setup">
+      <el-alert v-if="!status.authorized" type="info" :closable="false" :title="t('gameRuntime.waitAuth')" show-icon />
+      <template v-else>
+        <div class="setup">
           <div class="setup-section">
             <h3>{{ t('remoteGame.games') }}</h3>
             <el-select v-model="gameId" :placeholder="t('remoteGame.games')" class="game-select">
@@ -130,7 +130,7 @@
             :authorized="!!status.authorized"
             :connected="status.connected !== false"
             :busy="busy"
-            :running="!!status.snapshot?.running"
+            :running="inGame"
             :members="memberRows"
             :authorized-user-id="status.role === 'owner' ? (status.operatorUserId || null) : null"
             @authorize="authorizeMember"
@@ -187,6 +187,7 @@ import { readRemoteGame } from '../play/gamePagePath'
 import { paramOrderViolated } from '../play/paramOrder'
 import { releaseKey } from '../play/gameCatalog'
 import { remoteReleaseKey, remoteStartFields, sessionRemoteRelease, type RemoteRelease } from '../remote/remoteHostLaunch'
+import { activeRemoteGameSessionId } from '../remote/remoteHostRun'
 import { friendlyMessage } from '../api/errorMessage'
 import { compatibleParameters } from '../play/compatibleParameters'
 import { createGameStateStream, type GameStateStreamHandle } from '../play/gameStateStreamClient'
@@ -250,14 +251,15 @@ const visibleParams = computed(() => (selectedGame.value?.params || []).filter((
   !param.device || (selectedGame.value?.devices || []).find((role) => role.id === param.device)?.required !== false
     || !!deviceMap[param.device]?.length
 )))
-// 运行中切到全屏运行层；控制端未授权时不给停止按钮（与原「停止游戏」按钮的禁用条件一致）
-const running = computed(() => !!(status.value.active && status.value.snapshot?.running))
+// 核心可能要等画面内点击开始；全屏层和工作区的 running 事件跟随整局，而非计时状态。
+const activeSessionId = computed(() => activeRemoteGameSessionId(status.value))
+const inGame = computed(() => !!activeSessionId.value)
 const leaveConfirming = ref(false)
 const canStop = computed(() => !(status.value.role === 'operator' && !status.value.authorized))
 const runningGameName = computed(() => String((status.value.snapshot as any)?.gameName || status.value.snapshot?.title
   || selectedGame.value?.title || status.value.snapshot?.gameId || gameId.value || ''))
 const stopping = ref(false)
-watch(running, (value) => {
+watch(inGame, (value) => {
   emit('running', value)
 }, { immediate: true })
 
@@ -275,7 +277,7 @@ async function confirmLeave() {
 }
 const controls = computed(() => controlsEnabled({
   authorized: !!status.value.authorized,
-  running: !!status.value.snapshot?.running,
+  running: inGame.value,
   paused: !!status.value.snapshot?.paused,
   connection: status.value.connected === false ? 'reconnecting' : 'live',
 }))
@@ -339,14 +341,17 @@ function configureGame(id: string) {
 }
 
 watch(selectedConfigKey, (key) => {
-  if (key !== configuredGameKey && !status.value.snapshot?.running) configureGame(gameId.value)
+  if (key !== configuredGameKey && !inGame.value) configureGame(gameId.value)
 })
 
 function applyStatus(next: any) {
   status.value = next || { active: false }
-  if (status.value.snapshot?.running && status.value.snapshot.gameId) gameId.value = status.value.snapshot.gameId
+  if (inGame.value) {
+    if (status.value.snapshot?.gameId) gameId.value = status.value.snapshot.gameId
+    return
+  }
   if (!hostGames.value.some((game) => game.id === gameId.value)) gameId.value = hostGames.value[0]?.id || ''
-  if (gameId.value && !status.value.snapshot?.running && configuredGameKey !== selectedConfigKey.value) configureGame(gameId.value)
+  if (gameId.value && configuredGameKey !== selectedConfigKey.value) configureGame(gameId.value)
 }
 
 // 状态来自 SSE（先全量后增量）；失败由流客户端自己回落轮询，这里只负责兜错
@@ -446,8 +451,8 @@ async function startGame() {
 
 async function saveParams(value: Record<string, unknown>) {
   try {
-    if (status.value.snapshot?.running) {
-      await sendRemoteGameCommand('game.setParams', { params: value, gameSessionId: status.value.gameSessionId || undefined })
+    if (activeSessionId.value) {
+      await sendRemoteGameCommand('game.setParams', { params: value, gameSessionId: activeSessionId.value })
     }
     Object.assign(params, value)
     error.value = ''
@@ -457,11 +462,11 @@ async function saveParams(value: Record<string, unknown>) {
 
 // 停止不受其它操作（授权、设备命令）的 busy 影响：按钮可点就必须真的发出停止
 async function stopRunningGame() {
-  if (stopping.value) return
+  if (stopping.value || !activeSessionId.value) return
   stopping.value = true
   try {
     if (status.value.role === 'owner') await stopGameRuntime('user_stop')
-    else await sendRemoteGameCommand('game.stop', { gameSessionId: status.value.gameSessionId || undefined, gameId: status.value.snapshot?.gameId || gameId.value || undefined, gameName: selectedGame.value?.title || undefined })
+    else await sendRemoteGameCommand('game.stop', { gameSessionId: activeSessionId.value, gameId: status.value.snapshot?.gameId || gameId.value || undefined, gameName: selectedGame.value?.title || undefined })
     error.value = ''
     await refresh()
   } catch (e: any) { error.value = e?.message || t('remoteGame.commandFailed') }
@@ -500,9 +505,9 @@ async function ensureOperatorPage(id: string, remote: RemoteRelease, target: str
 const operatorRelease = computed(() => sessionRemoteRelease(status.value.snapshot?.gameId || '', status.value))
 const operatorRenderKey = computed(() => operatorRelease.value
   ? JSON.stringify([status.value.gameSessionId, status.value.snapshot?.gameId, remoteReleaseKey(operatorRelease.value)]) : '')
-watch([() => status.value.role, () => status.value.snapshot?.gameId, () => status.value.snapshot?.running, operatorRenderKey], () => {
+watch([() => status.value.role, () => status.value.snapshot?.gameId, inGame, operatorRenderKey], () => {
   const id = status.value.snapshot?.gameId || ''
-  if (status.value.role !== 'operator' || !status.value.snapshot?.running || !id) {
+  if (status.value.role !== 'operator' || !inGame.value || !id) {
     operatorPagePath.value = ''
     runningParamsSchema.value = []
     resolvingPageFor = ''
@@ -589,8 +594,4 @@ onUnmounted(() => {
 .run-error { flex: 0 0 auto; width: auto; margin: 8px 12px 0; }
 .remote-run :deep(.runtime-view.embedded) { flex: 1; min-height: 0; height: auto; }
 .remote-run :deep(.runtime-view.embedded .frame-wrap) { flex: 1; min-height: 0; }
-/* 右下角浮动停止按钮会压住参数面板，留位置（同本地玩非 embedded 的做法） */
-.remote-run :deep(.runtime-view.embedded .params-panel) { max-height: 55%; overflow-y: auto; }
-.remote-run :deep(.runtime-view.embedded .params-panel summary) { flex-wrap: wrap; align-items: center; row-gap: 4px; padding-right: 152px; }
-.remote-run :deep(.runtime-view.embedded .params-panel .params-form) { padding-bottom: 64px; }
 </style>

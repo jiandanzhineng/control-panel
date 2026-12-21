@@ -176,8 +176,9 @@ onMounted(() => {
         reconnecting.value = frame === 'reconnecting'
         if (frame === 'ended') { leave(run); return }
         // 部分游戏从按键待命切入正式运行时会更新 startedAtMs，但会话 ID 不变。
-        if (frame === 'running') matchedStartMs = next?.snapshot?.startedAtMs || matchedStartMs
-        status.value = frame === 'running' ? next : null
+        const visible = frame === 'preparing' || frame === 'running'
+        if (visible) matchedStartMs = next?.snapshot?.startedAtMs || matchedStartMs
+        status.value = visible ? next : null
       },
       onConnection: (state) => {
         if (!isCurrent(run) || state !== 'reconnecting') return

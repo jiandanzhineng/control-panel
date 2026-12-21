@@ -76,6 +76,17 @@ describe('eventBus', () => {
     expect(eventBus.recent({ limit: 10 })).toHaveLength(1);
   });
 
+  it('publishes waiting sessions and ends, but not an idle host', () => {
+    let notify;
+    eventBus.attachGameHost({ subscribe(fn) { notify = fn; return () => {}; } });
+    notify({ active: false, running: false });
+    expect(eventBus.flushThrottled()).toHaveLength(0);
+    notify({ active: true, running: false, sessionId: 'a', gameId: 'g1' });
+    expect(eventBus.flushThrottled()).toMatchObject([{ type: 'game.state', active: true, running: false, sessionId: 'a' }]);
+    notify({ active: false, running: false, ended: true });
+    expect(eventBus.flushThrottled()).toMatchObject([{ type: 'game.state', active: false, ended: true }]);
+  });
+
   it('maps play carrier start/exit to game events', () => {
     eventBus.attachGameCarrier();
     playCarrierBus.emitPlayCarrierStart({ kind: 'host', gameId: 'g1', source: 'local' });

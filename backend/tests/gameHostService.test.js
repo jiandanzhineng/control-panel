@@ -99,6 +99,31 @@ const baseDevices = () => fakeDevices([
 ]);
 
 describe('game host runtime', () => {
+  test.each([false, true])('a waiting core holds its session until stop (start practice: %s)', (practice) => {
+    const { host } = createHost(baseDevices());
+    let running = false;
+    const snapshot = () => ({ gameId: 'host-fixture', running });
+    const core = {
+      snapshot,
+      start: () => ({ snapshot: snapshot() }),
+      action() { running = true; return { snapshot: snapshot() }; },
+      stop() { running = false; return { snapshot: snapshot() }; },
+    };
+    const create = jest.spyOn(coreResolver, 'createCore').mockReturnValueOnce(core);
+    try {
+      const { sessionId } = host.start({ gameId: 'host-fixture', source: 'remote' });
+      expect(host.getStatus()).toMatchObject({ sessionId, active: true, running: false, snapshot: { running: false } });
+      expect(host.getStateEvent().state).toMatchObject({ sessionId, active: true, running: false });
+      if (practice) expect(host.action('start')).toMatchObject({ sessionId, active: true, running: true });
+      host.stop();
+      expect(host.getStatus()).toMatchObject({
+        active: false, running: false, ended: true, snapshot: { gameSessionId: sessionId, ended: true },
+      });
+    } finally {
+      create.mockRestore();
+    }
+  });
+
   test.each([false, true])('early stop write failure keeps the deadline (remote=%s)', remoteOutput => {
     const devices = baseDevices();
     const { host, time } = createHost(devices);

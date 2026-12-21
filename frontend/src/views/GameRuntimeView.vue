@@ -1,5 +1,5 @@
 <template>
-  <PlayCarrierShell v-if="!embedded" mode="iframe" :stoppable="!!iframeSrc || waiting || !!(localSnapshot as any)?.running" :stopping="stopping" @stop="stop">
+  <PlayCarrierShell v-if="!embedded" mode="iframe" :stoppable="!!iframeSrc || waiting || localActive" :stopping="stopping" @stop="stop">
     <div class="runtime-view">
       <div v-if="connection === 'reconnecting'" class="connection-alert">
         <el-alert type="warning" :closable="false" :title="t('gameRuntime.reconnecting')" show-icon />
@@ -87,6 +87,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ params: [value: Record<string, unknown>] }>()
 const { t } = useI18n(); const route = useRoute(); const router = useRouter()
 const localSnapshot = ref<GameRuntimeSnapshot | null>(null)
+const localActive = ref(false)
 const localConnection = ref<'live' | 'reconnecting' | 'idle'>('idle')
 const schema = ref<Array<Record<string, any>>>([])
 const draft = reactive<Record<string, any>>({})
@@ -158,11 +159,12 @@ async function ensurePagePath(gameId: string, sessionPath?: string, sessionRelea
 }
 
 function applyStatus(status: any) {
+  localActive.value = !!status?.active
   localSnapshot.value = restoreFromStatus(status) as GameRuntimeSnapshot | null
   localConnection.value = 'live'; failures = 0
   const gameId = status?.gameId || status?.snapshot?.gameId || ''
   if (gameId) void ensurePagePath(gameId, status?.gamePath, status?.release)
-  if (status?.running && gameId) setActivePlay({ carrierType: 'game', id: gameId, title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
+  if (localActive.value && gameId) setActivePlay({ carrierType: 'game', id: gameId, title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
 }
 
 // 兜底拉取：SSE 不可用时由状态流客户端调用；也用于「延迟启动」后的立即刷新
@@ -322,8 +324,8 @@ onBeforeUnmount(() => { unmounted = true; stream?.stop(); stream = null; stopWai
 .params-panel { flex: 0 0 auto; background: #fff; border-top: 1px solid #e2e8f0; }
 .params-panel summary { display: flex; justify-content: space-between; gap: 12px; padding: 12px 20px; cursor: pointer; font-weight: 600; }
 .params-panel summary span { color: #64748b; font-size: .76rem; font-weight: 400; }
-/* The standalone carrier has a fixed Stop button in the lower right. */
-.runtime-view:not(.embedded) .params-panel summary { flex-wrap: wrap; align-items: center; row-gap: 4px; padding-right: 152px; }
-.params-panel :deep(.params-form) { padding: 0 20px 20px; }
-.runtime-view:not(.embedded) .params-panel :deep(.params-form) { padding-bottom: 64px; }
+/* 本机和远程运行层都要给右下角的浮动停止按钮留位置。 */
+.runtime-view.embedded .params-panel { max-height: 55%; overflow-y: auto; }
+.params-panel summary { flex-wrap: wrap; align-items: center; row-gap: 4px; padding-right: 152px; }
+.params-panel :deep(.params-form) { padding: 0 20px 64px; }
 </style>

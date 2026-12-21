@@ -608,6 +608,7 @@ import { friendlyMessage } from '../api/errorMessage';
 import { getModels, type ModelEntry } from '../api/models';
 import { needsFrontendOccupy } from '../remote/remotePlay';
 import { decideRemoteHostLaunch, matchesRemoteRelease, remoteStartFields, type RemoteHostLaunchDecision, type RemoteRelease } from '../remote/remoteHostLaunch';
+import { activeRemoteGameSessionId } from '../remote/remoteHostRun';
 import { getRemoteGameStatus, sendRemoteGameCommand } from '../api/remoteGame';
 import { listHostGames } from '../api/gameRuntime';
 import { currentLocale } from '../i18n';
@@ -1613,8 +1614,8 @@ const remoteHostDecision = ref<RemoteHostLaunchDecision>('local');
 
 // 主控端远程模式下，分离式游戏的逻辑在被控端跑（§4.5）：被控端托管列表里有它且版本一致
 // → 'remote'；被控端没有或版本不一致 → 明确报错，不静默退回本机跑（与手机端一致）。
-async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string; remoteRunning: boolean; remoteRow?: RemoteRelease }> {
-  const none = { decision: 'local' as RemoteHostLaunchDecision, localVersion: '', remoteVersion: '', remoteRunning: false };
+async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string; remoteSessionId: string | null; remoteRow?: RemoteRelease }> {
+  const none = { decision: 'local' as RemoteHostLaunchDecision, localVersion: '', remoteVersion: '', remoteSessionId: null };
   if (!remoteSession.isOperatorRemote.value || carrierType.value !== 'game') return none;
   // 本机清单取不到时宁可报错，不能当成「不是分离式」去本机跑
   const localHost = await listHostGames();
@@ -1637,7 +1638,7 @@ async function resolveRemoteHostDecision(): Promise<{ decision: RemoteHostLaunch
   const remoteRow = remoteGames.find((game) => game.id === launchId.value && game.runtimeMode === 'host');
   const remoteVersion = String(remoteRow?.version || remoteRow?.release?.version || '');
   const confirmed = decision !== 'remote' || (!!pinned && !!remoteRow && matchesRemoteRelease(pinned, remoteRow));
-  return { decision: confirmed ? decision : 'version_mismatch', localVersion, remoteVersion, remoteRow, remoteRunning: !!status?.snapshot?.running };
+  return { decision: confirmed ? decision : 'version_mismatch', localVersion, remoteVersion, remoteRow, remoteSessionId: activeRemoteGameSessionId(status) };
 }
 
 function remoteHostBlockedError(result: { decision: RemoteHostLaunchDecision; localVersion: string; remoteVersion: string }): Error {
@@ -1767,7 +1768,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
         return;
       }
       // 被控端还在跑上一局分离式游戏：先停掉，避免两局同时驱动同一批设备
-      if (remoteHost.remoteRunning) await sendRemoteGameCommand('game.stop', {}).catch(() => {});
+      if (remoteHost.remoteSessionId) await sendRemoteGameCommand('game.stop', { gameSessionId: remoteHost.remoteSessionId }).catch(() => {});
       if (play.value !== meta) return;
       checkConfig();
       const started = await requestGameStart(

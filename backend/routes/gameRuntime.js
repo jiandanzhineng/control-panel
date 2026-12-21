@@ -141,7 +141,7 @@ router.post('/stop', async (req, res) => {
     const status = gameHost.getStatus();
     const result = gameHost.stop({ reason: req.body?.reason || 'api-stop' });
     // 等待开始的核心已有会话但 running=false。显式退出也要释放空的渲染桥，否则会占用到断线宽限结束。
-    if (status.running || (status.sessionId && bridgeService.getActiveSessions().some(s => s.kind === 'host-renderer'))) {
+    if (status.active && (status.running || bridgeService.getActiveSessions().some(s => s.kind === 'host-renderer'))) {
       bridgeService.exitCurrent();
     }
     res.json(result);

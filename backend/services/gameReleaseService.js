@@ -204,8 +204,8 @@ async function getStatus(id, { force = false, officialOnly = false } = {}) {
 }
 
 function isGameRunning(id) {
-  const active = require('../game-runtime/gameHostService').getStatus();
-  if ((active.sessionId || active.active || active.running) && active.gameId === id) return true;
+  const host = require('../game-runtime/gameHostService').getStatus();
+  if (host.active && host.gameId === id) return true;
   // An untagged bridge session cannot be mapped safely to an id; conservatively defer updates.
   const resolve = require('./gameLaunchTokenService').resolve;
   return !!require('./bridgeService').getActiveSessions?.().some((session) => {

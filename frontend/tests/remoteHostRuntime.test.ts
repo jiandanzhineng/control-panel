@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import * as vue from 'vue'
@@ -15,6 +16,7 @@ const name = 'game_remote_runtime'
 const gameId = 'example-game'
 const release = { kind: 'builtin', version: '1.0.0' } as const
 const running = { active: true, authorized: true, gameSessionId: 'a', snapshot: { gameId, running: true, startedAtMs: 10, release } }
+const preparing = { ...running, snapshot: { ...running.snapshot, gameSessionId: 'a', running: false, startedAtMs: 0 } }
 const ended = { active: true, gameSessionId: 'a', snapshot: { gameId, running: false, ended: true, startedAtMs: 10 } }
 
 // 执行实际 SFC 的 setup 和渲染函数；只替换 I/O 与子组件，不依赖 DOM。
@@ -71,6 +73,32 @@ function mount() {
   const content = () => (root().children as { default: () => Array<{ children: vue.VNode[] }> }).default()[0]!.children
   return { card, activePlay, route, pushes, streams, send, poll, pageLookup, root, content, game, unmount: () => scope.stop() }
 }
+
+test('a preparing frame must belong to the current, authorized game session', () => {
+  const classify = (status: runtime.RemoteHostRunStatus) => runtime.classifyRemoteHostFrame({ gameId, gameSessionId: 'a' }, status)
+  assert.equal(classify(preparing), 'preparing')
+  assert.equal(classify({ ...preparing, gameSessionId: null }), 'waiting')
+  assert.equal(classify({ ...preparing, gameSessionId: 'b' }), 'waiting')
+  assert.equal(classify({ ...preparing, snapshot: { ...preparing.snapshot, gameSessionId: 'b' } }), 'waiting')
+  assert.equal(classify({ ...preparing, snapshot: { ...preparing.snapshot, gameId: 'other' } }), 'waiting')
+  assert.equal(classify({ ...preparing, authorized: false }), 'waiting')
+  assert.equal(classify({ ...preparing, connected: false }), 'reconnecting')
+  assert.equal(classify({ ...preparing, snapshot: { ...preparing.snapshot, ended: true } }), 'ended')
+})
+
+test('a preparing game renders before the timer starts, with a session-bound stop', async (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  view.streams[0]!.onState(preparing)
+  await setImmediate() // 等待跨 VM 的包查询和 Vue watcher 都结算
+  assert.equal(view.content()[1]?.type, view.game)
+  assert.equal(view.content()[1]?.props?.['page-path'], '/games/example/index.html')
+  assert.equal(view.root().props?.stoppable, true)
+  await view.root().props?.onStop()
+  assert.equal(view.send.mock.calls[0]?.arguments[0], 'game.stop')
+  assert.deepEqual(view.send.mock.calls[0]?.arguments[1], { gameSessionId: 'a', gameId, gameName: undefined })
+  assert.deepEqual(view.pushes, ['/plays'])
+})
 
 test('the runtime loads only the selected local build; a different remote release cannot switch the iframe', async (t) => {
   const view = mount()

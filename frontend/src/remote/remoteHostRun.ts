@@ -10,21 +10,30 @@ export type RemoteHostRunStatus = RemoteGameStatus & {
   snapshot?: (GameRuntimeSnapshot & { gameSessionId?: string | null }) | null
 }
 
+// active 只代表房间还在。桥用外层 ID 发命令；client.snapshot 可能没有内层 ID，
+// 而 game.snapshot 在结束后仍会携带原局 ID。
+export function activeRemoteGameSessionId(status: RemoteHostRunStatus | null | undefined): string | null {
+  const snapshot = status?.snapshot
+  if (!status?.active || !status.gameSessionId || !snapshot || snapshot.ended) return null
+  if (status.role === 'operator' && status.authorized === false) return null
+  if (snapshot.gameSessionId && snapshot.gameSessionId !== status.gameSessionId) return null
+  return status.gameSessionId
+}
+
 export function classifyRemoteHostFrame(
   target: RemoteHostRunTarget,
   status: RemoteHostRunStatus | null | undefined,
   matchedStartMs?: number,
-): 'waiting' | 'reconnecting' | 'running' | 'ended' {
+): 'waiting' | 'reconnecting' | 'preparing' | 'running' | 'ended' {
   if (status?.connected === false || status?.waitingForHost) return 'reconnecting'
   const snapshot = status?.snapshot
   if (!target.gameSessionId || status?.active !== true || status.role === 'owner' || status.authorized === false || !snapshot) return 'waiting'
   if (target.gameId && snapshot.gameId && snapshot.gameId !== target.gameId) return 'waiting'
 
   const { gameSessionId } = target
-  if ((status.gameSessionId && status.gameSessionId !== gameSessionId)
-    || (snapshot.gameSessionId && snapshot.gameSessionId !== gameSessionId)) return 'waiting'
-
   if (snapshot.ended === true) {
+    if ((status.gameSessionId && status.gameSessionId !== gameSessionId)
+      || (snapshot.gameSessionId && snapshot.gameSessionId !== gameSessionId)) return 'waiting'
     if (snapshot.gameSessionId === gameSessionId) return 'ended'
     // 宿主结束时会清空 sessionId；本机外层还可能留着缓存 ID。
     // 是无 ID 的结束帧时，须与已确认的本局快照对应。
@@ -33,8 +42,8 @@ export function classifyRemoteHostFrame(
       && (!matchedStartMs || !snapshot.startedAtMs || snapshot.startedAtMs === matchedStartMs)) return 'ended'
     return 'waiting'
   }
-  // 游戏 iframe 的桥只读取外层 ID，外层没确认本局时不能挂载它。
-  return status.gameSessionId === gameSessionId && snapshot.running === true ? 'running' : 'waiting'
+  if (activeRemoteGameSessionId(status) !== gameSessionId) return 'waiting'
+  return snapshot.running === true ? 'running' : 'preparing'
 }
 
 export function remoteHostStopPayload(target: RemoteHostRunTarget, gameName?: string) {

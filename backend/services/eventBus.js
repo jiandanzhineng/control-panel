@@ -161,11 +161,12 @@ function attachGameHost(gameHost) {
   if (gameHostUnsub) return gameHostUnsub;
   gameHostUnsub = gameHost.subscribe((status) => {
     // 没有会话也没有结束态时不发空状态（启动时 subscribe 会立刻回一份 idle）
-    if (!status?.running && !status?.ended && !status?.gameId) return;
+    if (!status?.active && !status?.ended) return;
     const running = !!status?.running;
     const ended = !!status?.ended;
     publishThrottled('game.state', 'game.state', {
       gameId: status?.gameId || status?.snapshot?.gameId || null,
+      active: !!status.active,
       running,
       ended,
       paused: !!status?.snapshot?.paused,
