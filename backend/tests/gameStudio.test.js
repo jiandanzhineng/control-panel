@@ -16,7 +16,7 @@ let dir, store, completion, example;
 const config = { baseUrl: 'https://example.org/v1/', model: 'example', key: 'fake-test-credential' };
 beforeEach(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'game-studio-'));
-  example = await fs.readFile(path.join(__dirname, '../../frontend/src/game-studio/reaction.html'), 'utf8');
+  example = await fs.readFile(path.join(__dirname, 'fixtures/studio-reaction.html'), 'utf8');
   completion = jest.fn(async () => `Done\n\`\`\`html\n${example}\n\`\`\``);
   store = createStore(dir, secure, completion);
 });
@@ -186,6 +186,16 @@ test('cancel and concurrent edits cannot overwrite an existing version', async (
   await expect(generating).rejects.toThrow('取消');
   expect(await store('list')).toEqual([]);
 });
+test('the welcome sample is a device game that passes the studio checks', async () => {
+  const sample = await fs.readFile(path.join(__dirname, '../../frontend/src/game-studio/pressure.html'), 'utf8');
+  const game = checkGame(sample);
+  expect(game.title).toBe('压力稳住挑战');
+  expect(game.api).toBe(2);
+  expect(game.devices.map(d => `${d.id}:${d.capability}:${d.required}`))
+    .toEqual(['pressure:sphincterPressure:false', 'motor:strength:false']);
+  expect(game.params.find(p => p.key === 'duration')).toMatchObject({ default: 60, min: 20, max: 180 });
+});
+
 test('validates device contract, script syntax and offline resources without executing JS', () => {
   expect(parseReply(example).game.devices).toHaveLength(2);
   expect(checkGame(example.replace('button.onclick', 'throw new Error(); button.onclick')).title).toBe('绿灯挑战');

@@ -1,5 +1,5 @@
 const { createStore } = require('./store');
-const { createDevices, deviceContext, deviceName } = require('./devices');
+const { createDevices, deviceContext, deviceName, studioCapabilities } = require('./devices');
 const { createDiagnostics } = require('./diagnostics');
 const { AUTHOR_PAGE, createClient } = require('./publish');
 const path = require('node:path');
@@ -46,7 +46,8 @@ module.exports = function register({ electron, getWindow, hardware, directory, s
         if (/^(game\.(ready|error)|device\.)/.test(data.event)) record(data.event, data);
         return {};
       }
-      if (method === 'userDevices') return { value: localDevices().map(deviceName) };
+      // Names for the chat hint, studio capabilities for the welcome ideas.
+      if (method === 'userDevices') return { value: localDevices().map(d => ({ name: deviceName(d), capabilities: studioCapabilities(d) })) };
       if (method === 'authorPage') return { value: await electron.shell.openExternal(AUTHOR_PAGE) };
       if (method === 'export') return { value: await exportZip(data) };
       if (!method.startsWith('devices.')) return { value: await store(method, data) };

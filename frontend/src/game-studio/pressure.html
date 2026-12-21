@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<script type="application/json" id="game-manifest">{"title":"压力稳住挑战","description":"用压力设备把压力稳在缓慢移动的目标区间里，区间内持续得分，电机温和震动提示","howTo":"1. 点开始挑战\n2. 收紧或放松，让压力条顶端停在绿色目标区间里\n3. 区间内持续得分并有轻微震动，离开区间震动立即停止\n4. 没接压力设备时，按住屏幕下方按钮升压、松开降压","devices":[{"id":"pressure","label":"压力","capabilities":["sphincterPressure"],"required":false},{"id":"motor","label":"电机","capabilities":["strength"],"required":false}],"params":[{"key":"duration","label":"时长（秒）","type":"number","default":60,"min":20,"max":180},{"key":"range","label":"压力量程（kPa）","type":"number","default":30,"min":5,"max":200}]}</script>
+<script src="/bridge-api/device-api-bridge.js"></script>
+<style>
+*{box-sizing:border-box}html,body{height:100%}
+body{margin:0;display:grid;place-items:center;background:#101c22;color:#f6fbf3;font:15px system-ui;text-align:center;user-select:none;-webkit-user-select:none}
+main{padding:12px 14px;width:min(380px,100%);height:100%;max-height:760px;display:flex;flex-direction:column;align-items:center;gap:8px}
+header{width:100%;display:flex;justify-content:space-between;color:#b3c7c4;font:14px monospace}
+h1{font-size:26px;margin:4px 0 0}
+#tip{color:#c1d3d2;min-height:22px;margin:0}
+.gauge{position:relative;width:72px;flex:1 1 auto;min-height:80px;max-height:420px;border:2px solid #435258;border-radius:36px;background:#071317;overflow:hidden;box-shadow:inset 0 6px 12px #0006}
+#zone{position:absolute;left:0;right:0;border-block:2px solid #8df1c2;background:#8df1c22e;transition:background .2s}
+#fill{position:absolute;left:8px;right:8px;bottom:0;border-radius:28px 28px 0 0;background:linear-gradient(#ffd257,#ff8a5c);box-shadow:0 0 16px #ff8a5c55}
+.gauge.in #fill{background:linear-gradient(#a8ffd2,#3fd98a);box-shadow:0 0 18px #64f29e77}
+.gauge.in #zone{background:#8df1c255}
+@media (max-height:480px){h1{display:none}#tip{font-size:13px}main{gap:6px;padding:8px 14px}}
+#reading{font:600 18px monospace;color:#e8f3ef;min-height:24px}
+.row{display:flex;gap:10px;width:100%}
+button{flex:1;font:700 17px system-ui;border:0;border-radius:10px;padding:15px;cursor:pointer;touch-action:none;background:#8df1c2;color:#0f2522}
+button:active{transform:translateY(2px)}
+#hold{background:#28363d;color:#f6fbf3;border:2px solid #435258}
+#hold.on{background:#ffd257;color:#2a2108;border-color:#ffd257}
+[hidden]{display:none!important}
+</style></head>
+<body><main>
+<header><span id="time">60 s</span><span id="score">0 分</span></header>
+<h1>压力稳住挑战</h1>
+<p id="tip">把压力稳在绿色区间里</p>
+<div class="gauge" id="gauge"><div id="zone"></div><div id="fill"></div></div>
+<div id="reading">区间内 0%</div>
+<div class="row"><button id="start">开始挑战</button></div>
+<div class="row"><button id="hold">按住升压</button></div>
+</main><script>
+const $ = id => document.getElementById(id)
+const gauge = $('gauge'), zone = $('zone'), fill = $('fill'), tip = $('tip'), reading = $('reading'), startButton = $('start'), hold = $('hold')
+const pressure = DeviceAPI.device('pressure'), motor = DeviceAPI.device('motor')
+const ZONE = 0.22
+let state = 'idle', duration = 60, range = 30, raw = null, base = null, level = 0, holding = false
+let begin = 0, last = 0, points = 0, inside = 0, buzzing = false, frame = 0, sensor = false, lost = false
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
+function param(key, fallback, lo, hi) {
+  const v = Number((DeviceAPI.params || {})[key])
+  return Number.isFinite(v) ? clamp(v, lo, hi) : fallback
+}
+function center(t) { return 0.5 + 0.28 * Math.sin(t * 0.5) + 0.08 * Math.sin(t * 1.3) }
+function buzz(on) {
+  if (on === buzzing) return
+  buzzing = on
+  if (!motor.isMapped()) return
+  if (on) motor.invoke('strength', 'set', { value: 60 }).catch(() => {})
+  else motor.invoke('strength', 'stop').catch(() => {})
+}
+function stopAll() {
+  buzzing = true
+  buzz(false)
+}
+function draw(t) {
+  const c = center(t)
+  zone.style.bottom = (c - ZONE / 2) * 100 + '%'
+  zone.style.height = ZONE * 100 + '%'
+  fill.style.height = level * 100 + '%'
+}
+function tick(now) {
+  if (state !== 'play') return
+  const dt = Math.min(0.1, (now - last) / 1000)
+  last = now
+  const t = (now - begin) / 1000
+  if (sensor) {
+    if (raw != null) {
+      base = base == null ? raw : Math.min(base, raw)
+      level = clamp((raw - base) / range, 0, 1)
+    }
+  } else {
+    level = clamp(level + (holding ? 0.6 : -0.45) * dt, 0, 1)
+  }
+  const c = center(t)
+  // 压力信号中断时不计分、不震动，避免旧读数反复触发电机。
+  const ok = !lost && Math.abs(level - c) <= ZONE / 2
+  gauge.classList.toggle('in', ok)
+  buzz(ok)
+  if (ok) { points += dt * 10; inside += dt }
+  draw(t)
+  const left = Math.max(0, duration - t)
+  $('time').textContent = Math.ceil(left) + ' s'
+  $('score').textContent = Math.floor(points) + ' 分'
+  const kpa = sensor && raw != null && base != null ? `+${(raw - base).toFixed(1)} kPa · ` : ''
+  reading.textContent = `${kpa}区间内 ${Math.round(inside / Math.max(t, 0.001) * 100)}%`
+  tip.textContent = lost ? '压力信号中断，请检查设备' : ok ? '稳住！' : level > c ? '太高了，放松一点' : '太低了，再用点力'
+  if (left <= 0) return finish()
+  frame = requestAnimationFrame(tick)
+}
+function finish() {
+  state = 'idle'
+  cancelAnimationFrame(frame)
+  stopAll()
+  gauge.classList.remove('in')
+  tip.textContent = `完成！共 ${Math.floor(points)} 分，${Math.round(inside / duration * 100)}% 时间在区间内`
+  startButton.textContent = '再来一次'
+}
+async function start() {
+  await DeviceAPI.ready
+  cancelAnimationFrame(frame)
+  stopAll()
+  duration = param('duration', 60, 20, 180)
+  range = param('range', 30, 5, 200)
+  sensor = pressure.isMapped()
+  base = raw
+  level = 0; points = 0; inside = 0
+  state = 'play'
+  begin = last = performance.now()
+  startButton.textContent = '重新开始'
+  frame = requestAnimationFrame(tick)
+}
+function press(on) {
+  holding = on
+  hold.classList.toggle('on', on)
+}
+startButton.onclick = () => { start().catch(() => {}) }
+hold.addEventListener('pointerdown', e => { e.preventDefault(); press(true) })
+for (const type of ['pointerup', 'pointercancel', 'pointerleave']) hold.addEventListener(type, () => press(false))
+window.addEventListener('pagehide', () => { state = 'idle'; stopAll() })
+draw(0)
+DeviceAPI.ready.then(() => {
+  if (!pressure.isMapped()) return
+  hold.hidden = true
+  tip.textContent = '放松后点开始，收紧让压力条进入绿色区间'
+  pressure.onValue('sphincterPressure', v => {
+    const n = Number(v)
+    if (Number.isFinite(n)) raw = n
+  })
+  // 每秒读一次当前值：读不到就当作信号中断。
+  const poll = () => pressure.readValue('sphincterPressure').then(r => {
+    const n = Number(r && r[0])
+    lost = !(r && r[0] != null && Number.isFinite(n))
+    if (!lost) raw = n
+  }).catch(() => { lost = true })
+  poll()
+  setInterval(poll, 1000)
+}).catch(() => {})
+</script></body></html>
