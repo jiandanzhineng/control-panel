@@ -68,7 +68,9 @@ async function atomicWrite(file, data) {
   } finally { await fs.unlink(temp).catch(() => {}); }
 }
 
-function createStore(directory, secureStorage, completion = complete, record = () => {}, platform = createClient) {
+// deviceContext: the "user's devices" prompt paragraph, or '' when the host cannot list devices.
+function createStore(directory, secureStorage, completion = complete, record = () => {}, platform = createClient,
+  deviceContext = () => '') {
   const configFile = path.join(directory, 'model.json');
   const projects = path.join(directory, 'projects');
   let generation;
@@ -237,7 +239,9 @@ function createStore(directory, secureStorage, completion = complete, record = (
         const personalKey = saved.secret ? secureStorage.decryptString(Buffer.from(saved.secret, 'base64')) : '';
         const key = free ? data.token.trim() : personalKey;
         if (free && !key) throw freeError('AUTH_REQUIRED');
-        const messages = buildMessages(project, prompt);
+        let devices = '';
+        try { devices = deviceContext(); } catch { /* a device list failure must not block the chat */ }
+        const messages = buildMessages(project, prompt, devices);
         if (messages.some(({ content }) => (key && content.includes(key)) || (personalKey && content.includes(personalKey)))) {
           throw new Error('不要在对话中输入密钥');
         }

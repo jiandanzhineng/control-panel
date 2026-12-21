@@ -59,6 +59,7 @@
           <p v-if="error" role="alert">{{ error }}</p>
         </div>
         <p v-if="config.free" class="free-note">{{ freeNote }}</p>
+        <p v-if="deviceNote" class="free-note">{{ deviceNote }}</p>
         <div class="composer">
           <textarea v-model="draft" ref="composer" maxlength="6000" :disabled="busy"
             :placeholder="current ? tr('描述想修改的地方…', 'Describe a change…') : tr('描述玩法、画面或设备…', 'Describe your game…')"
@@ -85,9 +86,9 @@
         <StudioPlayer v-if="current && project" :key="`${project.id}:${current.version}`" ref="player"
           :game="current" :project-id="project.id" :busy="busy" />
         <div v-else class="empty">
-          <div class="lights"><i/><i/><i/></div>
-          <h2>{{ tr('绿灯挑战', 'Green light') }}</h2>
-          <p>{{ tr('5 轮反应力挑战 · 按键与电机反馈', '5 rounds · Button and motor feedback') }}</p>
+          <div class="gauge"><i/><b/></div>
+          <h2>{{ tr('压力稳住挑战', 'Hold the pressure') }}</h2>
+          <p>{{ tr('60 秒把压力稳在目标区间 · 压力与电机反馈', '60 s in the target zone · Pressure and motor feedback') }}</p>
           <el-button :icon="VideoPlay" :disabled="busy" @click="importGame(sample)">
             {{ tr('试玩示例', 'Try example') }}
           </el-button>
@@ -153,7 +154,8 @@ import StudioLog from '../game-studio/StudioLog.vue'
 import StudioQuestions from '../game-studio/StudioQuestions.vue'
 import StudioPublish from '../game-studio/StudioPublish.vue'
 import { isOfficial } from '../game-studio/official'
-import sample from '../game-studio/reaction.html?raw'
+import { pickIdeas } from '../game-studio/ideas'
+import sample from '../game-studio/pressure.html?raw'
 
 const { locale, t } = useI18n()
 const router = useRouter()
@@ -181,15 +183,22 @@ const keyPlaceholder = computed(() => {
   return provider.value === 'custom' ? tr('本机 HTTP 服务可留空', 'Optional for localhost HTTP') : ''
 })
 const draft = ref(''), pending = ref(''), error = ref(''), formError = ref('')
+// The local devices the main process appends to the AI prompt. Undefined when it cannot list them.
+const myDevices = ref<{ name: string; capabilities: string[] }[]>()
+const deviceNote = computed(() => {
+  const names = myDevices.value?.map(d => d.name)
+  if (!names) return ''
+  return names.length ? tr(`AI 会参考你的设备：${names.join('、')}`, `AI will consider your devices: ${names.join(', ')}`)
+    : tr('还没添加设备', 'No devices added yet')
+})
+async function loadDevices() {
+  try { myDevices.value = await call<{ name: string; capabilities: string[] }[]>('userDevices') } catch { myDevices.value = undefined }
+}
 const history = ref<HTMLElement>(), picker = ref<HTMLInputElement>(), composer = ref<HTMLTextAreaElement>()
 const ideas = computed(() => current.value ? [
   tr('改成十轮，每轮时间逐渐缩短', 'Make it ten rounds, gradually faster'),
   tr('加入连击奖励和本局最佳成绩', 'Add streak bonuses and a personal best'),
-] : [
-  tr('做一个记忆翻牌游戏，限时一分钟，连续配对有额外加分', 'Build a one-minute memory game with combo bonuses'),
-  tr('做一个节奏游戏，用设备按键跟节拍，命中时给电机反馈', 'Make a rhythm game using a button and motor feedback'),
-  tr('做一个小鸟穿越山谷的游戏，用压力控制飞行高度', 'Make a bird fly through a valley using pressure input'),
-])
+] : pickIdeas(myDevices.value).map(idea => tr(idea.zh, idea.en)))
 const message = (e: unknown) => e instanceof Error ? e.message : String(e)
 async function scroll() {
   await nextTick()
@@ -334,6 +343,7 @@ function send(prompt = draft.value.trim(), clearsDraft = true) {
     if (config.value.free && !token) return login()
     generating.value = true
     pending.value = prompt
+    void loadDevices()
     void scroll()
     try {
       project.value = await call<Project>('chat', { prompt, id: project.value?.id, ...(token && { token }) })
@@ -354,6 +364,7 @@ async function cancel() {
   try { await call('cancel') } catch (e) { error.value = message(e) }
 }
 onMounted(() => run(async () => {
+  void loadDevices()
   config.value = await call<Config>('config')
   await refresh()
   const restore = loginDraft
@@ -402,10 +413,9 @@ textarea { width:100%; height:74px; background:none; font:14px/1.6 var(--font-sa
 .model { font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-right:auto }
 .versions .el-select { max-width:230px; margin-left:auto }
 .empty { margin:auto; text-align:center; padding:24px }
-.lights { display:flex; gap:12px; justify-content:center; margin:0 auto 18px; width:fit-content; padding:13px; background:var(--bg-app); border-radius:32px; border:1px solid var(--border-subtle) }
-.lights i { width:32px; height:32px; border-radius:50%; background:#ff7065 }
-.lights i:nth-child(2) { background:#fac054 }
-.lights i:nth-child(3) { background:#4ed9a0 }
+.gauge { position:relative; width:46px; height:112px; margin:0 auto 18px; overflow:hidden; background:var(--bg-app); border-radius:23px; border:1px solid var(--border-subtle) }
+.gauge i { position:absolute; left:0; right:0; bottom:48%; height:24%; background:#4ed9a033; border-block:2px solid #4ed9a0 }
+.gauge b { position:absolute; left:7px; right:7px; bottom:0; height:58%; border-radius:16px 16px 0 0; background:linear-gradient(#a8ffd2,#3fd98a) }
 .empty p,.privacy { font-size:13px; color:var(--text-muted); margin:8px 0 20px; line-height:1.7 }
 [role=alert] { color:var(--el-color-danger); font-size:13px }
 @media(max-width:940px) {

@@ -192,8 +192,10 @@ function parseReply(raw) {
 // Old studio versions used a private API. Any edit migrates them to the official one.
 const LEGACY_NOTE = '这一版用的是旧的工坊接口（invoke 用 0~100 百分比、seconds 自动停止、pulse/level，按键用 onValue）。请按现在的正式接口写法改写：引入正式接口脚本，补全清单，按键改用事件，电机输出保持到 stop。\n\n';
 
-function buildMessages(project, prompt) {
-  const messages = [{ role: 'system', content: instructions }];
+// Ending the system prompt with the user's devices, same text as the phone app (plan section 5).
+function buildMessages(project, prompt, deviceContext) {
+  const extra = typeof deviceContext === 'string' ? deviceContext.trim() : '';
+  const messages = [{ role: 'system', content: extra ? `${instructions}\n\n${extra}` : instructions }];
   for (const turn of project?.turns.slice(-6) || []) {
     const asked = turn.questions ? `\n\`\`\`questions\n${JSON.stringify(turn.questions)}\n\`\`\`` : '';
     messages.push({ role: 'user', content: turn.prompt }, { role: 'assistant', content: turn.reply + asked });
