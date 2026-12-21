@@ -202,6 +202,13 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
     } finally { pendingOpen = false; }
   }
 
+  function publicRow(target) {
+    const { bridge: _bridge, directBrand: _direct, splitChannels: _split, protectedOutput: _safe, ...d } = target;
+    return { ...d, capabilities: publicCapabilities(target), writableLevels: writableFields(target) };
+  }
+  // Private to the desktop host: local saved devices for the studio prompt. No session, no writes.
+  const list = () => rows().map(publicRow);
+
   function sync(body) {
     requireShape(body, ['session']);
     const active = check(body);
@@ -214,10 +221,7 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
     const unresolved = lock ? [] : [...stopFailures].map(([id, info]) => ({
       id, name: info.name, connected: list.some(d => d.id === id && d.connected),
     }));
-    return { devices: list.map(target => {
-      const { bridge: _bridge, directBrand: _direct, splitChannels: _split, protectedOutput: _safe, ...d } = target;
-      return { ...d, capabilities: publicCapabilities(target), writableLevels: writableFields(target) };
-    }), locked: Boolean(lock || active.barrier), reopenRequired: active.barrier,
+    return { devices: list.map(publicRow), locked: Boolean(lock || active.barrier), reopenRequired: active.barrier,
     ...(unresolved.length ? { unresolved } : {}), ...(reason ? { reason } : {}) };
   }
 
@@ -379,7 +383,7 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
     if (run?.session.token === token && !run.invalid) run.end = now() + ms;
   }
 
-  return { open, sync, send, close, finishPulse, holdOutput, sweep, suspend, beforeControlChange, shutdown, ownsOutputs, prepareTakeover,
+  return { open, sync, list, send, close, finishPulse, holdOutput, sweep, suspend, beforeControlChange, shutdown, ownsOutputs, prepareTakeover,
     enable: () => { disabled = false; } };
 }
 

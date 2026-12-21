@@ -59,6 +59,7 @@
           <p v-if="error" role="alert">{{ error }}</p>
         </div>
         <p v-if="config.free" class="free-note">{{ freeNote }}</p>
+        <p v-if="deviceNote" class="free-note">{{ deviceNote }}</p>
         <div class="composer">
           <textarea v-model="draft" ref="composer" maxlength="6000" :disabled="busy"
             :placeholder="current ? tr('描述想修改的地方…', 'Describe a change…') : tr('描述玩法、画面或设备…', 'Describe your game…')"
@@ -181,6 +182,14 @@ const keyPlaceholder = computed(() => {
   return provider.value === 'custom' ? tr('本机 HTTP 服务可留空', 'Optional for localhost HTTP') : ''
 })
 const draft = ref(''), pending = ref(''), error = ref(''), formError = ref('')
+// Names of the local devices the main process appends to the AI prompt. Undefined when it cannot list them.
+const myDevices = ref<string[]>()
+const deviceNote = computed(() => !myDevices.value ? '' : myDevices.value.length
+  ? tr(`AI 会参考你的设备：${myDevices.value.join('、')}`, `AI will consider your devices: ${myDevices.value.join(', ')}`)
+  : tr('还没添加设备', 'No devices added yet'))
+async function loadDevices() {
+  try { myDevices.value = await call<string[]>('userDevices') } catch { myDevices.value = undefined }
+}
 const history = ref<HTMLElement>(), picker = ref<HTMLInputElement>(), composer = ref<HTMLTextAreaElement>()
 const ideas = computed(() => current.value ? [
   tr('改成十轮，每轮时间逐渐缩短', 'Make it ten rounds, gradually faster'),
@@ -334,6 +343,7 @@ function send(prompt = draft.value.trim(), clearsDraft = true) {
     if (config.value.free && !token) return login()
     generating.value = true
     pending.value = prompt
+    void loadDevices()
     void scroll()
     try {
       project.value = await call<Project>('chat', { prompt, id: project.value?.id, ...(token && { token }) })
@@ -354,6 +364,7 @@ async function cancel() {
   try { await call('cancel') } catch (e) { error.value = message(e) }
 }
 onMounted(() => run(async () => {
+  void loadDevices()
   config.value = await call<Config>('config')
   await refresh()
   const restore = loginDraft

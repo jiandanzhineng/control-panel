@@ -81,6 +81,12 @@
 - PC：`E:\smart\project\worktrees\control-panel-pc-ai-game-studio`，分支 `feat/pc-ai-game-studio`。
 - 手机：`E:\smart\project\worktrees\control_panel_mobile-ai-game-studio`，分支 `feat/ai-game-studio`，从 `upstream/master` 拉出。
 - 手机端的提示词文本与 PC 的 `electron/game-studio/game.js` 保持一致。改动时两边同步。
+- 「用户的设备」段（2026-12-21）：发给模型时，系统提示 = 主提示词 + 空行 + 设备段，主提示词正文不变。两端文案逐字一致：PC 在 `electron/game-studio/devices.js` 的 `deviceContext`，手机在 `studio_prompt.dart` 的 `studioDeviceContext`。
+  - 每台一行：`- 「名称」：型号 X（中文型号名），已连接/未连接，功能：压力 sphincterPressure、电机 strength`，没有工坊能力时写「工坊暂不支持它的功能」；没有设备时写「用户的设备：用户还没有添加设备，可以做纯屏幕游戏，或按上面的型号表设计。」
+  - 名称清洗相同：控制字符、反引号、引号、「」{}<>[] 换成空格，合并空白，超过 24 个字符截断加 …；名称为空用型号中文名（PC 上名称只是型号或 id 时也算空）。
+  - 只列工坊能力：输入看设备上报能力，strength/shock 看能否驱动对应输出通道（与试玩选设备同一逻辑）。
+  - PC 数据来源：自由控制台的本机设备列表（`freeConsole.list()`，含已保存未连接的），已排除虚拟设备、远程/投影来的设备和非本机连接。取列表失败时不加设备段，不影响对话。
+  - 对话输入框上方提示「AI 会参考你的设备：A、B」，无设备时「还没添加设备」。
 
 ## 6. 模型服务与免费额度（2026-12-21）
 

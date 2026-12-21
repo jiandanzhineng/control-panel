@@ -1,7 +1,7 @@
 const { createStore } = require('./store');
-const { createDevices } = require('./devices');
+const { createDevices, deviceContext, deviceName } = require('./devices');
 const { createDiagnostics } = require('./diagnostics');
-const { AUTHOR_PAGE } = require('./publish');
+const { AUTHOR_PAGE, createClient } = require('./publish');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const { getDeviceTypeName, getTypeCapabilityMap } = require('../../backend/devices/registry');
@@ -19,7 +19,10 @@ function trusted(event, win, method) {
 
 module.exports = function register({ electron, getWindow, hardware, directory, subscribe }) {
   const { record, recent } = createDiagnostics(directory);
-  const store = createStore(directory, electron.safeStorage, undefined, record);
+  // Local saved devices only: the console list already drops virtual, remote and projected devices.
+  const localDevices = () => hardware.list?.() || [];
+  const store = createStore(directory, electron.safeStorage, undefined, record, createClient,
+    () => deviceContext(localDevices()));
   const devices = createDevices(hardware, undefined, subscribe);
   // The package is built and saved by the main process; the renderer only learns whether it was saved.
   async function exportZip(data) {
@@ -43,6 +46,7 @@ module.exports = function register({ electron, getWindow, hardware, directory, s
         if (/^(game\.(ready|error)|device\.)/.test(data.event)) record(data.event, data);
         return {};
       }
+      if (method === 'userDevices') return { value: localDevices().map(deviceName) };
       if (method === 'authorPage') return { value: await electron.shell.openExternal(AUTHOR_PAGE) };
       if (method === 'export') return { value: await exportZip(data) };
       if (!method.startsWith('devices.')) return { value: await store(method, data) };
