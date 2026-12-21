@@ -94,6 +94,18 @@ describe('backend server lifecycle', () => {
     expect(serialConnectionService.shutdown).toHaveBeenCalledTimes(1);
   });
 
+  it('ends the persistent app event stream when shutting down the HTTP server', async () => {
+    const listening = once(backend.server, 'listening');
+    backend.server.listen(0, '127.0.0.1');
+    await listening;
+    const url = `http://127.0.0.1:${backend.server.address().port}/api/events/stream?types=agent`;
+    const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    expect(response.headers.get('content-type')).toMatch(/^text\/event-stream/);
+    const [body] = await Promise.all([response.text(), backend.shutdownBackend('test-stream')]);
+    expect(body).toContain('"type":"hello"');
+    expect(backend.server.listening).toBe(false);
+  });
+
   it('waits for the watchdog and BLE hook before stopping transports and cleaning devices', async () => {
     const listening = once(backend.server, 'listening');
     backend.server.listen(0, '127.0.0.1');

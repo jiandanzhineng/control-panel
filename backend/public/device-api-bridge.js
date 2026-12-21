@@ -188,6 +188,7 @@
         deviceMap: deviceMapData,
         params: paramsData,
         gameToken: gameToken,
+        hostRenderer: urlParams?.get('runtime') === 'host',
       }));
     };
     ws.onmessage = function (evt) {

@@ -3,6 +3,7 @@ const request = require('supertest');
 
 jest.mock('../services/bridgeService', () => ({
   exitCurrent: jest.fn(() => ({ ok: true })),
+  getActiveSessions: jest.fn(() => []),
 }));
 jest.mock('../services/localAppProcessService', () => ({
   stopAll: jest.fn(async () => ({ ok: true })),
@@ -33,6 +34,7 @@ function app() {
   const server = express();
   server.use(express.json());
   server.use('/api/games', gamesRouter);
+  server.use('/api/game-runtime', require('../routes/gameRuntime'));
   return server;
 }
 
@@ -98,5 +100,19 @@ describe('host game routes', () => {
     expect(res.status).toBe(200);
     expect(gameHost.stop).toHaveBeenCalled();
     expect(bridgeService.exitCurrent).toHaveBeenCalled();
+  });
+
+  test.each([
+    ['waiting for input', { sessionId: 'idle', running: false }, 'host-renderer', true],
+    ['already stopped', { running: false }, 'host-renderer', false],
+    ['page game', { sessionId: 'idle', running: false }, 'play', false],
+    ['browser', { sessionId: 'idle', running: false }, 'browser', false],
+    ['running', { sessionId: 'live', running: true }, 'play', true],
+  ])('runtime stop handles renderer ownership: %s', async (_, status, kind, release) => {
+    bridgeService.exitCurrent.mockClear();
+    bridgeService.getActiveSessions.mockReturnValue([{ kind }]);
+    gameHost.getStatus.mockReturnValueOnce(status);
+    await request(app()).post('/api/game-runtime/stop').send({ reason: 'user_stop' }).expect(200);
+    expect(bridgeService.exitCurrent).toHaveBeenCalledTimes(release ? 1 : 0);
   });
 });

@@ -178,6 +178,8 @@ function init(server) {
           replaceActiveSession();
         }
         session = new GameSession(ws, {
+          kind: msg.hostRenderer === true && !config.gameToken && !Object.keys(config.deviceMap).length
+            ? 'host-renderer' : 'play',
           deviceMap: config.deviceMap,
           params: config.params,
           gameToken: config.gameToken,

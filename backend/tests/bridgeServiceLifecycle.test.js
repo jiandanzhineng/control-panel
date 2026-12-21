@@ -108,6 +108,20 @@ describe('bridgeService lifecycle', () => {
     jest.useRealTimers();
   });
 
+  it.each([
+    [{ hostRenderer: true }, 'host-renderer'],
+    [{}, 'play'],
+    [{ hostRenderer: true, deviceMap: { motor: ['m'] } }, 'play'],
+    [{ hostRenderer: true, gameToken: 'page-token' }, 'play'],
+  ])('only an empty untokened host renderer is marked as such: %j', (config, kind) => {
+    const bridge = require('../services/bridgeService');
+    bridge.init({});
+    const ws = new FakeWs();
+    MockWebSocketServer.instance.emit('connection', ws, {});
+    ws.emit('message', Buffer.from(JSON.stringify({ action: 'init', ...config })));
+    expect(bridge.getActiveSessions().map(session => session.kind)).toEqual([kind]);
+  });
+
   it('only opts SK02 into page liveness reports and releases it on exit', () => {
     const bridge = require('../services/bridgeService');
     const service = require('../services/deviceService');

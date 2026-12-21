@@ -83,7 +83,10 @@ app.use('/api', browserApiCors);
 app.use('/v1', require('./routes/voiceCompletions'));
 app.use(express.json());
 
+const activeResponses = new Set();
 app.use((req, res, next) => {
+  activeResponses.add(res);
+  res.once('close', () => activeResponses.delete(res));
   const start = Date.now();
   res.on('finish', () => {
     const ms = Date.now() - start;
@@ -180,6 +183,13 @@ function closeHttpServer() {
       if (error) reject(error);
       else resolve();
     });
+    // Electron 退出时窗口还在订阅 SSE。只结束这些长响应，普通请求仍由 server.close 等待完成。
+    for (const res of activeResponses) {
+      if (res.headersSent && !res.writableEnded && /^text\/event-stream(?:;|$)/i.test(res.getHeader('content-type'))) {
+        // close() 首次清理空闲连接时 SSE 尚未结束，写完后再清理一次，避免窗口继续复用。
+        res.end(() => server.closeIdleConnections());
+      }
+    }
   });
 }
 

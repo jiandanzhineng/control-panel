@@ -587,7 +587,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { trackPlayStart } from '../playAnalytics';
 import { mappedDeviceCount, mappedDeviceMacs, mappedDeviceTypes, mappedRoles } from '../playSession';
 import { setActivePlay } from '../composables/useActivePlay';
-import { isHostRuntime, requestGameStart } from '../play/launchGame';
+import { gameLaunchWarning, isHostRuntime, requestGameStart } from '../play/launchGame';
 import { gameMetadataUrl, needsGamePreparation, releaseError, type GameMetadata, type GameRelease } from '../play/gameRelease';
 import { assertLocalRelease, getGameSelection, isSkippedRelease, OFFICIAL_REGISTRY, parseRelease, pinnedGameUrl, releaseKey, skipRelease, type CatalogGame, type GameSelection, type ReleaseIdentity } from '../play/gameCatalog';
 import { chooseGameRelease } from '../composables/chooseGameRelease';
@@ -1550,18 +1550,24 @@ async function resetToDefault() {
 }
 
 /** 进入外部载体（插件 / 外部游戏）的统一确认框，文案按 type 微调 */
-function carrierConfirmConfig(externalUrl: string, homeUrl: string): { title: string; message: string } {
+function carrierConfirmConfig(meta: PlayDetail): { title: string; message: string } | null {
   if (carrierType.value === 'plugin') {
     return {
       title: t('playConfig.pluginConfirmTitle'),
-      message: t('playConfig.pluginConfirm', { site: homeUrl ? `（${homeUrl}）` : '' }),
+      message: t('playConfig.pluginConfirm', { site: meta.homeUrl ? `（${meta.homeUrl}）` : '' }),
+    };
+  }
+  const warning = gameLaunchWarning(meta);
+  if (!warning) return null;
+  if (warning === 'package') {
+    return {
+      title: t('playConfig.externalPackageTitle'),
+      message: t('playConfig.externalPackageConfirm', { name: title.value, source: meta.release?.registrySource || meta.externalUrl || '' }),
     };
   }
   return {
     title: t('playConfig.externalConfirmTitle'),
-    message: externalUrl
-      ? t('playConfig.externalConfirm', { url: externalUrl })
-      : t('playConfig.externalPackageConfirm', { name: title.value }),
+    message: t('playConfig.externalConfirm', { url: meta.externalUrl }),
   };
 }
 
@@ -1712,14 +1718,11 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
   }
 
   const id = launchId.value;
-  const registryGame = carrierType.value === 'game' && meta.release?.kind === 'cache';
   const externalUrl = meta.externalUrl || '';
   startBusy.value = true;
   try {
-    if (carrierType.value === 'plugin' || externalUrl || registryGame) {
-      const cfg = carrierConfirmConfig(externalUrl, meta.homeUrl || '');
-      if (!(await openCarrierConfirm(cfg)) || play.value !== meta) return;
-    }
+    const cfg = carrierConfirmConfig(meta);
+    if (cfg && (!(await openCarrierConfirm(cfg)) || play.value !== meta)) return;
     saveConfig();
     // 启动参数：hidden 参数一律用 manifest 默认值，忽略本地保存的旧值。
     const snapshot = () => JSON.stringify({ mapping: deviceMapping, values: withHiddenDefaults(meta.params, parameters) });

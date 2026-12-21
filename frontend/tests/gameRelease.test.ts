@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { gameMetadataUrl, selectGameRelease } from '../src/play/gameRelease.ts'
-import { isHostRuntime, requestGameStart } from '../src/play/launchGame.ts'
+import { gameLaunchWarning, isHostRuntime, requestGameStart } from '../src/play/launchGame.ts'
 import { friendlyMessage } from '../src/api/errorMessage.ts'
 
 const version = '2.0.0'
@@ -11,6 +11,14 @@ const prepared = { localGamePath, version, packageSha256 }
 const externalUrl = 'https://example.test/demo'
 const proxy = '/games/proxy/https/example.test/demo'
 const remote = { source: 'remote', version, packageSha256, externalUrl, gamePath: proxy }
+
+test('cache launches always confirm the downloaded package even when the registry supplies an external URL', () => {
+  const release = { kind: 'cache' as const, version, packageSha256 }
+  assert.equal(gameLaunchWarning({ release, externalUrl }), 'package')
+  assert.equal(gameLaunchWarning({ release }), 'package')
+  assert.equal(gameLaunchWarning({ externalUrl }), 'page')
+  assert.equal(gameLaunchWarning({ release: { kind: 'builtin', version } }), null)
+})
 
 test('remote requests launch selection, saved games ignore stale URL hints, pure links use external metadata', () => {
   assert.equal(gameMetadataUrl('a+b', 'remote', ''), '/api/game-registry/a%2Bb?launch=1')
