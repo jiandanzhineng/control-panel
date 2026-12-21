@@ -20,14 +20,30 @@ export function activeRemoteGameSessionId(status: RemoteHostRunStatus | null | u
   return status.gameSessionId
 }
 
+export interface ClassifyRemoteHostOptions {
+  /** 本页是否已确认过有效远程会话（已授权且非房主，或已进入过本局运行态） */
+  seenSession?: boolean
+  /** 本页是否已见到过当前 gameSessionId 的运行/准备帧 */
+  seenRun?: boolean
+}
+
 export function classifyRemoteHostFrame(
   target: RemoteHostRunTarget,
   status: RemoteHostRunStatus | null | undefined,
   matchedStartMs?: number,
+  options?: ClassifyRemoteHostOptions,
 ): 'waiting' | 'reconnecting' | 'preparing' | 'running' | 'ended' {
   if (status?.connected === false || status?.waitingForHost) return 'reconnecting'
   const snapshot = status?.snapshot
-  if (!target.gameSessionId || status?.active !== true || status.role === 'owner' || status.authorized === false || !snapshot) return 'waiting'
+  if (!target.gameSessionId) return 'waiting'
+  // 一旦本页已见过活跃的远程会话，会话失活 / 撤权即意味着远控已结束，不再死等
+  if (options?.seenSession && (status?.active === false || status?.authorized === false)) return 'ended'
+  if (status?.active !== true || status.role === 'owner' || status.authorized === false) return 'waiting'
+  // 房主在宽限期内恢复但局已停：仅在宿主状态读取有效（hostStatusKnown !== false）且明确返回空快照、无 gameSessionId 时结束本局
+  if (!snapshot) {
+    if (options?.seenRun && !status.gameSessionId && status.hostStatusKnown !== false) return 'ended'
+    return 'waiting'
+  }
   if (target.gameId && snapshot.gameId && snapshot.gameId !== target.gameId) return 'waiting'
 
   const { gameSessionId } = target
@@ -44,6 +60,18 @@ export function classifyRemoteHostFrame(
   }
   if (activeRemoteGameSessionId(status) !== gameSessionId) return 'waiting'
   return snapshot.running === true ? 'running' : 'preparing'
+}
+
+const REMOTE_HOST_STOP_GONE_CODES = new Set([
+  'STALE_GAME_SESSION',
+  'NOT_OPERATOR',
+  'SESSION_REVOKED',
+  'CONTROL_NOT_AUTHORIZED',
+])
+
+/** 停止远程托管局时，这些错误码表明远端局/会话已不存在或失权，可直接清理本地 activePlay 避免横幅死锁 */
+export function isRemoteHostStopGoneError(code: string | null | undefined): boolean {
+  return !!code && REMOTE_HOST_STOP_GONE_CODES.has(code)
 }
 
 export function remoteHostStopPayload(target: RemoteHostRunTarget, gameName?: string) {

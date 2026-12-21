@@ -833,6 +833,74 @@ describe('remote game service', () => {
     expect(operator.getStatus().active).toBe(true);
   });
 
+  test('authorized operator exposes waitingForHost during host-offline grace period and clears it on recovery', async () => {
+    const { broker, clock, owner, operator } = clockPair();
+    await owner.create({ token: 'owner' });
+    await operator.join({ token: 'operator', joinCode: 'JOIN123' });
+    await owner.authorize();
+    await flush();
+    expect(operator.getStatus()).toMatchObject({ active: true, authorized: true, waitingForHost: false });
+    const presenceTopic = 'rooms/room-1/presence/owner';
+    const sender = [...broker.clients][0];
+    sender.publish(presenceTopic, JSON.stringify({
+      protocolVersion: 1, roomSessionId: 'room-1:0', messageId: 'p-auth-off', type: 'client.presence',
+      senderConnectionEpoch: 'e1', sequence: 1, timestamp: '2026-10-06T00:00:00.000Z',
+      payload: { status: 'offline' },
+    }), {}, () => {});
+    await flush();
+    expect(operator.getStatus()).toMatchObject({ active: true, authorized: true, waitingForHost: true });
+    expect(clock.pending()).toContain(60000);
+    sender.publish(presenceTopic, JSON.stringify({
+      protocolVersion: 1, roomSessionId: 'room-1:0', messageId: 'p-auth-on', type: 'client.presence',
+      senderConnectionEpoch: 'e1', sequence: 2, timestamp: '2026-10-06T00:00:01.000Z',
+      payload: { status: 'online' },
+    }), {}, () => {});
+    await flush();
+    expect(operator.getStatus()).toMatchObject({ active: true, authorized: true, waitingForHost: false });
+  });
+
+  test('clears cached gameSnapshot when host sends an explicit null snapshot on recovery', async () => {
+    const { host, owner, operator } = pair();
+    await owner.create({ token: 'owner' });
+    await operator.join({ token: 'operator', joinCode: 'JOIN123' });
+    await owner.authorize();
+    await flush();
+    expect(await operator.command({ type: 'game.start', payload: { gameId: 'surge-edging', deviceMap: {} } })).toMatchObject({ ok: true });
+    await flush();
+    expect(operator.getStatus().gameSessionId).toBe('game-session-1');
+    expect(operator.getStatus().snapshot).toMatchObject({ gameId: 'surge-edging', running: true });
+    host.status = { active: false, running: false, snapshot: null };
+    await owner._publishClientSnapshot(owner.session);
+    await flush();
+    expect(operator.getStatus().gameSessionId).toBeNull();
+    expect(operator.getStatus().snapshot).toBeNull();
+    expect(operator.getStatus().hostStatusKnown).toBe(true);
+  });
+
+  test('preserves operator snapshot and marks hostStatusKnown false when host.getStatus throws transiently', async () => {
+    const { host, owner, operator } = pair();
+    await owner.create({ token: 'owner' });
+    await operator.join({ token: 'operator', joinCode: 'JOIN123' });
+    await owner.authorize();
+    await flush();
+    expect(await operator.command({ type: 'game.start', payload: { gameId: 'surge-edging', deviceMap: {} } })).toMatchObject({ ok: true });
+    await flush();
+    expect(operator.getStatus().gameSessionId).toBe('game-session-1');
+    expect(operator.getStatus().snapshot).toMatchObject({ gameId: 'surge-edging', running: true });
+
+    host.getStatus.mockImplementationOnce(() => { throw new Error('transient read error'); });
+    await owner._publishClientSnapshot(owner.session);
+    await flush();
+    expect(operator.getStatus().hostStatusKnown).toBe(false);
+    expect(operator.getStatus().gameSessionId).toBe('game-session-1');
+    expect(operator.getStatus().snapshot).toMatchObject({ gameId: 'surge-edging', running: true });
+
+    await owner._publishClientSnapshot(owner.session);
+    await flush();
+    expect(operator.getStatus().hostStatusKnown).toBe(true);
+    expect(operator.getStatus().gameSessionId).toBe('game-session-1');
+  });
+
   test('operator tears down only after the host-offline grace period expires', async () => {
     const { broker, clock, owner, operator } = clockPair();
     await owner.create({ token: 'owner' });

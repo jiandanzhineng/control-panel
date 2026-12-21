@@ -252,3 +252,92 @@ test('a stale stop response closes only the old run and never retries unbound', 
   assert.equal(view.activePlay.value, null)
   assert.deepEqual(view.pushes, ['/plays'])
 })
+
+test('classifyRemoteHostFrame handles waitingForHost, session teardown, and empty recovery snapshot', () => {
+  const target = { gameId, gameSessionId: 'a' }
+  assert.equal(runtime.classifyRemoteHostFrame(target, { ...running, waitingForHost: true }), 'reconnecting')
+  assert.equal(runtime.classifyRemoteHostFrame(target, { active: false }, undefined, { seenSession: false }), 'waiting')
+  assert.equal(runtime.classifyRemoteHostFrame(target, { active: false }, undefined, { seenSession: true }), 'ended')
+  assert.equal(runtime.classifyRemoteHostFrame(target, { ...running, authorized: false }, undefined, { seenSession: true }), 'ended')
+  assert.equal(
+    runtime.classifyRemoteHostFrame(target, { active: true, authorized: true, gameSessionId: null, snapshot: null }, undefined, { seenSession: true, seenRun: false }),
+    'waiting',
+  )
+  assert.equal(
+    runtime.classifyRemoteHostFrame(target, { active: true, authorized: true, gameSessionId: null, snapshot: null }, undefined, { seenSession: true, seenRun: true }),
+    'ended',
+  )
+  assert.equal(
+    runtime.classifyRemoteHostFrame(
+      target,
+      { active: true, authorized: true, hostStatusKnown: false, gameSessionId: null, snapshot: null },
+      undefined,
+      { seenSession: true, seenRun: true },
+    ),
+    'waiting',
+  )
+})
+
+test('isRemoteHostStopGoneError recognizes dead-session and unauthorized stop errors', () => {
+  for (const code of ['STALE_GAME_SESSION', 'NOT_OPERATOR', 'SESSION_REVOKED', 'CONTROL_NOT_AUTHORIZED']) {
+    assert.equal(runtime.isRemoteHostStopGoneError(code), true)
+  }
+  assert.equal(runtime.isRemoteHostStopGoneError('INTERNAL_ERROR'), false)
+  assert.equal(runtime.isRemoteHostStopGoneError(null), false)
+  assert.equal(runtime.isRemoteHostStopGoneError(undefined), false)
+})
+
+test('waitingForHost shows reconnecting and grace timeout clears activePlay', (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  const stream = view.streams[0]!
+  stream.onState(running)
+  assert.equal(view.content()[1]?.type, view.game)
+  stream.onState({ ...running, waitingForHost: true })
+  assert.equal(view.content()[1]?.children, 'gameRuntime.reconnecting')
+  assert.ok(view.activePlay.value)
+  assert.deepEqual(view.pushes, [])
+  stream.onState({ active: false })
+  assert.equal(view.activePlay.value, null)
+  assert.deepEqual(view.pushes, ['/plays'])
+})
+
+test('host recovery with cleared snapshot exits the runtime and clears activePlay', (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  const stream = view.streams[0]!
+  stream.onState(running)
+  assert.equal(view.content()[1]?.type, view.game)
+  stream.onState({ ...running, waitingForHost: true })
+  assert.equal(view.content()[1]?.children, 'gameRuntime.reconnecting')
+  stream.onState({ active: true, authorized: true, waitingForHost: false, gameSessionId: null, snapshot: null })
+  assert.equal(view.activePlay.value, null)
+  assert.deepEqual(view.pushes, ['/plays'])
+})
+
+test('stop clears activePlay when backend reports session already revoked or unauthorized', async (t) => {
+  for (const code of ['NOT_OPERATOR', 'SESSION_REVOKED', 'CONTROL_NOT_AUTHORIZED']) {
+    const view = mount()
+    t.after(view.unmount)
+    view.send.mock.mockImplementationOnce(async () => {
+      throw Object.assign(new Error(code), { code })
+    })
+    await view.root().props?.onStop()
+    assert.equal(view.activePlay.value, null)
+    assert.deepEqual(view.pushes, ['/plays'])
+  }
+})
+
+test('transient hostStatusKnown=false empty status keeps activePlay and stop control', (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  const stream = view.streams[0]!
+  stream.onState(running)
+  assert.equal(view.content()[1]?.type, view.game)
+  stream.onState({ active: true, authorized: true, hostStatusKnown: false, gameSessionId: null, snapshot: null })
+  assert.ok(view.activePlay.value)
+  assert.equal(view.root().props?.stoppable, true)
+  assert.deepEqual(view.pushes, [])
+  stream.onState(running)
+  assert.equal(view.content()[1]?.type, view.game)
+})

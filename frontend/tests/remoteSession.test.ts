@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+import * as vue from 'vue'
+import ts from 'typescript'
 
 import {
   barView,
@@ -245,4 +249,47 @@ test('operator auto-navigates to /devices once per session, including from /remo
   // 回到 idle 后清空记忆
   stepAutoNavigate(memo, deriveUiState(status({ active: false, phase: 'idle' })), null, '/remote')
   assert.equal(memo.handledKey, null)
+})
+
+test('useRemoteSession endedRole stays reactive across consecutive operator and owner sessions', async () => {
+  const source = readFileSync(new URL('../src/composables/useRemoteSession.ts', import.meta.url), 'utf8')
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  })
+  const queue: RemoteSessionStatus[] = [
+    status({ role: 'operator', phase: 'active', sessionId: 's-op', authorized: true }),
+    status({ active: false, role: null, phase: 'ended', sessionId: 's-op', lastError: 'host-offline' }),
+    status({ role: 'owner', phase: 'active', sessionId: 's-own', authorized: true }),
+    status({ active: false, role: null, phase: 'ended', sessionId: 's-own', lastError: 'host-stop' }),
+  ]
+  const apiMock = {
+    EMPTY_REMOTE_SESSION_STATUS,
+    getRemoteSessionStatus: async () => queue.shift() || EMPTY_REMOTE_SESSION_STATUS,
+  }
+  const imports: Record<string, unknown> = {
+    vue,
+    '../api/remoteSession': apiMock,
+    '../remote/remoteSessionState': { deriveUiState, pollIntervalMs },
+    '../remote/remoteEnded': { stepEndedGate },
+  }
+  const exports = {} as { useRemoteSession: () => { refresh: () => Promise<void>; endedRole: vue.ComputedRef<RemoteSessionStatus['role']>; endedSessionId: vue.ComputedRef<string | null> } }
+  runInNewContext(outputText, {
+    exports,
+    setTimeout,
+    clearTimeout,
+    require: (id: string) => {
+      assert.ok(id in imports, `unexpected import: ${id}`)
+      return imports[id]
+    },
+  })
+  const session = exports.useRemoteSession()
+  await session.refresh()
+  await session.refresh()
+  assert.equal(session.endedSessionId.value, 's-op')
+  assert.equal(session.endedRole.value, 'operator')
+  await session.refresh()
+  assert.equal(session.endedRole.value, null)
+  await session.refresh()
+  assert.equal(session.endedSessionId.value, 's-own')
+  assert.equal(session.endedRole.value, 'owner')
 })

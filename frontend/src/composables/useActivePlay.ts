@@ -21,6 +21,8 @@ export interface ActivePlay {
   resumeWindow?: boolean;
   /** 主控端远程：分离式游戏在被控端运行，停止要发 game.stop 而不是停本机 */
   remoteHost?: boolean;
+  /** 主控端远程会话归属：仅在已进入主控远程模式下启动的玩法记录对应 sessionId */
+  remoteSessionId?: string | null;
 }
 
 const activePlay = ref<ActivePlay | null>(null);
