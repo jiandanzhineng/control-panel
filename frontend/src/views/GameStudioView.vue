@@ -37,7 +37,7 @@
         </div>
         <div ref="history" class="history">
           <div v-if="!project?.turns.length" class="welcome">
-            <h2>{{ current ? tr('想怎么改？', 'What would you change?') : tr('想玩什么游戏？', 'What would you like to play?') }}</h2>
+            <h2>{{ current ? tr('想怎么改？', 'What would you change?') : tr('你想做什么游戏？', 'What game would you like to make?') }}</h2>
             <button v-for="idea in ideas" :key="idea" :disabled="busy" @click="draft = idea; composer?.focus()">
               {{ idea }}<el-icon><TopRight /></el-icon>
             </button>
@@ -58,12 +58,15 @@
           </template>
           <p v-if="error" role="alert">{{ error }}</p>
         </div>
+        <p v-if="config.free" class="free-note">{{ freeNote }}</p>
         <div class="composer">
           <textarea v-model="draft" ref="composer" maxlength="6000" :disabled="busy"
             :placeholder="current ? tr('描述想修改的地方…', 'Describe a change…') : tr('描述玩法、画面或设备…', 'Describe your game…')"
             @keydown="keyDown" />
           <div>
-            <button class="model" :disabled="busy || player?.isLive()" @click="configure">{{ config.model || tr('配置 API', 'Set up API') }}</button>
+            <button class="model" :disabled="busy || player?.isLive()" @click="configure">
+              {{ config.free ? tr('免费 · DeepSeek Flash', 'Free · DeepSeek Flash') : config.model || tr('选择 AI 服务', 'Choose AI provider') }}
+            </button>
             <el-button v-if="generating" :icon="VideoPause" @click="cancel">{{ tr('取消', 'Cancel') }}</el-button>
             <el-button v-else type="primary" :disabled="busy || !draft.trim()" :icon="Promotion" @click="send()">{{ tr('发送', 'Send') }}</el-button>
           </div>
@@ -94,19 +97,32 @@
     <StudioPublish v-if="project && current" :open="publishing" :project="project" :game="current"
       @close="publishing = false" @published="published" />
     <el-dialog v-model="settings" :title="tr('模型设置', 'Model settings')" width="min(470px,94vw)"
-      append-to-body :close-on-click-modal="false" @closed="form.key = ''">
-      <el-form label-position="top" @submit.prevent>
-        <el-form-item :label="tr('API 地址（Chat Completions 兼容）', 'API URL (Chat Completions)')">
-          <el-input v-model="form.baseUrl" placeholder="https://api.example.com/v1" autocomplete="off" />
-        </el-form-item>
-        <el-form-item :label="tr('模型名称', 'Model')">
-          <el-input v-model="form.model" autocomplete="off" />
-        </el-form-item>
-        <el-form-item label="API Key">
-          <el-input v-model="form.key" type="password" autocomplete="new-password"
-            :placeholder="config.hasKey && config.baseUrl === form.baseUrl ? tr('已加密保存，留空不变', 'Encrypted · leave blank to keep') : tr('本机 HTTP 服务可留空', 'Optional for localhost HTTP')" />
-        </el-form-item>
-        <p class="privacy">{{ tr('发送时，近期对话和当前版本源码将提交给所选服务，费用由该服务收取。', 'Recent messages and current game source are sent to the selected provider. Its rates apply.') }}</p>
+      append-to-body :close-on-click-modal="false" @closed="resetKey">
+      <el-form label-position="top" :disabled="busy" @submit.prevent @input="formError = ''">
+        <el-radio-group v-model="provider" class="providers" :aria-label="tr('选择 AI 服务', 'Choose AI provider')" @change="resetKey">
+          <el-radio-button value="free">{{ tr('免费', 'Free') }}</el-radio-button>
+          <el-radio-button value="tako">Tako</el-radio-button>
+          <el-radio-button value="deepseek">DeepSeek</el-radio-button>
+          <el-radio-button value="custom">{{ tr('自定义', 'Custom') }}</el-radio-button>
+        </el-radio-group>
+        <template v-if="provider === 'free'">
+          <strong>DeepSeek Flash</strong>
+          <p class="privacy">{{ freeNote }}</p>
+        </template>
+        <template v-else>
+          <el-form-item v-if="provider === 'custom'" :label="tr('API 地址（Chat Completions 兼容）', 'API URL (Chat Completions)')">
+            <el-input v-model="form.baseUrl" placeholder="https://api.example.com/v1" autocomplete="off" @input="resetKey" />
+          </el-form-item>
+          <p v-else class="privacy">{{ form.baseUrl }}</p>
+          <el-form-item :label="tr('模型名称', 'Model')">
+            <el-input v-model="form.model" autocomplete="off" />
+          </el-form-item>
+          <el-form-item label="API Key">
+            <el-input :key="provider" v-model="apiKey" type="password" autocomplete="new-password"
+              :placeholder="keyPlaceholder" />
+          </el-form-item>
+          <p class="privacy">{{ tr('发送时，近期对话和当前版本源码将提交给所选服务，费用由该服务收取。', 'Recent messages and current game source are sent to the selected provider. Its rates apply.') }}</p>
+        </template>
         <p v-if="formError" role="alert">{{ formError }}</p>
       </el-form>
       <template #footer>
@@ -118,12 +134,19 @@
   </div>
 </template>
 
+<script lang="ts">
+// Restore the unsent draft once after visiting the account page, without persisting it.
+let loginDraft: { id?: string; text: string } | undefined
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Box, ChatLineRound, Check, Delete, Download, Loading, MoreFilled, Plus, Promotion, Setting, TopRight, Upload, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { getToken } from '../api/auth'
+import { useAuth } from '../composables/useAuth'
 import { call, type Config, type Project, type Summary } from '../game-studio/api'
 import StudioPlayer from '../game-studio/StudioPlayer.vue'
 import StudioLog from '../game-studio/StudioLog.vue'
@@ -143,8 +166,20 @@ const official = computed(() => !!current.value && isOfficial(current.value))
 const publishing = ref(false)
 const legacyHint = computed(() => tr('这版用的是旧接口，请让 AI 更新到新接口后再发布', 'This version uses the old API. Ask the AI to update it before publishing.'))
 const settings = ref(false), busy = ref(false), generating = ref(false)
-const config = ref<Config>({ baseUrl: '', model: '', hasKey: false })
-const form = ref({ baseUrl: '', model: '', key: '' })
+const config = ref<Config>({ baseUrl: '', model: '', hasKey: false, free: true })
+const freeNote = computed(() => tr('登录后可使用一些免费额度。用完后，请配置自己的 API 继续使用。',
+  'Sign in for some free credits. When they run out, set up your own API to continue.'))
+const takoUrl = 'https://tako.shiroha.tech/v1', deepseekUrl = 'https://api.deepseek.com'
+const provider = ref<'free' | 'tako' | 'deepseek' | 'custom'>('free')
+const drafts = ref(providerDrafts())
+const form = computed(() => drafts.value[provider.value])
+const apiKey = ref('')
+const keyPlaceholder = computed(() => {
+  if (config.value.hasKey && config.value.baseUrl === form.value.baseUrl.trim()) {
+    return tr('已加密保存，留空不变', 'Encrypted · leave blank to keep')
+  }
+  return provider.value === 'custom' ? tr('本机 HTTP 服务可留空', 'Optional for localhost HTTP') : ''
+})
 const draft = ref(''), pending = ref(''), error = ref(''), formError = ref('')
 const history = ref<HTMLElement>(), picker = ref<HTMLInputElement>(), composer = ref<HTMLTextAreaElement>()
 const ideas = computed(() => current.value ? [
@@ -170,17 +205,42 @@ async function run(task: () => Promise<void>) {
   } catch (e) { error.value = message(e) }
   finally { busy.value = false; generating.value = false; void scroll() }
 }
+function providerDrafts() {
+  return {
+    free: { baseUrl: '', model: '' },
+    tako: { baseUrl: takoUrl, model: 'deepseek-v4.1-flash' },
+    deepseek: { baseUrl: deepseekUrl, model: 'deepseek-v4.1-flash' },
+    custom: { baseUrl: '', model: '' },
+  }
+}
+function providerFor(url: string) {
+  const base = url.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '')
+  if (!base || base === takoUrl || base === 'https://tako.shiroha.tech/api/v1') return 'tako'
+  if (base === deepseekUrl || base === `${deepseekUrl}/v1`) return 'deepseek'
+  return 'custom'
+}
+function resetKey() {
+  apiKey.value = ''
+  formError.value = ''
+}
 function configure() {
   if (player.value?.isLive()) return
-  form.value = { baseUrl: config.value.baseUrl, model: config.value.model, key: '' }
-  formError.value = ''
+  const { baseUrl, model, free } = config.value
+  drafts.value = providerDrafts()
+  const saved = providerFor(baseUrl)
+  if (baseUrl) drafts.value[saved] = { baseUrl, model: model || drafts.value[saved].model }
+  provider.value = free ? 'free' : saved
+  resetKey()
   settings.value = true
 }
 async function save(clear: boolean) {
   if (busy.value) return
   busy.value = true
+  formError.value = ''
   try {
-    config.value = await call<Config>(clear ? 'clear' : 'configure', clear ? {} : form.value)
+    if (clear) config.value = await call<Config>('clear')
+    else if (provider.value === 'free') config.value = await call<Config>('selectFree')
+    else config.value = await call<Config>('configure', { ...form.value, key: apiKey.value })
     settings.value = false
   } catch (e) { formError.value = message(e) }
   finally { busy.value = false }
@@ -254,16 +314,34 @@ async function fileAction(action: string) {
 function keyDown(event: KeyboardEvent) {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void send() }
 }
+async function login(expired = false) {
+  try {
+    await ElMessageBox.confirm(tr('使用免费额度需要先登录账号，现在去登录吗？', 'Sign in to use free credits. Go to sign in now?'),
+      tr('未登录', 'Not signed in'), { confirmButtonText: tr('去登录', 'Sign in'), type: 'info' })
+  } catch { return }
+  const { authState, checkSession } = useAuth()
+  if (expired && authState.status === 'authed') void checkSession()
+  loginDraft = { id: project.value?.id, text: draft.value }
+  if (await router.push('/account')) loginDraft = undefined
+}
 // The draft is cleared only once its text was sent successfully. Cancel or failure keeps it.
 function send(prompt = draft.value.trim(), clearsDraft = true) {
   if (!prompt || busy.value) return
-  if (!config.value.model) return configure()
+  if (!config.value.free && !config.value.model) return configure()
   const sent = draft.value
   return run(async () => {
+    const token = config.value.free ? getToken()?.trim() : undefined
+    if (config.value.free && !token) return login()
     generating.value = true
     pending.value = prompt
     void scroll()
-    project.value = await call<Project>('chat', { prompt, id: project.value?.id })
+    try {
+      project.value = await call<Project>('chat', { prompt, id: project.value?.id, ...(token && { token }) })
+    } catch (e) {
+      if ((e as Error & { code?: string }).code !== 'AUTH_REQUIRED') throw e
+      generating.value = false
+      return login(true)
+    }
     if (clearsDraft && draft.value === sent) draft.value = ''
     await refresh()
   })
@@ -278,7 +356,11 @@ async function cancel() {
 onMounted(() => run(async () => {
   config.value = await call<Config>('config')
   await refresh()
-  if (library.value[0]) project.value = await call<Project>('get', { id: library.value[0].id })
+  const restore = loginDraft
+  loginDraft = undefined
+  if (restore) draft.value = restore.text
+  const id = restore ? restore.id : library.value[0]?.id
+  if (id) project.value = await call<Project>('get', { id })
 }))
 onBeforeRouteLeave(async () => {
   if (player.value?.isLive()) return player.value.stop()
@@ -310,6 +392,10 @@ button { cursor:pointer; border:0; background:none; font:inherit; text-align:lef
 .version { font-size:13px }
 .asked { margin:0 0 10px; padding-left:20px; font-size:13px; color:var(--text-secondary) }
 .version:disabled { color:var(--text-muted); cursor:default }
+.free-note { margin:0 16px; font-size:12px; line-height:1.6; color:var(--text-muted); text-wrap:balance }
+.providers { display:flex; flex-wrap:nowrap; margin-bottom:18px }
+.providers :deep(.el-radio-button) { flex:1 }
+.providers :deep(.el-radio-button__inner) { width:100%; padding-inline:4px }
 .composer { margin:14px; border:1px solid var(--border-strong); border-radius:8px; padding:12px }
 .composer:focus-within { border-color:var(--accent) }
 textarea { width:100%; height:74px; background:none; font:14px/1.6 var(--font-sans); color:var(--text-primary); outline:none; border:0; resize:none }

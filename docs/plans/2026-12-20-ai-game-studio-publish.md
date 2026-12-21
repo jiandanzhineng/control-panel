@@ -81,3 +81,10 @@
 - PC：`E:\smart\project\worktrees\control-panel-pc-ai-game-studio`，分支 `feat/pc-ai-game-studio`。
 - 手机：`E:\smart\project\worktrees\control_panel_mobile-ai-game-studio`，分支 `feat/ai-game-studio`，从 `upstream/master` 拉出。
 - 手机端的提示词文本与 PC 的 `electron/game-studio/game.js` 保持一致。改动时两边同步。
+
+## 6. 模型服务与免费额度（2026-12-21）
+
+- 与手机端 `c61d596`、`137c8a9` 同步。「用 AI 做游戏」提供免费、Tako、DeepSeek、自定义四个选项。首次使用或清除配置后默认免费；配置损坏或读取失败时需重新选择，不自动转发对话。
+- 免费模式固定请求 `https://mqtt.undersilicon.cn:8790/v1/game-studio/chat/completions`，模型为 `deepseek-v4.1-flash`（旧客户端发 `deepseek-v4-flash` 由中转兼容转发）；免费、Tako、DeepSeek 预设默认模型均为 `deepseek-v4.1-flash`。渲染进程在发送时从账号登录状态读取令牌，仅随本次请求传入主进程，工坊不写入配置、作品或诊断日志。
+- 账号令牌不与个人 API 地址混用。切回免费时保留原地址、模型和加密密钥；切换服务或修改自定义地址时清空临时输入的密钥。发送前检查全部消息（含历史对话和当前源码），发现登录令牌或已保存的个人密钥就拦截。
+- 免费服务返回 401 时引导重新登录（`AUTH_REQUIRED`）；429 且 `x-studio-limit: global` 时提示额度用完、改用个人 API（`FREE_QUOTA`），其他 429 提示稍后再试（`BUSY`）；5xx 提示服务暂不可用（`FREE_UNAVAILABLE`）。

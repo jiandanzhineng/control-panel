@@ -6,6 +6,14 @@ const { buildPackage, newGameId, GAME_ID } = require('./package');
 const { createClient } = require('./publish');
 
 const projectId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+const FREE_CONFIG = { baseUrl: 'https://mqtt.undersilicon.cn:8790/v1/game-studio', model: 'deepseek-v4.1-flash', free: true };
+const freeErrors = {
+  AUTH_REQUIRED: '未登录或登录已失效，请重新登录',
+  FREE_QUOTA: '免费额度已用完，请在「模型设置」中配置自己的 API 继续使用。',
+  BUSY: '正在保存或生成作品，请稍后再试',
+  FREE_UNAVAILABLE: '免费服务暂时不可用，请稍后重试。',
+};
+const freeError = code => Object.assign(new Error(freeErrors[code]), { code });
 
 function endpoint(value) {
   let url;
@@ -20,7 +28,7 @@ function endpoint(value) {
 }
 
 async function complete(config, key, messages, signal, onStatus) {
-  const response = await fetch(endpoint(config.baseUrl), {
+  const response = await fetch(endpoint(config.free ? FREE_CONFIG.baseUrl : config.baseUrl), {
     method: 'POST', redirect: 'error', signal,
     headers: { 'Content-Type': 'application/json', ...(key && { Authorization: `Bearer ${key}` }) },
     body: JSON.stringify({ model: config.model, stream: false, messages }),
@@ -28,6 +36,11 @@ async function complete(config, key, messages, signal, onStatus) {
   onStatus(response.status);
   if (!response.ok) {
     await response.body?.cancel();
+    if (config.free) {
+      if (response.status === 401) throw freeError('AUTH_REQUIRED');
+      if (response.status === 429) throw freeError(response.headers.get('x-studio-limit') === 'global' ? 'FREE_QUOTA' : 'BUSY');
+      if (response.status >= 500) throw freeError('FREE_UNAVAILABLE');
+    }
     throw new Error(`模型请求失败 (HTTP ${response.status})，请检查地址、模型、密钥和额度`);
   }
   const chunks = [];
@@ -85,13 +98,25 @@ function createStore(directory, secureStorage, completion = complete, record = (
     return rows.sort((a, b) => b.updated - a.updated);
   }
   async function config() {
-    try { return JSON.parse(await fs.readFile(configFile, 'utf8')); }
-    catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      return { baseUrl: '', model: '', secret: '' };
+    try {
+      const cfg = JSON.parse(await fs.readFile(configFile, 'utf8'));
+      if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return {};
+      if (['baseUrl', 'model', 'secret'].some(field => cfg[field] != null && typeof cfg[field] !== 'string')) return {};
+      return { ...cfg, free: cfg.free === true };
+    } catch (error) {
+      // Never reroute a personal conversation to the free service on a read or parse failure.
+      return error.code === 'ENOENT' ? { free: true } : {};
     }
   }
-  const publicConfig = ({ baseUrl, model, secret }) => ({ baseUrl, model, hasKey: Boolean(secret) });
+  const publicConfig = cfg => ({
+    baseUrl: cfg.baseUrl || '', model: cfg.model || '', hasKey: Boolean(cfg.secret), free: cfg.free === true,
+  });
+  async function selectFree() {
+    const prev = await config();
+    const next = { ...prev, free: true };
+    await atomicWrite(configFile, next);
+    return publicConfig(next);
+  }
   async function configure({ baseUrl, model, key = '' }) {
     baseUrl = baseUrl.trim();
     model = model.trim();
@@ -108,7 +133,7 @@ function createStore(directory, secureStorage, completion = complete, record = (
     } else if (!address.startsWith('http:')) {
       throw new Error('请为这个 API 地址输入密钥');
     }
-    const next = { baseUrl, model, secret };
+    const next = { ...prev, baseUrl, model, secret, free: false };
     await atomicWrite(configFile, next);
     return publicConfig(next);
   }
@@ -177,6 +202,7 @@ function createStore(directory, secureStorage, completion = complete, record = (
   }
   async function update(method, data, attempt) {
     if (method === 'configure') return configure(data);
+    if (method === 'selectFree') return selectFree();
     if (method === 'clear') {
       await fs.unlink(configFile).catch(e => { if (e.code !== 'ENOENT') throw e; });
       return publicConfig(await config());
@@ -202,13 +228,22 @@ function createStore(directory, secureStorage, completion = complete, record = (
         if (!prompt || prompt.length > 6000) throw new Error('请输入 1 到 6000 字的描述');
         generation = new AbortController();
         const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(180000)]);
-        const cfg = await config();
+        const saved = await config();
+        const free = saved.free === true;
+        // The renderer may have stale settings. Never pair a login token with a personal URL.
+        if (free !== (data.token != null) || (free && typeof data.token !== 'string')) throw new Error('请先配置模型');
+        const cfg = free ? { ...FREE_CONFIG } : saved;
         if (!cfg.model) throw new Error('请先配置模型');
-        const key = cfg.secret ? secureStorage.decryptString(Buffer.from(cfg.secret, 'base64')) : '';
-        if (key && prompt.includes(key)) throw new Error('不要在对话中输入密钥');
+        const personalKey = saved.secret ? secureStorage.decryptString(Buffer.from(saved.secret, 'base64')) : '';
+        const key = free ? data.token.trim() : personalKey;
+        if (free && !key) throw freeError('AUTH_REQUIRED');
+        const messages = buildMessages(project, prompt);
+        if (messages.some(({ content }) => (key && content.includes(key)) || (personalKey && content.includes(personalKey)))) {
+          throw new Error('不要在对话中输入密钥');
+        }
         try {
           attempt.reason = 'request';
-          const raw = await completion(cfg, key, buildMessages(project, prompt), signal, status => {
+          const raw = await completion(cfg, key, messages, signal, status => {
             attempt.status = status;
             attempt.reason = 'response';
             record('chat.http', { ...attempt, reason: undefined, ms: Date.now() - attempt.start });
@@ -265,4 +300,4 @@ function createStore(directory, secureStorage, completion = complete, record = (
   };
 }
 
-module.exports = { createStore, endpoint };
+module.exports = { createStore, endpoint, complete, FREE_CONFIG };

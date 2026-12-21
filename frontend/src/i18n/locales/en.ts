@@ -13,7 +13,7 @@ const en = {
     devices: 'Devices',
     freeConsole: 'Free console',
     plays: 'Library',
-    studio: 'AI Game Studio',
+    studio: 'Make Games with AI',
     remote: 'Remote',
     browser: 'Game site',
     groupSystem: 'System',
