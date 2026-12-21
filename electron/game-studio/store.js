@@ -4,6 +4,9 @@ const { createHash, randomUUID } = require('node:crypto');
 const { checkGame, parseReply, buildMessages } = require('./game');
 const { buildPackage, newGameId, GAME_ID } = require('./package');
 const { createClient } = require('./publish');
+const { abortable, createWatchdog, readStream, timeoutError, TRUNCATED, IDLE_MS } = require('./stream');
+
+const TOTAL_MS = 15 * 60 * 1000;
 
 const projectId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const FREE_CONFIG = { baseUrl: 'https://mqtt.undersilicon.cn:8790/v1/game-studio', model: 'deepseek-v4.1-flash', free: true };
@@ -27,36 +30,78 @@ function endpoint(value) {
   return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
 }
 
-async function complete(config, key, messages, signal, onStatus) {
-  const response = await fetch(endpoint(config.free ? FREE_CONFIG.baseUrl : config.baseUrl), {
-    method: 'POST', redirect: 'error', signal,
-    headers: { 'Content-Type': 'application/json', ...(key && { Authorization: `Bearer ${key}` }) },
-    body: JSON.stringify({ model: config.model, stream: false, messages }),
-  });
-  onStatus(response.status);
-  if (!response.ok) {
-    await response.body?.cancel();
-    if (config.free) {
-      if (response.status === 401) throw freeError('AUTH_REQUIRED');
-      if (response.status === 429) throw freeError(response.headers.get('x-studio-limit') === 'global' ? 'FREE_QUOTA' : 'BUSY');
-      if (response.status >= 500) throw freeError('FREE_UNAVAILABLE');
+// Streams the reply (stream: true). Times out after IDLE_MS without response headers or
+// without any body byte; the caller's signal carries cancel and the total limit.
+// A personal provider that rejects stream (400/422) is retried once without stream.
+async function complete(config, key, messages, signal, onStatus = () => {}, onProgress = () => {},
+  { idleMs = IDLE_MS, progressMs } = {}) {
+  const url = endpoint(config.free ? FREE_CONFIG.baseUrl : config.baseUrl);
+  const watchdog = createWatchdog(signal);
+  const fail = () => config.free ? freeError('FREE_UNAVAILABLE') : new Error('模型服务中断，请稍后重试');
+  const send = stream => {
+    watchdog.arm(idleMs);
+    return fetch(url, {
+      method: 'POST', redirect: 'error', signal: watchdog.signal,
+      headers: { 'Content-Type': 'application/json',
+        Accept: stream ? 'text/event-stream, application/json' : 'application/json',
+        ...(key && { Authorization: `Bearer ${key}` }) },
+      body: JSON.stringify({ model: config.model,
+        ...(stream && { stream: true }),
+        ...(stream && !config.free && { stream_options: { include_usage: true } }), messages }),
+    });
+  };
+  try {
+    let stream = true;
+    let response = await send(true);
+    onStatus(response.status);
+    if (!config.free && (response.status === 400 || response.status === 422)) {
+      await response.body?.cancel().catch(() => {});
+      stream = false;
+      response = await send(false);
+      onStatus(response.status);
     }
-    throw new Error(`模型请求失败 (HTTP ${response.status})，请检查地址、模型、密钥和额度`);
-  }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      if (config.free) {
+        if (response.status === 401) throw freeError('AUTH_REQUIRED');
+        if (response.status === 429) throw freeError(response.headers.get('x-studio-limit') === 'global' ? 'FREE_QUOTA' : 'BUSY');
+        if (response.status >= 500) throw freeError('FREE_UNAVAILABLE');
+      }
+      throw new Error(`模型请求失败 (HTTP ${response.status})，请检查地址、模型、密钥和额度`);
+    }
+    if (!response.body) throw new Error('接口未返回兼容的对话响应');
+    // A provider without streaming support answers with the old JSON body.
+    const json = !stream || /application\/json/i.test(response.headers.get('content-type') || '');
+    const text = json
+      ? await readJson(response, watchdog, idleMs)
+      : await readStream(response, { signal: watchdog.signal, arm: watchdog.arm, fail, onProgress, idleMs, progressMs });
+    if (typeof text !== 'string' || !text.trim() || (key && text.includes(key))) throw new Error('模型响应为空或包含敏感信息');
+    return text;
+  } catch (error) {
+    if (watchdog.fired() && !signal?.aborted) throw timeoutError();
+    throw error;
+  } finally { watchdog.stop(); }
+}
+
+async function readJson(response, watchdog, idleMs) {
+  const reader = response.body.getReader();
   const chunks = [];
   let bytes = 0;
-  for await (const chunk of response.body) {
-    bytes += chunk.length;
-    if (bytes > 2 * 1024 * 1024) throw new Error('模型响应过大');
-    chunks.push(chunk);
-  }
+  try {
+    for (;;) {
+      watchdog.arm(idleMs);
+      const { done, value } = await abortable(reader.read(), watchdog.signal);
+      if (done) break;
+      bytes += value.length;
+      if (bytes > 2 * 1024 * 1024) throw new Error('模型响应过大');
+      chunks.push(value);
+    }
+  } finally { reader.cancel().catch(() => {}); }
   let choice;
   try { choice = JSON.parse(Buffer.concat(chunks).toString('utf8')).choices[0]; }
   catch { throw new Error('接口未返回兼容的对话响应'); }
-  const text = choice?.message?.content;
-  if (choice?.finish_reason === 'length') throw new Error('模型输出被截断，请简化需求或换用支持更长输出的模型');
-  if (typeof text !== 'string' || !text.trim() || (key && text.includes(key))) throw new Error('模型响应为空或包含敏感信息');
-  return text;
+  if (choice?.finish_reason === 'length') throw new Error(TRUNCATED);
+  return choice?.message?.content;
 }
 
 async function atomicWrite(file, data) {
@@ -202,7 +247,7 @@ function createStore(directory, secureStorage, completion = complete, record = (
     await save();
     return { project, submission: { submissionId: entry.submissionId, status: entry.status } };
   }
-  async function update(method, data, attempt) {
+  async function update(method, data, attempt, onProgress) {
     if (method === 'configure') return configure(data);
     if (method === 'selectFree') return selectFree();
     if (method === 'clear') {
@@ -214,7 +259,9 @@ function createStore(directory, secureStorage, completion = complete, record = (
       record('game.delete', { project: data.id });
       return;
     }
+    const controller = method === 'chat' ? (generation = new AbortController()) : null;
     const project = data.id ? await read(data.id) : { id: randomUUID(), versions: [], turns: [], current: 0 };
+    if (controller?.signal.aborted) throw new Error('已取消生成');
     if (method === 'export' || method === 'publish') return release(method, project, data, attempt);
     if (method === 'checkout') {
       const chosen = project.versions.find(v => v.version === data.version);
@@ -228,9 +275,9 @@ function createStore(directory, secureStorage, completion = complete, record = (
         Object.assign(attempt, { project: project.id, base: project.current, reason: 'config' });
         record('chat.begin', { ...attempt, reason: undefined, chars: prompt?.length });
         if (!prompt || prompt.length > 6000) throw new Error('请输入 1 到 6000 字的描述');
-        generation = new AbortController();
-        const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(180000)]);
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(TOTAL_MS)]);
         const saved = await config();
+        if (controller.signal.aborted) throw new Error('已取消生成');
         const free = saved.free === true;
         // The renderer may have stale settings. Never pair a login token with a personal URL.
         if (free !== (data.token != null) || (free && typeof data.token !== 'string')) throw new Error('请先配置模型');
@@ -251,13 +298,14 @@ function createStore(directory, secureStorage, completion = complete, record = (
             attempt.status = status;
             attempt.reason = 'response';
             record('chat.http', { ...attempt, reason: undefined, ms: Date.now() - attempt.start });
-          });
+          }, onProgress);
           signal.throwIfAborted();
           record('chat.reply', { ...attempt, reason: undefined, chars: raw.length, ms: Date.now() - attempt.start });
           attempt.reason = 'validation';
           result = parseReply(raw);
         } catch (error) {
-          if (signal.aborted) {
+          // error.timeout: the connect/idle watchdog or the relay's STUDIO_TIMEOUT event.
+          if (signal.aborted || (error?.timeout && !generation.signal.aborted)) {
             attempt.reason = generation.signal.aborted ? undefined : 'timeout';
             throw new Error(generation.signal.aborted ? '已取消生成' : '模型响应超时');
           }
@@ -286,7 +334,8 @@ function createStore(directory, secureStorage, completion = complete, record = (
     });
     return project;
   }
-  return async (method, data = {}) => {
+  // onProgress({ thinking, lines }) receives chat streaming progress.
+  return async (method, data = {}, onProgress = () => {}) => {
     if (method === 'config') return publicConfig(await config());
     if (method === 'list') return list();
     if (method === 'get') return read(data.id);
@@ -294,7 +343,7 @@ function createStore(directory, secureStorage, completion = complete, record = (
     if (writing) throw new Error('正在保存或生成作品，请稍后再试');
     writing = true;
     const attempt = { trace: randomUUID(), start: Date.now(), reason: 'storage' };
-    try { return await update(method, data, attempt); }
+    try { return await update(method, data, attempt, onProgress); }
     catch (error) {
       if (method === 'chat') record(generation?.signal.aborted ? 'chat.cancelled' : 'chat.failed',
         { ...attempt, ms: Date.now() - attempt.start });

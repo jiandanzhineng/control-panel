@@ -17,6 +17,12 @@ function trusted(event, win, method) {
     (!method.startsWith('devices.') || (win.isVisible() && !win.isMinimized()));
 }
 
+// Progress goes only to the frame that started the chat, and only as two counts.
+function sendProgress(sender, { thinking, lines }) {
+  if (sender.isDestroyed() || !Number.isSafeInteger(thinking) || !Number.isSafeInteger(lines)) return;
+  sender.send('game-studio:progress', { thinking, lines });
+}
+
 module.exports = function register({ electron, getWindow, hardware, directory, subscribe }) {
   const { record, recent } = createDiagnostics(directory);
   // Local saved devices only: the console list already drops virtual, remote and projected devices.
@@ -50,6 +56,7 @@ module.exports = function register({ electron, getWindow, hardware, directory, s
       if (method === 'userDevices') return { value: localDevices().map(d => ({ name: deviceName(d), capabilities: studioCapabilities(d) })) };
       if (method === 'authorPage') return { value: await electron.shell.openExternal(AUTHOR_PAGE) };
       if (method === 'export') return { value: await exportZip(data) };
+      if (method === 'chat') return { value: await store(method, data, progress => sendProgress(event.sender, progress)) };
       if (!method.startsWith('devices.')) return { value: await store(method, data) };
       try {
         const value = await devices(method, data);
