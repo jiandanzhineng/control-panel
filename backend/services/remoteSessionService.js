@@ -1140,7 +1140,7 @@ class RemoteSessionService {
     }
     if (!this._isAuthorized(state, gameStatus)) return 'pending-authorization';
     // 已授权但任一条链路断开（MQTT 重连/房主宽限期）→ 重连中
-    const connected = !!gameStatus?.connected && !!projectionStatus?.connected;
+    const connected = !!gameStatus?.connected && !!projectionStatus?.connected && !gameStatus?.waitingForHost;
     return connected ? 'active' : 'reconnecting';
   }
 

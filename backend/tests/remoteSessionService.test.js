@@ -605,6 +605,30 @@ describe('remote session service', () => {
     await operatorSession.stop();
   });
 
+  test('reports reconnecting on the operator side while waitingForHost during grace period', async () => {
+    const ctx = await setupActiveSession();
+    const { broker, ownerSession, operatorSession } = ctx;
+    expect(operatorSession.getStatus().phase).toBe('active');
+    const presenceTopic = 'rooms/room-game/presence/owner';
+    const sender = [...broker.clients][0];
+    sender.publish(presenceTopic, JSON.stringify({
+      protocolVersion: 1, roomSessionId: 'room-game:0', messageId: 'sess-off', type: 'client.presence',
+      senderConnectionEpoch: 'e1', sequence: 1, timestamp: '2026-10-06T00:00:00.000Z',
+      payload: { status: 'offline' },
+    }), {}, () => {});
+    await flush();
+    expect(operatorSession.getStatus().phase).toBe('reconnecting');
+    sender.publish(presenceTopic, JSON.stringify({
+      protocolVersion: 1, roomSessionId: 'room-game:0', messageId: 'sess-on', type: 'client.presence',
+      senderConnectionEpoch: 'e1', sequence: 2, timestamp: '2026-10-06T00:00:01.000Z',
+      payload: { status: 'online' },
+    }), {}, () => {});
+    await flush();
+    expect(operatorSession.getStatus().phase).toBe('active');
+    await ownerSession.stop();
+    await operatorSession.stop();
+  });
+
   test('never re-authorizes a member that was kicked', async () => {
     const ctx = await setupActiveSession();
     const { ownerSession, operatorSession, ownerGame } = ctx;

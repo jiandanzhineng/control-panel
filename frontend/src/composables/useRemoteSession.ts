@@ -18,6 +18,8 @@ interface RemoteSessionStoreState {
   endedAt: number
   /** 最近一次结束提示属于哪段会话（新会话开始后据此关掉旧提示） */
   endedSessionId: string | null
+  /** 结束那一刻的身份（ended 状态里 role 已被后端清空） */
+  endedRole: RemoteSessionStatus['role']
 }
 
 const state = reactive<RemoteSessionStoreState>({
@@ -29,6 +31,7 @@ const state = reactive<RemoteSessionStoreState>({
   endedReason: null,
   endedAt: 0,
   endedSessionId: null,
+  endedRole: null,
 })
 
 let timer: ReturnType<typeof setTimeout> | null = null
@@ -41,8 +44,6 @@ const gate = {
   liveSessionId: null as string | null,
   handledSessionId: null as string | null,
 }
-/** 结束那一刻的身份（ended 状态里 role 已被后端清空） */
-let endedRole: RemoteSessionStatus['role'] = null
 
 /** 结束状态会被轮询反复读到：只有从「进行中」再次进入 ended 才算新的一次 */
 function applyStatus(next: RemoteSessionStatus | null | undefined) {
@@ -56,11 +57,12 @@ function applyStatus(next: RemoteSessionStatus | null | undefined) {
     state.endedReason = reason
     state.endedAt = Date.now()
     state.endedSessionId = sessionId
-    endedRole = state.lastRole
+    state.endedRole = state.lastRole
   }
   if (next.phase === 'ended') return
   state.endedReason = null
   state.endedAt = 0
+  state.endedRole = null
 }
 
 function scheduleNext() {
@@ -148,7 +150,7 @@ export function useRemoteSession() {
     endedSessionId: computed(() => state.endedSessionId),
     sessionId: computed(() => state.status.sessionId ?? null),
     /** 结束那一刻的身份（ended 状态里 role 已被后端清空） */
-    endedRole: computed(() => endedRole),
+    endedRole: computed(() => state.endedRole),
     role: computed(() => state.status.role),
     phase: computed(() => state.status.phase),
     peer: computed(() => state.status.peer),

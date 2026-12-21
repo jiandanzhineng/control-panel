@@ -1666,7 +1666,14 @@ async function startOnControlledSide(id: string, launchParameters: Record<string
   // 本局会话 id：运行页与游戏库的停止/改参只认这一局，被控端重开同一游戏也不会误操作新局
   const gameSessionId = String(started?.result?.sessionId || started?.sessionId || '');
   if (gameSessionId) query.gameSessionId = gameSessionId;
-  setActivePlay({ carrierType: 'game', id, title: playTitle, remoteHost: true, resume: { name: 'game_remote_runtime', query } });
+  setActivePlay({
+    carrierType: 'game',
+    id,
+    title: playTitle,
+    remoteHost: true,
+    remoteSessionId: remoteSession.sessionId.value || null,
+    resume: { name: 'game_remote_runtime', query },
+  });
   router.push({ name: 'game_remote_runtime', query });
 }
 const startError = ref('');
@@ -1740,6 +1747,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
     const release = carrierType.value === 'game' ? releaseFromMeta(meta) : null;
     if (play.value !== meta) return;
     if (!(await occupyRemotePlayIfNeeded())) return;
+    const operatorRemoteSessionId = remoteSession.isOperatorRemote.value ? (remoteSession.sessionId.value || null) : null;
     const playTitle = title.value;
     const remoteHost = await resolveRemoteHostDecision().catch(() => { throw new Error(t('remoteHostRun.statusFailed')); });
     if (play.value !== meta) return;
@@ -1803,7 +1811,13 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
             hostQuery.voiceMicId = voiceMicId.value;
           }
         }
-        setActivePlay({ carrierType: 'game', id, title: playTitle, resume: { name: 'game_runtime', query: hostQuery } });
+        setActivePlay({
+          carrierType: 'game',
+          id,
+          title: playTitle,
+          ...(operatorRemoteSessionId ? { remoteSessionId: operatorRemoteSessionId } : {}),
+          resume: { name: 'game_runtime', query: hostQuery },
+        });
         router.push({ name: 'game_runtime', query: hostQuery });
         return;
       }
@@ -1827,7 +1841,13 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
         resumeQuery.voicePhraseLabel = voicePhraseText.value;
         resumeQuery.voiceMicId = voiceMicId.value;
       }
-      setActivePlay({ carrierType: 'game', id, title: playTitle, resume: { name: 'game_current', query: resumeQuery } });
+      setActivePlay({
+        carrierType: 'game',
+        id,
+        title: playTitle,
+        ...(operatorRemoteSessionId ? { remoteSessionId: operatorRemoteSessionId } : {}),
+        resume: { name: 'game_current', query: resumeQuery },
+      });
       router.push({ name: 'game_current', query: resumeQuery });
     } else {
       const res = await fetch(`/api/plugins/${encodeURIComponent(playId.value)}/activate`, {
@@ -1857,7 +1877,13 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
         roles: mappedRoles(deviceMapping),
         device_count: mappedDeviceCount(deviceMapping),
       });
-      setActivePlay({ carrierType: 'plugin', id: playId.value, title: playTitle, resume: { name: 'plugin_run', params: { id: playId.value } } });
+      setActivePlay({
+        carrierType: 'plugin',
+        id: playId.value,
+        title: playTitle,
+        ...(operatorRemoteSessionId ? { remoteSessionId: operatorRemoteSessionId } : {}),
+        resume: { name: 'plugin_run', params: { id: playId.value } },
+      });
       router.push({ name: 'plugin_run', params: { id: playId.value } });
     }
   } catch (e: any) {

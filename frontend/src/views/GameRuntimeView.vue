@@ -58,7 +58,8 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import PlayCarrierShell from '../components/PlayCarrierShell.vue'
 import PlayParamsForm from '../components/PlayParamsForm.vue'
-import { clearActivePlay, setActivePlay } from '../composables/useActivePlay'
+import { clearActivePlay, setActivePlay, useActivePlay } from '../composables/useActivePlay'
+import { useRemoteSession } from '../composables/useRemoteSession'
 import { listenDeviceButtonPress } from '../composables/useButtonStart'
 import { listenVoicePhrase } from '../composables/useVoiceStart'
 import { DEFAULT_MIC_ID } from '../play/voiceStart'
@@ -86,6 +87,8 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{ params: [value: Record<string, unknown>] }>()
 const { t } = useI18n(); const route = useRoute(); const router = useRouter()
+const { activePlay } = useActivePlay()
+const remoteSession = useRemoteSession()
 const localSnapshot = ref<GameRuntimeSnapshot | null>(null)
 const localActive = ref(false)
 const attachedRemote = ref(false)
@@ -173,7 +176,16 @@ function applyStatus(status: any) {
   if (gameId) void ensurePagePath(gameId, status?.gamePath, status?.release)
   // 被控端 attach 远程局时不写本地 activePlay 恢复记录，避免下次启动误“继续上局”。
   if (localActive.value && gameId && status?.source !== 'remote') {
-    setActivePlay({ carrierType: 'game', id: gameId, title: status.snapshot?.title || gameId || t('gameRuntime.title'), resume: { name: 'game_runtime', query: { id: gameId } } })
+    const existing = activePlay.value
+    const remoteSessionId = (existing?.carrierType === 'game' && existing.id === gameId && existing.remoteSessionId)
+      || (remoteSession.isOperatorRemote.value ? (remoteSession.sessionId.value || null) : null)
+    setActivePlay({
+      carrierType: 'game',
+      id: gameId,
+      title: status.snapshot?.title || gameId || t('gameRuntime.title'),
+      ...(remoteSessionId ? { remoteSessionId } : {}),
+      resume: { name: 'game_runtime', query: { id: gameId } },
+    })
   }
   if (wasRemote && !localActive.value && props.navigateOnEnd && props.source === 'local') {
     attachedRemote.value = false

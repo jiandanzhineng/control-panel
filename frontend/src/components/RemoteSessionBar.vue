@@ -86,10 +86,11 @@ import { ElMessageBox, ElMessage } from 'element-plus'
 import { ArrowDown } from '@element-plus/icons-vue'
 import { useRemoteSession } from '../composables/useRemoteSession'
 import { useOwnerRemoteGame } from '../composables/useOwnerRemoteGame'
+import { clearActivePlay, useActivePlay } from '../composables/useActivePlay'
 import { barView, barVisible, stepAutoNavigate } from '../remote/remoteSessionState'
 import { peerLabel, formatClock, latencyValue, detailText as detailTextOf } from '../remote/remoteSessionFormat'
 import { endReasonKey, isStaleEndedNotice, shouldAutoReturn } from '../remote/remoteEnded'
-import { playEndedMessageKey, preemptedLocalPlay, playLabel } from '../remote/remotePlay'
+import { playEndedMessageKey, preemptedLocalPlay, playLabel, shouldClearActivePlayOnRemoteEnd } from '../remote/remotePlay'
 import {
   OWNER_GAME_RUNTIME_PATH,
   ownerGameKey,
@@ -102,6 +103,7 @@ import { router } from '../router'
 const { t } = useI18n()
 const session = useRemoteSession()
 const ownerGame = useOwnerRemoteGame()
+const { activePlay } = useActivePlay()
 
 const ui = computed(() => session.ui.value)
 const visible = computed(() => barVisible(ui.value))
@@ -174,12 +176,31 @@ function onViewGame() {
 // 提示只属于刚结束的那段会话：提示还开着时又开始了新会话，就关掉它、也不再跳页。
 let openEndedSessionId: string | null | undefined
 const currentSession = () => ({ phase: session.phase.value, sessionId: session.sessionId.value })
+
+function clearRemoteOperatorActivePlay(endedSessionId?: string | null, endedPlayGameId?: string | null) {
+  if (shouldClearActivePlayOnRemoteEnd(activePlay.value, { sessionEnded: true, endedSessionId, endedPlayGameId })) {
+    const isPlugin = activePlay.value?.carrierType === 'plugin'
+    clearActivePlay()
+    if (isPlugin) void window.pluginApi?.stopCurrent?.().catch(() => {})
+  }
+}
+
+watch(() => [ui.value.isOperator, session.sessionId.value] as const, ([isOp], prev) => {
+  const [wasOp, prevSessionId] = prev || [false, null]
+  if (wasOp && !isOp) {
+    clearRemoteOperatorActivePlay(prevSessionId)
+  }
+})
+
 watch(() => session.endedAt.value, async (at) => {
   if (!at) return
   const role = session.endedRole.value
   const reason = session.endedReason.value
   const endedSessionId = session.endedSessionId.value
   session.clearEnded()
+  if (role === 'operator') {
+    clearRemoteOperatorActivePlay(endedSessionId)
+  }
   const key = endReasonKey(reason)
   if (key === 'none') return
   openEndedSessionId = endedSessionId
@@ -205,11 +226,25 @@ watch(() => session.localPlay.value, async (next, previous) => {
   try {
     const play = preemptedLocalPlay(previous, next)
     if (!play) return
-    const message = t(playEndedMessageKey(session.playEndedReason.value), { game: playLabel(play) })
-    await ElMessageBox.alert(message, t('remoteSession.end.title'), { type: 'warning' }).catch(() => {})
+    const sessionStillLive = ui.value.live
+    if (sessionStillLive) {
+      const message = t(playEndedMessageKey(session.playEndedReason.value), { game: playLabel(play) })
+      await ElMessageBox.alert(message, t('remoteSession.end.title'), { type: 'warning' }).catch(() => {})
+    }
     await stopLocalPlay(play.gameId)
+    if (shouldClearActivePlayOnRemoteEnd(activePlay.value, {
+      sessionEnded: !sessionStillLive,
+      endedSessionId: session.sessionId.value,
+      endedPlayGameId: play.gameId,
+    })) {
+      const isPlugin = activePlay.value?.carrierType === 'plugin'
+      clearActivePlay()
+      if (isPlugin) await window.pluginApi?.stopCurrent?.().catch(() => {})
+    }
     const path = router.currentRoute.value.path
-    if (path === '/plays/game/current' || path === '/plays/game/runtime') router.push('/plays')
+    if (path === '/plays/game/current' || path === '/plays/game/runtime' || path.startsWith('/plays/plugin/')) {
+      router.push('/plays')
+    }
   } catch (_) { /* 提示失败不影响远程条 */ }
 })
 
