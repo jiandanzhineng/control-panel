@@ -11,7 +11,7 @@ import (
 )
 
 func (a *App) isOfficialPublisher(authorID string, authorIsAdmin bool) bool {
-	return authorIsAdmin && authorID != "" && authorID != reviewActor && slices.Contains(a.config.OfficialPublisherIDs, authorID)
+	return authorIsAdmin && authorID != "" && !isReviewActor(authorID) && slices.Contains(a.config.OfficialPublisherIDs, authorID)
 }
 
 // Only the authorized local review socket creates these submissions (stageOfficial).
@@ -85,10 +85,12 @@ func (entry *RegistryEntry) setRegistryMetadata(official, rowTest bool, title st
 	entry.MinClientVersion = manifestText(entry.Manifest, "minClientVersion")
 }
 
+const legacyBundledGameID = "heart-rate-trainer"
+
 // This legacy submission predates first-party publishing. All four files
 // match the shipped sources. Never grant trust to its uploader or a new hash.
 func verifiedBundledRelease(entry RegistryEntry, owner gameIDOwnership) bool {
-	return !owner.Assigned && entry.ID == "heart-rate-trainer" && entry.Version == "1.0.0" &&
+	return !owner.Assigned && entry.ID == legacyBundledGameID && entry.Version == "1.0.0" &&
 		entry.PackageSHA256 == "1cac2cfd13e77a0c7a563f0feccaf1556b666042f37587a398f079c018658d49"
 }
 
