@@ -4,6 +4,16 @@
       <span class="remote-bar__stripe" />
       <span class="remote-bar__dot" :class="toneClass" />
       <span class="remote-bar__text">{{ text }}</span>
+      <el-button
+        v-if="showViewGame"
+        size="small"
+        type="primary"
+        plain
+        class="remote-bar__view-game"
+        @click="onViewGame"
+      >
+        {{ t('remoteSession.viewGame') }}
+      </el-button>
       <span v-if="latencyText" class="remote-bar__latency">{{ latencyText }}</span>
       <span class="remote-bar__spacer" />
 
@@ -75,19 +85,29 @@ import { useI18n } from 'vue-i18n'
 import { ElMessageBox, ElMessage } from 'element-plus'
 import { ArrowDown } from '@element-plus/icons-vue'
 import { useRemoteSession } from '../composables/useRemoteSession'
+import { useOwnerRemoteGame } from '../composables/useOwnerRemoteGame'
 import { barView, barVisible, stepAutoNavigate } from '../remote/remoteSessionState'
 import { peerLabel, formatClock, latencyValue, detailText as detailTextOf } from '../remote/remoteSessionFormat'
 import { endReasonKey, isStaleEndedNotice, shouldAutoReturn } from '../remote/remoteEnded'
 import { playEndedMessageKey, preemptedLocalPlay, playLabel } from '../remote/remotePlay'
+import {
+  OWNER_GAME_RUNTIME_PATH,
+  ownerGameKey,
+  shouldExitOwnerGame,
+  shouldOpenOwnerGame,
+  type OwnerGameState,
+} from '../remote/remoteOwnerGame'
 import { router } from '../router'
 
 const { t } = useI18n()
 const session = useRemoteSession()
+const ownerGame = useOwnerRemoteGame()
 
 const ui = computed(() => session.ui.value)
 const visible = computed(() => barVisible(ui.value))
 const busy = computed(() => session.busy.value)
 const showMask = computed(() => ui.value.isOperator && ui.value.reconnecting)
+const showViewGame = computed(() => ui.value.isHostControlled && ownerGame.active.value)
 
 const roleClass = computed(() => (ui.value.isOperator ? 'is-operator' : 'is-host'))
 const view = computed(() => barView(ui.value))
@@ -144,6 +164,12 @@ async function onAuthorize() {
   try { await session.authorize(userId) } catch (error: any) { ElMessage.error(error?.message || t('remoteSession.commandFailed')) }
 }
 
+function onViewGame() {
+  if (router.currentRoute.value.path !== OWNER_GAME_RUNTIME_PATH) {
+    router.push(OWNER_GAME_RUNTIME_PATH)
+  }
+}
+
 // 会话结束：按原因弹一次说明；主控端随后回远程连接页
 // 提示只属于刚结束的那段会话：提示还开着时又开始了新会话，就关掉它、也不再跳页。
 let openEndedSessionId: string | null | undefined
@@ -173,8 +199,9 @@ watch(() => [session.phase.value, session.sessionId.value], () => {
 })
 
 // 主控端本机玩法被被控端结束（本地玩法顶替 / 被控端停止或急停）：停掉本机游戏并提示，
-// 在游戏页则退回玩法页。提示文案按原因区分（playEndedReason）。
+// 在游戏页则退回玩法页。提示文案按原因区分（playEndedReason）。仅对主控端生效，不误伤被控端。
 watch(() => session.localPlay.value, async (next, previous) => {
+  if (session.role.value === 'owner') return
   try {
     const play = preemptedLocalPlay(previous, next)
     if (!play) return
@@ -202,14 +229,48 @@ watch(() => [ui.value.isOperatorRemote, ui.value.live, session.sessionId.value],
   if (target) router.push(target)
 }, { immediate: true })
 
+// 被控端会话 live 时跟踪 /api/game-runtime/status：远控托管游戏开局自动打开画面（同局只跳一次），
+// 结束且仍在运行页时退回 /remote。
+watch(() => ui.value.isOwner && ui.value.live, (tracking) => {
+  if (tracking) ownerGame.startTracking()
+  else ownerGame.stopTracking()
+}, { immediate: true })
+
+let ownerGameHandledKey: string | null = null
+let prevOwnerGameState: OwnerGameState | null = null
+watch(ownerGame.state, (next) => {
+  const prev = prevOwnerGameState
+  prevOwnerGameState = next
+  if (!next.live) ownerGameHandledKey = null
+  if (shouldOpenOwnerGame(prev, next, ownerGameHandledKey)) {
+    ownerGameHandledKey = ownerGameKey(next)
+    if (router.currentRoute.value.path !== OWNER_GAME_RUNTIME_PATH) {
+      router.push(OWNER_GAME_RUNTIME_PATH)
+    }
+    return
+  }
+  if (shouldExitOwnerGame(prev, next, router.currentRoute.value.path)) {
+    router.push('/remote')
+  }
+}, { immediate: true })
+
 onMounted(() => { session.start() })
-onUnmounted(() => { session.stop() })
+onUnmounted(() => { ownerGame.stopTracking(); session.stop() })
 </script>
 
 <style scoped>
-.remote-bar-wrap { position: sticky; top: 0; z-index: 20; flex-shrink: 0; }
+.remote-bar-wrap {
+  position: fixed;
+  top: 40px;
+  left: 0;
+  right: 0;
+  z-index: 1050;
+  background: var(--bg-app);
+}
 
 .remote-bar {
+  position: relative;
+  z-index: 20;
   height: 36px;
   padding: 0 16px;
   display: flex;
@@ -238,6 +299,7 @@ onUnmounted(() => { session.stop() })
 }
 
 .remote-bar__text { color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-bar__view-game { flex-shrink: 0; }
 .remote-bar__latency { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-muted); }
 .remote-bar__spacer { flex: 1; }
 .remote-bar__caret { margin-left: 2px; }
@@ -249,8 +311,8 @@ onUnmounted(() => { session.stop() })
 .remote-log__time { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-faint); flex-shrink: 0; }
 .remote-log__summary { flex: 1; color: var(--text-secondary); word-break: break-all; }
 
-/* 重连遮罩：主控端整页禁操作 */
-.remote-mask { position: fixed; inset: 0; z-index: 19; background: var(--mask-color); opacity: 0.35; }
+/* 重连遮罩：主控端整页禁操作（保留标题栏与远程条可点击） */
+.remote-mask { position: fixed; top: 76px; right: 0; bottom: 0; left: 0; z-index: 19; background: var(--mask-color); opacity: 0.35; }
 .remote-mask__text {
   position: fixed;
   top: 50%;

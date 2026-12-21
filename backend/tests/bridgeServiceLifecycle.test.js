@@ -122,6 +122,33 @@ describe('bridgeService lifecycle', () => {
     expect(bridge.getActiveSessions().map(session => session.kind)).toEqual([kind]);
   });
 
+  it('does not emit local play carrier events for host-renderer sessions', () => {
+    const playCarrierBus = require('../services/playCarrierBus');
+    const events = [];
+    const unsubscribe = playCarrierBus.onPlayCarrierChange((event) => events.push(event));
+    try {
+      const bridge = require('../services/bridgeService');
+      bridge.init({});
+      const ws = new FakeWs();
+      MockWebSocketServer.instance.emit('connection', ws, {});
+      ws.emit('message', Buffer.from(JSON.stringify({ id: 'hr-1', action: 'init', hostRenderer: true })));
+      expect(bridge.getActiveSessions().map(session => session.kind)).toEqual(['host-renderer']);
+      expect(events).toEqual([]);
+
+      ws.emit('close');
+      jest.advanceTimersByTime(60000);
+      expect(events).toEqual([]);
+
+      const ws2 = new FakeWs();
+      MockWebSocketServer.instance.emit('connection', ws2, {});
+      ws2.emit('message', Buffer.from(JSON.stringify({ id: 'hr-2', action: 'init', hostRenderer: true })));
+      bridge.exitCurrent();
+      expect(events).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('only opts SK02 into page liveness reports and releases it on exit', () => {
     const bridge = require('../services/bridgeService');
     const service = require('../services/deviceService');

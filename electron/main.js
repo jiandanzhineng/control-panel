@@ -1245,6 +1245,8 @@ if (!hasSingleInstanceLock) {
 // macOS 仍走原生桥(ycy_bridge/dglab_bridge)，不触发 Web BLE，故不受影响。
 // 必须在 app ready 之前设置。
 app.commandLine.appendSwitch('enable-features', 'WebBluetooth');
+// 允许页面在无用户点击手势时自动播放音频（被控端自动打开远程游戏画面播报语音）。
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 app.whenReady().then(() => {
   if (!hasSingleInstanceLock) return;
