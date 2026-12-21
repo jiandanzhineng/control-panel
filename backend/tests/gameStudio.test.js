@@ -1,7 +1,7 @@
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { createStore, endpoint } = require('../../electron/game-studio/store');
+const { createStore, endpoint, complete, FREE_CONFIG } = require('../../electron/game-studio/store');
 const { checkGame, parseReply } = require('../../electron/game-studio/game');
 const { createDiagnostics } = require('../../electron/game-studio/diagnostics');
 const { createDevices } = require('../../electron/game-studio/devices');
@@ -32,14 +32,89 @@ test('rejects insecure, ambiguous and credential-bearing URLs', () => {
     expect(() => endpoint(url)).toThrow();
 });
 test('binds credentials to one endpoint and never returns the secret', async () => {
-  expect(await store('configure', config)).toEqual({ baseUrl: config.baseUrl, model: config.model, hasKey: true });
+  expect(await store('configure', config)).toEqual({ baseUrl: config.baseUrl, model: config.model, hasKey: true, free: false });
   expect(await fs.readFile(path.join(dir, 'model.json'), 'utf8')).not.toContain(config.key);
   await expect(store('configure', { ...config, baseUrl: 'https://other.test', key: '' })).rejects.toThrow('密钥');
   await store('configure', { ...config, model: 'other', key: '' });
   await store('chat', { prompt: 'play' });
   expect(completion.mock.calls[0][1]).toBe(config.key);
-  expect((await store('clear')).hasKey).toBe(false);
+  expect(await store('clear')).toEqual({ baseUrl: '', model: '', hasKey: false, free: true });
   await expect(store('chat', { prompt: 'play' })).rejects.toThrow('配置');
+});
+test('free chat uses only the login token and preserves the encrypted personal configuration', async () => {
+  const token = 'fake-account-credential';
+  expect(await store('config')).toEqual({ baseUrl: '', model: '', hasKey: false, free: true });
+  await expect(store('chat', { prompt: 'play' })).rejects.toThrow('请先配置模型');
+  await expect(store('chat', { prompt: 'play', token: '  ' })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+  await expect(store('chat', { prompt: 'play', token: 123 })).rejects.toThrow('请先配置模型');
+  const personal = await store('configure', config);
+  expect(personal.free).toBe(false);
+  await expect(store('chat', { prompt: 'play', token })).rejects.toThrow('请先配置模型');
+  expect(await store('selectFree')).toEqual({ ...personal, free: true });
+  const log = createDiagnostics(dir);
+  const reopened = createStore(dir, secure, completion, log.record);
+  for (const prompt of [config.key, token]) {
+    await expect(reopened('chat', { prompt, token })).rejects.toThrow('不要在对话中输入密钥');
+  }
+  const { id } = await reopened('chat', { prompt: 'play', token: ` ${token} ` });
+  expect(completion).toHaveBeenCalledTimes(1);
+  const [cfg, key] = completion.mock.calls[0];
+  expect(cfg).toEqual(FREE_CONFIG);
+  expect(cfg.model).toBe('deepseek-v4-flash');
+  expect(endpoint(cfg.baseUrl)).toBe('https://mqtt.undersilicon.cn:8790/v1/game-studio/chat/completions');
+  expect(key).toBe(token);
+  await log.recent();
+  for (const file of ['model.json', `projects/${id}.json`, 'diagnostics.jsonl']) {
+    expect(await fs.readFile(path.join(dir, file), 'utf8')).not.toContain(token);
+  }
+  expect(await reopened('configure', { ...config, key: '' })).toEqual(personal);
+  await reopened('chat', { prompt: 'play' });
+  expect(completion.mock.calls[1][0]).toMatchObject({ free: false, baseUrl: config.baseUrl });
+  expect(completion.mock.calls[1][1]).toBe(config.key);
+});
+test('checks earlier messages and current game source for credentials before sending', async () => {
+  const token = 'fake-account-credential';
+  const { id } = await store('chat', { prompt: `play ${config.key}`, token });
+  const imported = await store('import', { html: example.replace('绿灯挑战', token) });
+  await store('configure', config);
+  await store('selectFree');
+  for (const project of [id, imported.id]) {
+    await expect(store('chat', { id: project, prompt: 'edit', token })).rejects.toThrow('不要在对话中输入密钥');
+  }
+  expect(completion).toHaveBeenCalledTimes(1);
+});
+test('damaged or unreadable settings never default to the free service', async () => {
+  const file = path.join(dir, 'model.json');
+  await fs.mkdir(file);
+  expect((await store('config')).free).toBe(false);
+  await fs.rmdir(file);
+  for (const invalid of ['{', '{}', 'null', '[]', '{"baseUrl":123}', '{"model":{}}']) {
+    await fs.writeFile(file, invalid);
+    expect(await store('config')).toEqual({ baseUrl: '', model: '', hasKey: false, free: false });
+    await expect(store('chat', { prompt: 'play', token: 'fake-account' })).rejects.toThrow('请先配置模型');
+    await expect(store('chat', { prompt: 'play' })).rejects.toThrow('请先配置模型');
+  }
+  expect(completion).not.toHaveBeenCalled();
+  expect((await store('selectFree')).free).toBe(true);
+  await store('chat', { prompt: 'play', token: 'fake-account' });
+  expect(completion).toHaveBeenCalledTimes(1);
+});
+test.each([
+  [401, {}, 'AUTH_REQUIRED', '未登录或登录已失效，请重新登录'],
+  [429, { 'x-studio-limit': 'global' }, 'FREE_QUOTA', '免费额度已用完，请在「模型设置」中配置自己的 API 继续使用。'],
+  [429, {}, 'BUSY', '正在保存或生成作品，请稍后再试'],
+  [500, {}, 'FREE_UNAVAILABLE', '免费服务暂时不可用，请稍后重试。'],
+])('free HTTP %i (%j) cancels the response and reports %s', async (status, headers, code, message) => {
+  const response = new Response('not for display', { status, headers });
+  const fetcher = jest.spyOn(global, 'fetch').mockResolvedValue(response);
+  const onStatus = jest.fn();
+  try {
+    await expect(complete({ ...FREE_CONFIG, baseUrl: config.baseUrl }, 'fake-account', [], undefined, onStatus))
+      .rejects.toMatchObject({ code, message });
+    expect(response.bodyUsed).toBe(true);
+    expect(onStatus).toHaveBeenCalledWith(status);
+    expect(fetcher.mock.calls[0][0]).toBe('https://mqtt.undersilicon.cn:8790/v1/game-studio/chat/completions');
+  } finally { fetcher.mockRestore(); }
 });
 test('offline import, checkout and branching preserve all versions after restart', async () => {
   const { id } = await store('import', { html: example });

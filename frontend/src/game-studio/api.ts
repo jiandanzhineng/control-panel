@@ -24,7 +24,7 @@ export interface Project extends Summary {
   author?: string
   publishes?: Publish[]
 }
-export interface Config { baseUrl: string; model: string; hasKey: boolean }
+export interface Config { baseUrl: string; model: string; hasKey: boolean; free: boolean }
 export interface Device { id: string; name: string; epoch: string; capabilities: string[] }
 export interface Snapshot {
   session?: string
