@@ -193,15 +193,16 @@ const progressText = computed(() => {
 })
 let stopProgress: (() => void) | undefined
 // The local devices the main process appends to the AI prompt. Undefined when it cannot list them.
-const myDevices = ref<{ name: string; capabilities: string[] }[]>()
+const myDevices = ref<{ name: string; capabilities: string[]; connected?: boolean }[]>()
 const deviceNote = computed(() => {
-  const names = myDevices.value?.map(d => d.name)
+  // Same as the prompt: only connected devices are sent to the AI.
+  const names = myDevices.value?.filter(d => d.connected).map(d => d.name)
   if (!names) return ''
   return names.length ? tr(`AI 会参考你的设备：${names.join('、')}`, `AI will consider your devices: ${names.join(', ')}`)
-    : tr('还没添加设备', 'No devices added yet')
+    : tr('还没连接设备', 'No device connected')
 })
 async function loadDevices() {
-  try { myDevices.value = await call<{ name: string; capabilities: string[] }[]>('userDevices') } catch { myDevices.value = undefined }
+  try { myDevices.value = await call<{ name: string; capabilities: string[]; connected?: boolean }[]>('userDevices') } catch { myDevices.value = undefined }
 }
 const history = ref<HTMLElement>(), picker = ref<HTMLInputElement>(), composer = ref<HTMLTextAreaElement>()
 const ideas = computed(() => current.value ? [

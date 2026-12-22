@@ -3,8 +3,8 @@
     <header>
       <strong>{{ game.title }}</strong>
       <el-radio-group :model-value="live ? 'live' : 'mock'" :disabled="busy || switching" @change="switchMode">
-        <el-radio-button value="mock">{{ tr('模拟设备', 'Simulated') }}</el-radio-button>
-        <el-radio-button value="live" :disabled="!game.devices.length">{{ tr('真实设备', 'Hardware') }}</el-radio-button>
+        <el-radio-button value="mock">{{ tr('模拟试玩', 'Simulated play') }}</el-radio-button>
+        <el-radio-button value="live" :disabled="!game.devices.length">{{ tr('实机试玩', 'Hardware play') }}</el-radio-button>
       </el-radio-group>
       <el-button v-if="live" type="danger" :icon="SwitchButton" @click="stop">{{ tr('停止', 'Stop') }}</el-button>
       <el-button v-else :icon="RefreshRight" :title="tr('重新试玩', 'Restart')" :disabled="switching" @click="restart" />

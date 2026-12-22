@@ -53,7 +53,7 @@ module.exports = function register({ electron, getWindow, hardware, directory, s
         return {};
       }
       // Names for the chat hint, studio capabilities for the welcome ideas.
-      if (method === 'userDevices') return { value: localDevices().map(d => ({ name: deviceName(d), capabilities: studioCapabilities(d) })) };
+      if (method === 'userDevices') return { value: localDevices().map(d => ({ name: deviceName(d), capabilities: studioCapabilities(d), connected: !!d.connected })) };
       if (method === 'authorPage') return { value: await electron.shell.openExternal(AUTHOR_PAGE) };
       if (method === 'export') return { value: await exportZip(data) };
       if (method === 'chat') return { value: await store(method, data, progress => sendProgress(event.sender, progress)) };

@@ -18,6 +18,7 @@
       </el-form-item>
       <el-form-item :label="tr('作者名', 'Author name')">
         <el-input v-model="form.authorName" maxlength="40" />
+        <small class="hint author-hint">{{ tr('默认用账号名，修改后下次记住', 'Defaults to your account name; changes are remembered') }}</small>
       </el-form-item>
       <p class="hint">{{ tr('提交后由游戏站人工审核，通过后上线', 'The game site reviews every submission before it goes live.') }}</p>
       <el-alert v-if="submitted" type="info" :closable="false" show-icon
@@ -41,6 +42,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import { getToken } from '../api/auth'
+import { useAuth } from '../composables/useAuth'
 import { call, type Project, type Publish, type Version } from './api'
 
 const props = defineProps<{ open: boolean; project: Project; game: Version }>()
@@ -48,6 +50,20 @@ const emit = defineEmits<{ close: []; published: [project: Project] }>()
 const { locale } = useI18n()
 const router = useRouter()
 const tr = (zh: string, en: string) => locale.value === 'en' ? en : zh
+const { authState } = useAuth()
+// Author name defaults to the last one this account used, else the account name. Same as the phone app.
+// No key until the session is restored, so names never land in a shared slot.
+const authorKey = () => authState.user?.id ? `studio:author:${authState.user.id}` : ''
+function accountName() {
+  const user = authState.user
+  const email = user?.email?.trim() || ''
+  const at = email.indexOf('@')
+  return (at > 0 ? email.slice(0, at) : email) || user?.phoneMasked?.trim() || ''
+}
+function defaultAuthor() {
+  const key = authorKey()
+  try { return (key && localStorage.getItem(key)?.trim()) || accountName() } catch { return accountName() }
+}
 const form = ref({ title: '', description: '', authorName: '' })
 const sending = ref(false), error = ref('')
 const done = ref<Publish>()
@@ -61,7 +77,7 @@ watch(() => props.open, open => {
   done.value = undefined
   error.value = ''
   form.value = { title: props.game.title, description: props.game.description || props.game.title,
-    authorName: props.project.author || '' }
+    authorName: defaultAuthor() || props.project.author || '' }
 }, { immediate: true })
 
 function close() {
@@ -81,6 +97,8 @@ async function send() {
   if (!token) return login()
   sending.value = true
   error.value = ''
+  const key = authorKey()
+  try { if (key) localStorage.setItem(key, form.value.authorName.trim()) } catch { /* only a default */ }
   try {
     const { project } = await call<{ project: Project }>('publish', { id: props.project.id, version: props.game.version,
       token, ...form.value })
@@ -99,5 +117,6 @@ function authorPage() {
 
 <style scoped>
 .hint { font-size:13px; color:var(--text-muted); line-height:1.7; margin:0 0 6px }
+.author-hint { display:block; width:100%; margin:4px 0 0 }
 [role=alert] { color:var(--el-color-danger); font-size:13px; overflow-wrap:anywhere; white-space:pre-wrap }
 </style>
