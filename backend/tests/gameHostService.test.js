@@ -533,6 +533,198 @@ describe('host runtime device events (events:v2)', () => {
     });
   });
 
+  test('starting with an offline device does not emit disconnected and seeds once online with fresh properties', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = false;
+      qtz.data = { button0: 1, distance: 350 };
+      let controlConn = null;
+      let consoleProps = {};
+      devices.getControlConnection = (id) => (id === 'qtz1' ? controlConn : { type: 'ble', connectionSeq: 10 });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host } = startV2(devices);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+      host.tick(100);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+
+      // 上线但尚未收到当前控制连接属性：暂不 seed，也不发 disconnected
+      qtz.connected = true;
+      controlConn = { type: 'ble', connectionSeq: 11, sessionId: 's1' };
+      host.tick(200);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+
+      // 收到当前控制连接首帧属性：移出 offlineDevices 并一次性 seed:true 补发
+      consoleProps = { button0: 0 };
+      host.tick(300);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+      ]);
+    });
+  });
+
+  test('start ignores stale cross-connection dev.data when current control connection has no reports yet', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = true;
+      qtz.data = { button0: 1, distance: 120 }; // 上次连接的残留数据
+      let consoleProps = {};
+      devices.getControlConnection = () => ({ type: 'ble', connectionSeq: 21, sessionId: 'ble-21' });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host, setNow } = startV2(devices);
+      // 当前连接空属性：开局不吃旧 dev.data，也不发 disconnected
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+      host.tick(100);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+
+      // 首次当前连接属性到达才 seed:true
+      consoleProps = { button0: 0 };
+      setNow(200);
+      devices.emit({
+        deviceId: 'qtz1',
+        connectionType: 'ble',
+        connectionSeq: 21,
+        sessionId: 'ble-21',
+        changes: { button0: { old: 1, new: 0 } },
+        nextData: { button0: 0, distance: 120 },
+      });
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+      ]);
+    });
+  });
+
+  test('control link disconnect emits disconnected even when a backup link remains connected, and waits for fresh reports before reseeding', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = true;
+      qtz.data = { button0: 0 };
+      let controlConn = { type: 'ble', connectionSeq: 1, sessionId: 'ble-1' };
+      let consoleProps = { button0: 0 };
+      devices.getControlConnection = (id) => (id === 'qtz1' ? controlConn : { type: 'ble', connectionSeq: 99 });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host } = startV2(devices);
+      const mark = seenNow(host).length;
+
+      // BLE 控制链路断开并回落到备用 MQTT（device.connected 仍为 true，但控制连接代次已切换且尚未上报）
+      controlConn = { type: 'mqtt', connectionSeq: 2, sessionId: null };
+      consoleProps = {};
+      host.tick(100);
+      expect(seenNow(host).slice(mark)).toEqual([
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'disconnected', payload: {} },
+      ]);
+
+      // 空属性期间持续 tick 不重复发 disconnected 也不提前 seed
+      host.tick(200);
+      expect(seenNow(host).slice(mark)).toHaveLength(1);
+
+      // 备用链路（非当前控制连接）或旧代次数据不触发 seed
+      devices.emit({
+        deviceId: 'qtz1',
+        connectionType: 'ble',
+        connectionSeq: 1,
+        changes: { button0: { old: 0, new: 1 } },
+      });
+      expect(seenNow(host).slice(mark)).toHaveLength(1);
+
+      // 当前控制连接（mqtt seq=2）上报非空属性后才移出 offlineDevices 并 seed:true
+      consoleProps = { button0: 0 };
+      host.tick(300);
+      expect(seenNow(host).slice(mark)).toEqual([
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'disconnected', payload: {} },
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+      ]);
+    });
+  });
+
+  test('raw messages while offline or from a stale connection epoch are dropped', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = true;
+      qtz.data = { button0: 0 };
+      let controlConn = { type: 'ble', connectionSeq: 5, sessionId: 'ble-5' };
+      let consoleProps = { button0: 0 };
+      devices.getControlConnection = (id) => (id === 'qtz1' ? controlConn : { type: 'ble', connectionSeq: 100 });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host, setNow } = startV2(devices);
+      const mark = seenNow(host).length;
+
+      // 当前代次 raw 消息正常转发
+      setNow(100);
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-5', payload: { method: 'ping', n: 1 } });
+      // 非当前控制连接 / 旧代次 raw 消息一律丢弃
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'mqtt', connectionSeq: 5, payload: { method: 'ping', n: 2 } });
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 4, sessionId: 'ble-4', payload: { method: 'ping', n: 3 } });
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-old', payload: { method: 'ping', n: 4 } });
+
+      // 断线后迟到 raw 消息丢弃
+      controlConn = null;
+      qtz.connected = false;
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-5', payload: { method: 'ping', n: 5 } });
+      host.tick(200);
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-5', payload: { method: 'ping', n: 6 } });
+
+      // 重连新代次但尚未拿到首帧属性（仍在 offlineDevices）：新代次 raw 消息也先丢弃
+      qtz.connected = true;
+      controlConn = { type: 'ble', connectionSeq: 6, sessionId: 'ble-6' };
+      consoleProps = {};
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 6, sessionId: 'ble-6', payload: { method: 'ping', n: 7 } });
+
+      // 拿到新代次属性完成 seed 后，新代次 raw 恢复转发，旧代次仍丢弃
+      consoleProps = { button0: 0 };
+      host.tick(300);
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-5', payload: { method: 'ping', n: 8 } });
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 6, sessionId: 'ble-6', payload: { method: 'ping', n: 9 } });
+
+      expect(seenNow(host).slice(mark)).toEqual([
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'ping', payload: { method: 'ping', n: 1 } },
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'disconnected', payload: {} },
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'ping', payload: { method: 'ping', n: 9 } },
+      ]);
+    });
+  });
+
+  test('rapid same-transport epoch replacement before tick emits disconnected and reseeds on new epoch', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = true;
+      qtz.data = { button0: 1 };
+      let controlConn = { type: 'ble', connectionSeq: 1, sessionId: 's1' };
+      let consoleProps = { button0: 1 };
+      devices.getControlConnection = (id) => (id === 'qtz1' ? controlConn : { type: 'ble', connectionSeq: 100 });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host, setNow } = startV2(devices);
+      const mark = seenNow(host).length;
+
+      // 同一链路快速断连重连换了 connectionSeq，且首帧属性在 tick 前就到达
+      controlConn = { type: 'ble', connectionSeq: 2, sessionId: 's2' };
+      consoleProps = { button0: 0 };
+      setNow(150);
+      devices.emit({
+        deviceId: 'qtz1',
+        connectionType: 'ble',
+        connectionSeq: 2,
+        sessionId: 's2',
+        changes: { button0: { old: 1, new: 0 } },
+      });
+
+      expect(seenNow(host).slice(mark)).toEqual([
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'disconnected', payload: {} },
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+      ]);
+    });
+  });
+
   test('legacy cores keep the sensor channel and get no property events', () => {
     const devices = fakeDevices([
       { id: 's1', type: 'QIYA' },

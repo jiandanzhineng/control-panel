@@ -20,6 +20,16 @@ const reportedKeys = new WeakMap();
 // Device data is merged across links. Console writes must only rely on
 // telemetry actually received on the current control epoch.
 const controlReports = new WeakMap();
+function getControlConnection(deviceId) {
+  const active = deviceConnections.getControlConnection(deviceId);
+  if (!active) return null;
+  return {
+    type: active.type,
+    connectionSeq: active.connectionSeq,
+    linkConnectionSeq: active.linkConnectionSeq,
+    sessionId: active.sessionId ?? null,
+  };
+}
 function getConsoleProperties(deviceId) {
   const device = getDeviceById(deviceId);
   const report = controlReports.get(device);
@@ -155,7 +165,14 @@ function updateDeviceData(deviceId, data, source) {
   let changed = false;
 
   const incoming = data || {};
+  let sourceMeta = null;
   if (source) {
+    const sourceConn = deviceConnections.getConnectionRecord?.(deviceId, source) || null;
+    sourceMeta = {
+      connectionType: source,
+      ...(sourceConn?.connectionSeq != null ? { connectionSeq: sourceConn.connectionSeq } : {}),
+      ...(sourceConn?.sessionId != null ? { sessionId: sourceConn.sessionId } : {}),
+    };
     const active = deviceConnections.getControlConnection(deviceId);
     if (active && active.type === source) {
       let report = controlReports.get(device);
@@ -188,7 +205,7 @@ function updateDeviceData(deviceId, data, source) {
   // 若有差异则触发回调
   if (changed && state.dataChangeHandlers.length) {
     try {
-      emitDeviceDataChange(device, changes, prevData, device.data);
+      emitDeviceDataChange(device, changes, prevData, device.data, sourceMeta);
     } catch (e) {
       logger.warn('Device', '触发数据变更回调失败');
     }
@@ -373,16 +390,22 @@ function onDeviceRawMessage(handler) {
     if (index >= 0) rawMessageHandlers.splice(index, 1);
   };
 }
-function emitRawMessage(deviceId, payload) {
+function emitRawMessage(deviceId, payload, meta = null) {
+  const event = meta && typeof meta === 'object'
+    ? { deviceId, payload, ...meta }
+    : { deviceId, payload };
   for (const h of rawMessageHandlers) {
-    try { h({ deviceId, payload }); } catch (_) {}
+    try { h(event); } catch (_) {}
   }
 }
 
-function emitDeviceDataChange(device, changes, prevData, nextData) {
+function emitDeviceDataChange(device, changes, prevData, nextData, meta = null) {
+  const event = meta && typeof meta === 'object'
+    ? { deviceId: device.id, device, changes, prevData, nextData, ...meta }
+    : { deviceId: device.id, device, changes, prevData, nextData };
   for (const fn of state.dataChangeHandlers) {
     try {
-      fn({ deviceId: device.id, device, changes, prevData, nextData });
+      fn(event);
     } catch (e) {
       logger.warn('Device', '设备数据变更回调执行错误');
     }
@@ -682,7 +705,15 @@ function handleTransportMessage(deviceId, payload, connectionType, options = {})
   device.lastReport = Date.now();
   refreshDeviceRuntimeState(device);
   scheduleSaveDevices();
-  emitRawMessage(deviceId, payload);
+  const sourceConn = deviceConnections.getConnectionRecord?.(deviceId, connectionType) || null;
+  const rawMeta = {
+    connectionType,
+    ...(sourceConn?.connectionSeq != null ? { connectionSeq: sourceConn.connectionSeq } : {}),
+    ...(sourceConn?.sessionId != null
+      ? { sessionId: sourceConn.sessionId }
+      : (options?.sessionId != null ? { sessionId: options.sessionId } : {})),
+  };
+  emitRawMessage(deviceId, payload, rawMeta);
   if (device.type !== previousType) emitDeviceListChange('type-changed', deviceId);
   return true;
 }
@@ -1019,6 +1050,7 @@ module.exports = {
   getStateSnapshot,
   // Getter 对应
   getDeviceById,
+  getControlConnection,
   getReportedProperties,
   getConsoleProperties,
   connectedDevices,
