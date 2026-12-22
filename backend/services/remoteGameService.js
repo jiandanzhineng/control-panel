@@ -363,13 +363,15 @@ class RemoteGameService {
 
   /**
    * 被控端本地是否正在跑玩法（bridge 活跃 session 或本机来源的 HostRuntime）。
-   * 注意：只看「被控端本机」的载体；主控端起在跑的 HostRuntime（source=remote）不算。
+   * 注意：只看「被控端本机」的载体；主控端起在跑的 HostRuntime（source=remote）不算，
+   * HostRuntime 页面的渲染桥（kind=host-renderer）也不算独立本地玩法（宿主机状态已由上面判定）。
    */
   hasLocalPlay() {
     const status = this._hostStatus();
     if (status?.active && (status.source || 'local') === 'local') return true;
     try {
-      return (require('./bridgeService').getActiveSessions?.() || []).length > 0;
+      const sessions = require('./bridgeService').getActiveSessions?.() || [];
+      return sessions.some((session) => session?.kind !== 'host-renderer');
     } catch (_) {
       return false;
     }
@@ -479,6 +481,8 @@ class RemoteGameService {
     }
     return {
       ...base,
+      waitingForHost: !!session.waitingForHost,
+      hostStatusKnown: session.hostStatusKnown !== false,
       operatorUserId: session.credential?.userId || null,
       games: session.games,
       devices: session.devices,
@@ -820,6 +824,7 @@ class RemoteGameService {
       reconnectAttempt: 0,
       closedByUs: false,
       gameSessionId: null,
+      hostStatusKnown: true,
       lastError: null,
       sequences: new Map(),
       receivedSequences: new Map(),
@@ -1604,8 +1609,17 @@ class RemoteGameService {
       session.authorized = !!envelope.payload?.authorized;
       session.games = envelope.payload?.games || [];
       session.devices = envelope.payload?.devices || [];
-      session.gameSessionId = envelope.payload?.gameSessionId || null;
-      session.gameSnapshot = envelope.payload?.snapshot || session.gameSnapshot;
+      const hostStatusKnown = envelope.payload?.hostStatusKnown !== false;
+      session.hostStatusKnown = hostStatusKnown;
+      if (hostStatusKnown) {
+        session.gameSessionId = envelope.payload?.gameSessionId || null;
+        if (envelope.payload && Object.prototype.hasOwnProperty.call(envelope.payload, 'snapshot')) {
+          session.gameSnapshot = envelope.payload.snapshot || null;
+        } else if (!session.gameSessionId) {
+          session.gameSnapshot = null;
+        }
+        if (!session.gameSnapshot) session.gameRev = 0;
+      }
       // 重连后的快照里带着房主之前下发的投影邀请，操作方据此恢复投影链路
       const invite = envelope.payload?.projectionInvite;
       if (invite && invite.forUserId === session.credential.userId) {
@@ -1649,6 +1663,7 @@ class RemoteGameService {
     }
     if (envelope.type === 'game.snapshot') {
       const payload = envelope.payload || null;
+      session.hostStatusKnown = true;
       session.gameSnapshot = payload;
       // 全量帧同时是 rev 基准：后面的 game.patch 都相对它计算
       session.gameRev = Number(payload?.rev) || 0;
@@ -1742,19 +1757,24 @@ class RemoteGameService {
 
   async _publishClientSnapshot(session) {
     if (!session?.client || session.role !== 'owner') return;
-    const hostStatus = this._hostStatus();
+    const hostState = this._readHostStatus();
+    const hostStatus = hostState.status;
     // 本机页面（SSE）：状态文档的增量源就在这一处（授权 / 成员 / 玩法占用 / 掉线都走它）
     this._updateLocalStream();
-    await this._publishEnvelope(session, 'events', 'client.snapshot', {
+    const payload = {
       authorized: !!session.authorized,
       operatorUserId: session.authorizedUserId || null,
       games: this.listGames(),
       devices: this._deviceList(),
-      snapshot: hostStatus?.snapshot || null,
-      gameSessionId: hostStatus?.sessionId || hostStatus?.snapshot?.gameSessionId || null,
+      hostStatusKnown: hostState.ok,
       operatorOnline: [...session.operatorsOnline.values()].some((item) => item.online),
       projectionInvite: session.projectionInvite || null,
-    });
+    };
+    if (hostState.ok) {
+      payload.snapshot = hostStatus?.snapshot || null;
+      payload.gameSessionId = hostStatus?.sessionId || hostStatus?.snapshot?.gameSessionId || null;
+    }
+    await this._publishEnvelope(session, 'events', 'client.snapshot', payload);
   }
 
   async _publishGameSnapshot(session, { force = false } = {}) {
@@ -1873,8 +1893,18 @@ class RemoteGameService {
     return snapshotFingerprint(snapshot);
   }
 
+  _readHostStatus() {
+    try {
+      const status = this.host.getStatus?.();
+      if (!status || typeof status !== 'object') return { ok: false, status: null };
+      return { ok: true, status };
+    } catch (_) {
+      return { ok: false, status: null };
+    }
+  }
+
   _hostStatus() {
-    try { return this.host.getStatus?.() || null; } catch (_) { return null; }
+    return this._readHostStatus().status;
   }
 
   _deviceList() {

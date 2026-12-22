@@ -28,3 +28,26 @@ export function needsFrontendOccupy(carrierType: string | null | undefined): boo
 export function playEndedMessageKey(reason: string | null | undefined): string {
   return reason === 'host-local-play' ? 'remoteSession.play.preempted' : 'remoteSession.play.ended'
 }
+
+/**
+ * 主控端远程会话结束或远控本机玩法被停时，判断是否应清理前端 activePlay：
+ * - 远程会话结束：仅清理归属该远程会话的玩法（remoteHost 托管局、带匹配 remoteSessionId 的远控本机玩法，或显式结束的 endedPlayGameId）
+ * - 远控本机玩法被被控端结束/顶替：仅清理对应 gameId 的非 remoteHost 玩法
+ */
+export function shouldClearActivePlayOnRemoteEnd(
+  activePlay: { carrierType?: string; id?: string; remoteHost?: boolean; remoteSessionId?: string | null } | null | undefined,
+  options: { sessionEnded?: boolean; endedSessionId?: string | null; endedPlayGameId?: string | null },
+): boolean {
+  if (!activePlay) return false
+  const matchesSession = () => !options.endedSessionId || !activePlay.remoteSessionId || activePlay.remoteSessionId === options.endedSessionId
+  if (options.sessionEnded) {
+    if (activePlay.remoteHost) return matchesSession()
+    if (activePlay.remoteSessionId) return matchesSession()
+    if (options.endedPlayGameId && activePlay.id === options.endedPlayGameId) return true
+    return false
+  }
+  if (options.endedPlayGameId) {
+    return !activePlay.remoteHost && activePlay.id === options.endedPlayGameId && matchesSession()
+  }
+  return false
+}

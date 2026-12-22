@@ -56,6 +56,11 @@ function runWithClient(clientId, fn) {
   return storage.run({ clientId }, fn);
 }
 
+/** 在无 agent 来源的上下文里执行（仅用于释放类安全动作，如退出时解开本会话上的锁）。 */
+function runWithoutClient(fn) {
+  return storage.run({ clientId: null }, fn);
+}
+
 function currentClientId() {
   return storage.getStore()?.clientId || null;
 }
@@ -307,6 +312,7 @@ module.exports = {
   getStatus,
   isLeaseActive,
   runWithClient,
+  runWithoutClient,
   currentClientId,
   resolveClientId,
   guardDeviceMessage,

@@ -43,6 +43,13 @@ def main():
             p.add_argument("id")
         if action == "stage":
             p.add_argument("zip", type=Path)
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument("--new-official", dest="newOfficial", action="store_true",
+                              default=argparse.SUPPRESS,
+                              help="first release of an entirely unused official game ID")
+            mode.add_argument("--community-update", dest="communityUpdate", action="store_true",
+                              default=argparse.SUPPRESS,
+                              help="update an existing community game for its current owner")
         if action == "source":
             p.add_argument("--out", type=Path, required=True)
         if action in ("changes_requested", "rejected"):

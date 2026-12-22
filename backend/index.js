@@ -22,6 +22,8 @@ const serialConnectionService = require('./services/serialConnectionService');
 const remoteProjectionService = require('./services/remoteProjectionService');
 const remoteGameService = require('./services/remoteGameService');
 const remoteSessionService = require('./services/remoteSessionService');
+const roomGameService = require('./services/roomGameService');
+const roomBridgeService = require('./services/roomBridgeService');
 const { remoteSessionFilter } = require('./middleware/remoteSessionFilter');
 const { agentRequestFilter } = require('./middleware/agentRequestFilter');
 const gameHostService = require('./game-runtime/gameHostService');
@@ -58,7 +60,7 @@ deviceService.onDeviceListChange?.(freeConsole.sweep);
 playCarrierBus.onPlayCarrierChange(event => { if (event.action === 'start') freeConsole.sweep(); });
 eventBus.subscribe(event => {
   if (event.type === 'session.mode' || event.type === 'client.route' || event.type === 'client.window') {
-    if ((event.type === 'client.route' && !/^\/free-console(?:[/?#]|$)/.test(event.path))
+    if ((event.type === 'client.route' && !/^\/(?:free-console|plays\/studio)(?:[/?#]|$)/.test(event.path))
       || (event.type === 'client.window' && (!event.visible || event.minimized))) freeConsole.suspend();
     else freeConsole.sweep();
   }
@@ -81,7 +83,10 @@ app.use('/api', browserApiCors);
 app.use('/v1', require('./routes/voiceCompletions'));
 app.use(express.json());
 
+const activeResponses = new Set();
 app.use((req, res, next) => {
+  activeResponses.add(res);
+  res.once('close', () => activeResponses.delete(res));
   const start = Date.now();
   res.on('finish', () => {
     const ms = Date.now() - start;
@@ -178,6 +183,13 @@ function closeHttpServer() {
       if (error) reject(error);
       else resolve();
     });
+    // Electron 退出时窗口还在订阅 SSE。只结束这些长响应，普通请求仍由 server.close 等待完成。
+    for (const res of activeResponses) {
+      if (res.headersSent && !res.writableEnded && /^text\/event-stream(?:;|$)/i.test(res.getHeader('content-type'))) {
+        // close() 首次清理空闲连接时 SSE 尚未结束，写完后再清理一次，避免窗口继续复用。
+        res.end(() => server.closeIdleConnections());
+      }
+    }
   });
 }
 
@@ -193,6 +205,8 @@ function shutdownBackend(reason = 'backend-shutdown', {
     await localAppProcessService.stopAll().catch(() => ({ ok: false }));
     await remoteSessionService.shutdown();
     await remoteGameService.shutdown();
+    // 联机游戏房间：客户端退出即离开（房主即关房），停心跳、断 MQTT
+    await roomGameService.shutdown().catch(() => {});
     await gameHostService.shutdown();
     await remoteProjectionService.shutdown();
     voiceTriggerWs.closeAll();
@@ -230,15 +244,14 @@ function requireInternalBridgeAccess(req, res, next) {
   res.status(403).json({ error: 'Bridge script access denied' });
 }
 
+// 联机房间脚本单独把关（开发放行的外部来源拿不到），必须在通用 /bridge-api 静态目录之前
+app.get('/bridge-api/room-sdk.js', roomBridgeService.serveRoomSdk);
 // Static: bridge script and game files
 app.use('/bridge-api', requireInternalBridgeAccess, express.static(path.join(__dirname, 'public')));
 // 第三方游戏前缀反向代理（须在静态 /games 之前，避免被 static 捕获）
 app.use('/games/proxy', require('./routes/gameProxy'));
 app.use('/games/cache', express.static(gameCacheService.getCacheRoot()));
 app.use('/games', express.static(gameService.getGameRoot()));
-if (!process.env.BACKEND_GAMES_DIR) {
-  app.use('/games/surge-edging', express.static(gameService.bundledRenderer));
-}
 
 // Routes
 // 主控端远程模式过滤：设备接口只返回本会话投影来的设备、本机专属接口 423（不在远程模式时直接放行）
@@ -290,6 +303,9 @@ app.use((err, req, res, next) => {
 
 const server = http.createServer(app);
 bridgeService.init(server);
+// 联机游戏房间通道 /bridge/room（与 /bridge 共用 upgrade 分发）
+roomBridgeService.init(server, roomGameService);
+roomGameService.attachLifecycle(roomGameService);
 // 「语音开始」WS 与 /bridge 共用同一 server：各自 noServer，在 upgrade 里按路径分发
 voiceTriggerWs.init(server);
 server.on('listening', () => {
@@ -335,6 +351,7 @@ if (require.main === module) {
 // 导致 /bridge 握手 404、插件设备连不上。
 module.exports = app;
 module.exports.server = server;
+module.exports.freeConsole = freeConsole;
 module.exports.startRuntimeServices = startRuntimeServices;
 // A close event may already be draining the console and watchdog. External
 // cleanup must join that sequence, not close the transports ahead of it.

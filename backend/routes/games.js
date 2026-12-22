@@ -57,6 +57,7 @@ router.get('/', (req, res) => {
 router.get('/status', (req, res) => {
   const status = gameHost.getStatus();
   res.json({
+    active: !!status.active,
     running: !!status.running,
     runtimeMode: status.runtimeMode || null,
     sessionId: status.sessionId || null,

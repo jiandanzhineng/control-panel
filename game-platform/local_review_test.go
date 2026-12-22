@@ -68,8 +68,10 @@ func TestReviewIsNotPublicOrAUser(t *testing.T) {
 	if err := app.db.QueryRow("SELECT count(*) FROM identities").Scan(&n); err != nil || n != 0 {
 		t.Fatal("read created identity")
 	}
-	if err := app.syncIdentity(context.Background(), User{ID: reviewActor, Email: "user@example.com"}); err == nil {
-		t.Fatal("reserved id accepted")
+	for _, actor := range []string{reviewActor, reviewCommunityActor} {
+		if err := app.syncIdentity(context.Background(), User{ID: actor, Email: "user@example.com"}); err == nil {
+			t.Fatal("reserved id accepted", actor)
+		}
 	}
 }
 
@@ -246,5 +248,305 @@ func TestReviewRequiresCommittedApprovalBeforeUpload(t *testing.T) {
 	var approvals, releases int
 	if err := app.db.QueryRow(`SELECT (SELECT count(*) FROM publication_approvals WHERE revision=?), (SELECT count(*) FROM releases)`, reviewRevision(s)).Scan(&approvals, &releases); err != nil || approvals != 1 || releases != 0 {
 		t.Fatal("incorrect interrupted publication state", err)
+	}
+}
+
+func stageRequest(t *testing.T, id, version string, newOfficial bool) reviewRequest {
+	src := gameZIP(t, id, version)
+	return reviewRequest{Action: "stage", Apply: true, NewOfficial: newOfficial, reviewPin: reviewPin{id, version, sha256Hex(src)}, Archive: src}
+}
+
+func stageCommunityUpdate(t *testing.T, app *App) reviewRequest {
+	t.Helper()
+	ctx := context.Background()
+	r := stageRequest(t, "surge-edging", "1.1.0", false)
+	r.CommunityUpdate = true
+	out, err := app.runReview(ctx, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := out.(map[string]string)["id"]
+	if id != "sub_"+r.SHA256[:32] {
+		t.Fatal("unexpected submission id", id)
+	}
+	if _, err := app.runReview(ctx, r); err == nil || !strings.Contains(err.Error(), "submission exists") {
+		t.Fatal("duplicate community stage", err)
+	}
+	inspected, err := app.runReview(ctx, reviewRequest{Action: "inspect", ID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := inspected.(map[string]any)
+	if meta["ownership"] != gameIDStatusAdmin || meta["authorName"] != "DK" || meta["sha256"] != r.SHA256 {
+		t.Fatal("unexpected community inspection", meta)
+	}
+	return reviewRequest{Action: "publish", Apply: true, ID: id, Revision: meta["revision"].(string), reviewPin: r.reviewPin}
+}
+
+func TestStageCommunityUpdateKeepsOwnerAndPayout(t *testing.T) {
+	app := reviewTestApp(t)
+	ctx := context.Background()
+	author := testIdentity(t, app, "author", "author@example.com", "author")
+	admin := testIdentity(t, app, "admin", "admin@example.com", "admin")
+	if _, err := publishTestGameAs(t, app, author, admin, "DK", "surge-edging", "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	r := stageCommunityUpdate(t, app)
+	s, err := app.submissionByID(ctx, r.ID)
+	if err != nil || s.UserID != reviewCommunityActor || !s.AuthorIsAdmin || s.StagedOwnerID != author.ID || s.Status != "pending" {
+		t.Fatal(s, err)
+	}
+	if _, err := app.setGameOwner(ctx, r.GameID, reviewCommunityActor, "DK", admin.ID); err == nil {
+		t.Fatal("service identity became a payout owner")
+	}
+	if _, err := app.runReview(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	entry := registryEntryOf(t, app, r.GameID)
+	if entry.Official || entry.Source != "community" || entry.AuthorName != "DK" || entry.Version != r.Version {
+		t.Fatal("incorrect registry entry", entry)
+	}
+	owner, err := loadGameIDOwnership(ctx, app.db, r.GameID)
+	if err != nil || owner.Assigned || owner.Official || owner.OwnerAuthorID != author.ID || owner.OwnerAuthorName != "DK" || owner.LatestVersion != r.Version {
+		t.Fatal(owner, err)
+	}
+	record, err := app.createPayoutRecord(ctx, "2026-12", r.GameID, 100, nil, "", admin.ID)
+	if err != nil || record.AuthorID != author.ID || record.AuthorName != "DK" {
+		t.Fatal("payout owner changed", record, err)
+	}
+}
+
+func TestCommunityUpdateDoesNotInheritOfficialOrigin(t *testing.T) {
+	app := reviewTestApp(t)
+	ctx := context.Background()
+	author := testIdentity(t, app, "author", "author@example.com", "author")
+	admin := testIdentity(t, app, "admin", "admin@example.com", "admin")
+	insertOfficialRelease(t, app, "surge-edging", "1.0.0")
+	assigned, err := app.setGameOwner(ctx, "surge-edging", author.ID, "DK", admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := stageCommunityUpdate(t, app)
+	if _, err := app.runReview(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadAssignedOwner(ctx, app.db, r.GameID); err != nil || got.AuthorID != assigned.AuthorID || got.AuthorName != assigned.AuthorName || got.SetAt != assigned.SetAt || got.SetBy != assigned.SetBy {
+		t.Fatal("assignment changed", got, err)
+	}
+	if err := app.removeGameOwner(ctx, r.GameID); err != nil {
+		t.Fatal(err)
+	}
+	if entry := registryEntryOf(t, app, r.GameID); entry.Official || entry.Source != "community" || entry.AuthorName != "DK" {
+		t.Fatal("community release promoted on registry rebuild", entry)
+	}
+	if owner, err := app.gameOwner(ctx, app.db, r.GameID); err != nil || owner.AuthorID != "" {
+		t.Fatal("service identity inherited payout", owner, err)
+	}
+}
+
+func TestStageCommunityUpdateRejectsInvalidTargets(t *testing.T) {
+	app := reviewTestApp(t)
+	ctx := context.Background()
+	author := testIdentity(t, app, "author", "author@example.com", "author")
+	admin := testIdentity(t, app, "admin", "admin@example.com", "admin")
+	app.config.OfficialPublisherIDs = []string{admin.ID}
+	insertOfficialRelease(t, app, "official-game", "1.0.0")
+	publishTestGame(t, app, admin, admin, "trusted-game", "1.0.0")
+	publishTestGame(t, app, author, admin, "community-game", "1.0.0")
+	if _, err := app.setGameOwner(ctx, "assigned-only", author.ID, "DK", admin.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ id, version, want string }{
+		{"official-game", "1.1.0", "existing community owner"},
+		{"trusted-game", "1.1.0", "official game"},
+		{"new-game", "1.0.0", "existing community owner"},
+		{"assigned-only", "1.0.0", "existing community owner"},
+		{"community-game", "0.9.0", "必须高于"},
+		{"community-game", "1.0.0", "必须高于"},
+	} {
+		r := stageRequest(t, tc.id, tc.version, false)
+		r.CommunityUpdate = true
+		if _, err := app.runReview(ctx, r); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("unexpected stage result for %s %s: %v", tc.id, tc.version, err)
+		}
+	}
+	r := stageRequest(t, "community-game", "1.1.0", false)
+	if _, err := app.runReview(ctx, r); err == nil {
+		t.Fatal("community update accepted without explicit mode")
+	}
+	r.NewOfficial, r.CommunityUpdate = true, true
+	if _, err := app.runReview(ctx, r); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatal("conflicting stage modes", err)
+	}
+	if _, err := app.runReview(ctx, reviewRequest{Action: "pending", CommunityUpdate: true}); err == nil {
+		t.Fatal("communityUpdate accepted outside stage")
+	}
+}
+
+func TestCommunityUpdateRejectsLegacyBundledRelease(t *testing.T) {
+	app := reviewTestApp(t)
+	ctx := context.Background()
+	author := testIdentity(t, app, "author", "author@example.com", "author")
+	admin := testIdentity(t, app, "admin", "admin@example.com", "admin")
+	publishTestGame(t, app, author, admin, "heart-rate-trainer", "1.0.0")
+	if _, err := app.db.Exec(`UPDATE releases SET entry_json=json_set(entry_json, '$.packageSha256',
+		'1cac2cfd13e77a0c7a563f0feccaf1556b666042f37587a398f079c018658d49') WHERE game_id='heart-rate-trainer'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.rebuildRegistry(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !registryEntryOf(t, app, "heart-rate-trainer").Official {
+		t.Fatal("expected a verified bundled release")
+	}
+	r := stageRequest(t, "heart-rate-trainer", "1.0.1", false)
+	r.CommunityUpdate = true
+	if _, err := app.runReview(ctx, r); err == nil || !strings.Contains(err.Error(), "official game") {
+		t.Fatal("accepted a bundled release", err)
+	}
+}
+
+func TestCommunityUpdateRechecksOwnerInBothTransactions(t *testing.T) {
+	for _, when := range []string{"before approval", "after approval"} {
+		t.Run(when, func(t *testing.T) {
+			app := reviewTestApp(t)
+			ctx := context.Background()
+			author := testIdentity(t, app, "author", "author@example.com", "author")
+			other := testIdentity(t, app, "other", "other@example.com", "author")
+			admin := testIdentity(t, app, "admin", "admin@example.com", "admin")
+			insertOfficialRelease(t, app, "surge-edging", "1.0.0")
+			if _, err := app.setGameOwner(ctx, "surge-edging", author.ID, "DK", admin.ID); err != nil {
+				t.Fatal(err)
+			}
+			r := stageCommunityUpdate(t, app)
+			wantApprovals := 0
+			if when == "before approval" {
+				if _, err := app.setGameOwner(ctx, r.GameID, other.ID, "DK", admin.ID); err != nil {
+					t.Fatal(err)
+				}
+				meta, err := app.runReview(ctx, reviewRequest{Action: "inspect", ID: r.ID})
+				if err != nil || meta.(map[string]any)["ownership"] != gameIDStatusConflict {
+					t.Fatal("inspect missed ownership conflict", meta, err)
+				}
+			} else {
+				wantApprovals = 1
+				if _, err := app.db.Exec(`CREATE TRIGGER change_owner AFTER INSERT ON publication_approvals
+					BEGIN UPDATE game_owners SET author_id='other' WHERE game_id=NEW.game_id; END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := app.runReview(ctx, r); err == nil || !strings.Contains(err.Error(), "community ownership changed") {
+				t.Fatal("accepted another owner with the same name", err)
+			}
+			var approvals, releases int
+			if err := app.db.QueryRow(`SELECT (SELECT count(*) FROM publication_approvals), (SELECT count(*) FROM releases)`).Scan(&approvals, &releases); err != nil || approvals != wantApprovals || releases != 1 {
+				t.Fatal("unexpected publication state", approvals, releases, err)
+			}
+		})
+	}
+}
+
+func TestStageNewOfficialOnlyClaimsUnusedID(t *testing.T) {
+	app := reviewTestApp(t)
+	ctx := context.Background()
+	author := testIdentity(t, app, "author", "user@example.com", "author")
+	admin := testIdentity(t, app, "admin", "admin@example.com", "admin")
+	insertOfficialRelease(t, app, "official-game", "1.0.0")
+	if _, err := publishZip(t, app, author, admin, "community-game", "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	pendingZipSubmission(t, app, author, "claimed-game", "1.0.0")
+	if _, err := app.db.Exec(`INSERT INTO game_owners(game_id,author_id,author_name) VALUES('assigned-game',?, 'Author')`, author.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct {
+		r    reviewRequest
+		want string
+	}{
+		{stageRequest(t, "fresh-game", "1.0.0", false), "only existing"},
+		{stageRequest(t, "official-game", "2.0.0", true), "already exists"},
+		{stageRequest(t, "community-game", "2.0.0", true), "already exists"},
+		{stageRequest(t, "claimed-game", "1.0.0", true), "open submission"},
+		{stageRequest(t, "assigned-game", "1.0.0", true), "already exists"},
+	} {
+		if _, err := app.runReview(ctx, bad.r); err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Fatalf("unsafe new official stage %s: %v", bad.r.GameID, err)
+		}
+	}
+	if _, err := app.runReview(ctx, reviewRequest{Action: "inspect", ID: "sub_" + strings.Repeat("0", 32), NewOfficial: true}); err == nil {
+		t.Fatal("newOfficial accepted outside stage")
+	}
+	var staged int
+	if err := app.db.QueryRow(`SELECT COUNT(*) FROM submissions WHERE author_id=?`, reviewActor).Scan(&staged); err != nil || staged != 0 {
+		t.Fatal("rejected stage left a submission", staged, err)
+	}
+	// Another author's draft that never uploaded a ZIP does not claim the ID.
+	if _, err := app.createSubmission(ctx, author, "Author", "Draft", "", "zip", ""); err != nil {
+		t.Fatal(err)
+	}
+	staged2, err := app.runReview(ctx, stageRequest(t, "fresh-game", "1.0.0", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Someone claims the ID after staging: publish must re-check and refuse.
+	pendingZipSubmission(t, app, author, "fresh-game", "1.0.0")
+	s, err := app.submissionByID(ctx, staged2.(map[string]string)["id"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := stageRequest(t, "fresh-game", "1.0.0", false).reviewPin
+	if _, err := app.runReview(ctx, reviewRequest{ID: s.ID, Revision: reviewRevision(s), Action: "publish", Apply: true, reviewPin: pin}); err == nil || !strings.Contains(err.Error(), "open submission") {
+		t.Fatalf("publish ignored a claim made after staging: %v", err)
+	}
+}
+
+func TestStageNewOfficialPublishesOfficialAndAllowsUpdates(t *testing.T) {
+	app := reviewTestApp(t)
+	ctx := context.Background()
+	author := testIdentity(t, app, "author", "user@example.com", "author")
+	admin := testIdentity(t, app, "admin", "admin@example.com", "admin")
+	publish := func(r reviewRequest) {
+		t.Helper()
+		out, err := app.runReview(ctx, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := app.submissionByID(ctx, out.(map[string]string)["id"])
+		if err != nil || !s.AuthorIsAdmin || s.UserID != reviewActor {
+			t.Fatal(s, err)
+		}
+		inspected, err := app.runReview(ctx, reviewRequest{Action: "inspect", ID: s.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := inspected.(map[string]any)["ownership"]; got != gameIDStatusNew && got != gameIDStatusAdmin {
+			t.Fatalf("ownership %v", got)
+		}
+		if _, err := app.runReview(ctx, reviewRequest{ID: s.ID, Revision: reviewRevision(s), Action: "publish", Apply: true, reviewPin: r.reviewPin}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(stageRequest(t, "fresh-game", "1.0.0", true))
+	entry := registryEntryOf(t, app, "fresh-game")
+	if !entry.Official || entry.Source != "builtin" || entry.Version != "1.0.0" {
+		t.Fatalf("first release not official: %#v", entry)
+	}
+	owner, err := app.gameOwner(ctx, app.db, "fresh-game")
+	if err != nil || owner.AuthorID != "" {
+		t.Fatal("staged official release gained a payout owner", owner, err)
+	}
+	if _, err := app.runReview(ctx, stageRequest(t, "fresh-game", "1.0.1", true)); err == nil {
+		t.Fatal("newOfficial accepted an existing ID")
+	}
+	publish(stageRequest(t, "fresh-game", "1.0.1", false))
+	if entry := registryEntryOf(t, app, "fresh-game"); !entry.Official || entry.Version != "1.0.1" {
+		t.Fatalf("update lost official: %#v", entry)
+	}
+	if _, err := publishZip(t, app, author, admin, "fresh-game", "2.0.0"); err == nil {
+		t.Fatal("community author published over new official ID")
+	}
+	ownership, err := loadGameIDOwnership(ctx, app.db, "fresh-game")
+	if err != nil || !ownership.Official || ownership.OwnerAuthorID != "" || ownership.LatestVersion != "1.0.1" {
+		t.Fatal(ownership, err)
 	}
 }

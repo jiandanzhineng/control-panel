@@ -24,8 +24,36 @@ const PACKAGE_HISTORY_LIMIT = 128;
 const DEFAULT_SOURCE = 'https://game.undersilicon.cn/registry.json';
 const CLIENT_VERSION = require('../package.json').version;
 const isOfficialSource = (source) => source === DEFAULT_SOURCE;
+// 与 scripts/bundle_official_games.py 的 COMMUNITY_ALLOWLIST 一致：这些社区游戏随客户端内置，
+// 只有官方目录里 id 与作者都对上的条目才当作官方基线（可在线更新内置副本）。
+const COMMUNITY_BASELINES = Object.freeze({ 'surge-edging': 'DK' });
+const isBundledCommunity = (entry) => typeof entry?.id === 'string'
+  && Object.hasOwn(COMMUNITY_BASELINES, entry.id) && entry.authorName === COMMUNITY_BASELINES[entry.id];
+const CLIENT_PLATFORM = 'desktop';
 const meetsClientVersion = (minimum) => minimum == null || minimum === '' ||
   (!!semver.valid(minimum) && !!semver.valid(CLIENT_VERSION) && semver.gte(CLIENT_VERSION, minimum));
+const isPlainObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+
+// 本端最低客户端版本：清单带 minClientVersions 对象时只看本端键（缺键视为不限），
+// 忽略旧的 minClientVersion；没有这个对象才回落到 minClientVersion（旧客户端只认它）。
+function clientFloor(meta) {
+  if (!isPlainObject(meta)) return undefined;
+  if (isPlainObject(meta.minClientVersions)) {
+    const floor = meta.minClientVersions[CLIENT_PLATFORM];
+    return floor == null || floor === '' ? null : floor;
+  }
+  return meta.minClientVersion;
+}
+
+// 站点条目：顶层与内嵌 manifest 谁带分平台对象就以谁为准，其次才是旧字段。
+function entryFloor(entry) {
+  const manifest = isPlainObject(entry?.manifest) ? entry.manifest : {};
+  if (isPlainObject(entry?.minClientVersions)) return clientFloor(entry);
+  if (isPlainObject(manifest.minClientVersions)) return clientFloor(manifest);
+  return entry?.minClientVersion ?? manifest.minClientVersion;
+}
+
+const meetsClientRequirement = (meta) => meetsClientVersion(clientFloor(meta));
 
 let memCache = null; // { source, fetchedAt, data, stale, schemaWarning }
 let inFlight = null; // { source, promise }，只有当前请求可以更新两层缓存
@@ -77,7 +105,7 @@ function rememberPackages(previous) {
     const newer = packages.get(key);
     if (!newer) {
       packages.set(key, { id, version, packageSha256, packageUrl, files,
-        official: row.official, test: row.test ?? row.manifest?.test, minClientVersion: row.minClientVersion ?? row.manifest?.minClientVersion });
+        official: row.official, test: row.test ?? row.manifest?.test, minClientVersion: entryFloor(row) });
     } else {
       newer.packageUrl ||= packageUrl;
       if (!hasInventory(newer) && hasInventory(row)) newer.files = files;
@@ -99,7 +127,7 @@ function getBuiltinUpgradeEvidence(game) {
     if (rows.some((row) => row.official !== undefined && row.official !== true)) return null;
     return {
       registrySource: DEFAULT_SOURCE, official: true, test: entry.test ?? entry.manifest?.test,
-      minClientVersion: entry.minClientVersion ?? entry.manifest?.minClientVersion,
+      minClientVersion: entryFloor(entry),
       files: rows.find(hasInventory)?.files, packageUrl: rows.find((row) => row.packageUrl)?.packageUrl,
     };
   }
@@ -244,9 +272,10 @@ function gameForClient(entry, source, builtinIds) {
   const manifest = entry.manifest || {};
   const version = entry.version || manifest.version || '0.0.0';
   const packageSha256 = typeof entry.packageSha256 === 'string' ? entry.packageSha256.toLowerCase() : '';
-  const official = isOfficialSource(source) && (typeof entry.official === 'boolean' ? entry.official
-    : entry.source === 'builtin' || builtinIds.has(entry.id.toLowerCase()));
-  const minClientVersion = entry.minClientVersion ?? manifest.minClientVersion;
+  const official = isOfficialSource(source) && (isBundledCommunity(entry) || (typeof entry.official === 'boolean' ? entry.official
+    : entry.source === 'builtin' || builtinIds.has(entry.id.toLowerCase())));
+  // minClientVersion 在客户端内部始终是「本端生效的最低版本」，已按 minClientVersions 解析过。
+  const minClientVersion = entryFloor(entry);
   return withPlayI18n({
     id: entry.id,
     title: entry.title || manifest.title || entry.id,
@@ -357,4 +386,8 @@ module.exports = {
   DEFAULT_SOURCE,
   isOfficialSource,
   meetsClientVersion,
+  meetsClientRequirement,
+  clientFloor,
+  entryFloor,
+  CLIENT_PLATFORM,
 };

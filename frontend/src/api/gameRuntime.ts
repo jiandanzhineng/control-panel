@@ -36,6 +36,7 @@ export interface GameRuntimeStatus {
   running?: boolean
   ended?: boolean
   runtimeMode?: string | null
+  source?: string | null
   sessionId?: string
   gameId?: string
   gamePath?: string

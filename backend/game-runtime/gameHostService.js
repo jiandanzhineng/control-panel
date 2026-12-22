@@ -1,6 +1,6 @@
 const { randomUUID } = require('crypto');
 // 已接入 HostRuntime 的游戏与它们的 core 都来自统一解析器：
-// 游戏包里的 game-core.js 优先，内置 cores/ 兜底（见 docs/architecture/split-game-contract.md）
+// 游戏包必须自带 game-core.js（manifest runtime:"host"），客户端不再内置任何游戏核心（见 docs/architecture/split-game-contract.md）
 const coreResolver = require('./gameCoreResolver');
 const { GameCoreRuntime } = require('./gameCoreRuntime');
 const { GameStateStream } = require('./gameStateStream');
@@ -105,6 +105,30 @@ function isSameValue(a, b) {
   return Object.is(a, b);
 }
 
+function controlEpochKey(conn) {
+  if (!conn || typeof conn !== 'object') return null;
+  const type = conn.type ?? conn.connectionType ?? '';
+  const seq = conn.connectionSeq != null ? String(conn.connectionSeq) : '';
+  const sessionId = conn.sessionId != null ? String(conn.sessionId) : '';
+  return `${type}\u0000${seq}\u0000${sessionId}`;
+}
+
+function matchesConnectionSource(event, conn) {
+  if (!event || !conn) return true;
+  const eventType = event.connectionType ?? event.source ?? null;
+  const connType = conn.type ?? conn.connectionType ?? null;
+  if (eventType != null && (connType == null || String(eventType) !== String(connType))) {
+    return false;
+  }
+  if (event.connectionSeq != null && (conn.connectionSeq == null || String(event.connectionSeq) !== String(conn.connectionSeq))) {
+    return false;
+  }
+  if (event.sessionId != null && (conn.sessionId == null || String(event.sessionId) !== String(conn.sessionId))) {
+    return false;
+  }
+  return true;
+}
+
 function clamp(value, min, max) {
   const n = Number(value);
   if (!Number.isFinite(n)) return min;
@@ -204,7 +228,8 @@ class GameHostService {
     }
     const snapshot = session.runtime.snapshot();
     return {
-      active: !!snapshot.running,
+      // 会话从初始化起就占用映射设备；核心可能等画面里的开始动作才计时。
+      active: true,
       running: !!snapshot.running,
       runtimeMode: 'host',
       sessionId: session.sessionId,
@@ -267,6 +292,10 @@ class GameHostService {
       shockTimers: new Map(),
       // 已转发过的属性值（deviceId\0name → value）：去重用，避免设备周期重报产生重复事件
       propValues: new Map(),
+      // v2 模式：当前处于离线或等待当前控制连接首次属性上报的设备集合
+      offlineDevices: new Set(),
+      // v2 模式：已绑定给核心的设备当前控制连接代次（deviceId → { epochKey, type, connectionSeq, sessionId }）
+      boundConnections: new Map(),
       tickTimer: null,
       // 远程会话：本局是主控端起在跑，核心设备意图必须过远程限幅与锁存看门狗
       remoteOutput: (source || 'local') === 'remote',
@@ -326,8 +355,9 @@ class GameHostService {
     if (!hasStopAll) this._resetMappedDevices(session, reason);
     this._clearRemoteWatchdog(session);
     this._clearTick(session);
+    // 远程端只收到快照和本局 ID；核心未提供 ended 时也不能把停局帧当成待命帧。
     this.endedSnapshot = { ...snapshotForRelease(result.snapshot || session.runtime.snapshot(), session.release),
-      gameSessionId: session.sessionId };
+      gameSessionId: session.sessionId, ended: true };
     this.session = null;
     this._notify();
     // 结束快照不能等窗口合并：直接发一次全量，订阅者立刻看到 ended
@@ -355,23 +385,30 @@ class GameHostService {
     if (!session) return this.getStatus();
     if (session.eventsMode === 'v2') {
       session.offlineDevices ??= new Set();
+      session.boundConnections ??= new Map();
       for (const [deviceId, role] of session.roles) {
-        const dev = this.devices.getDeviceById?.(deviceId);
-        const offline = !dev || dev.connected === false;
-        if (offline) {
-          if (!session.offlineDevices.has(deviceId)) {
-            session.offlineDevices.add(deviceId);
-            for (const key of Array.from(session.propValues.keys())) {
-              if (key.startsWith(`${deviceId}\u0000`)) session.propValues.delete(key);
-            }
-            session.runtime.enqueue({ type: 'device-event', role, deviceId, name: 'disconnected', payload: {} });
-          }
-        } else if (session.offlineDevices.has(deviceId)) {
+        const state = this._getControlConnectionState(deviceId);
+        const wasOffline = session.offlineDevices.has(deviceId);
+        const bound = session.boundConnections.get(deviceId);
+        const epochChanged = Boolean(
+          !wasOffline && state.online && state.epochKey != null && bound && bound.epochKey !== state.epochKey,
+        );
+        if (!state.online) {
+          if (!wasOffline) this._markDeviceDisconnected(session, deviceId, role, { emit: true });
+          continue;
+        }
+        if (epochChanged) {
+          this._markDeviceDisconnected(session, deviceId, role, { emit: true });
+        }
+        if (session.offlineDevices.has(deviceId)) {
           // 连接可能先于属性上报，不能用上一次连接残留的按键状态建立基线。
-          const data = this.devices.getReportedProperties?.(deviceId) ?? dev.data ?? {};
-          const rows = Object.entries(data).map(([name, value]) => ({ role, deviceId, name, value }));
+          const { data } = this._readCurrentConnectionProperties(deviceId, state.dev);
+          const rows = Object.entries(data)
+            .filter(([, value]) => value !== undefined)
+            .map(([name, value]) => ({ role, deviceId, name, value }));
           if (!rows.length) continue;
           session.offlineDevices.delete(deviceId);
+          this._bindControlConnection(session, deviceId, state);
           this._pushDeviceProperties(session, rows, { seed: true, flush: false });
         }
       }
@@ -510,8 +547,9 @@ class GameHostService {
       return;
     }
     if (effect.type === 'device.shock-stop') {
+      // Dispatch is not a device acknowledgement. Keep the original deadline
+      // as a second stop attempt until replacement or session cleanup.
       this._invokeMapped(session, ids, 'shock', 'stop', {});
-      this._clearShockTimers(session, ids);
       return;
     }
     if (effect.type === 'device.lock') {
@@ -549,7 +587,6 @@ class GameHostService {
       this._scheduleShockStop(session, ids, durationMs, nowMs);
     }
     this._invokeRemoteMapped(session, ids, effect);
-    if (effect.type === 'device.shock-stop') this._clearShockTimers(session, ids);
   }
 
   _scheduleShockStop(session, ids, durationMs) {
@@ -728,17 +765,7 @@ class GameHostService {
     }
   }
 
-  _clearShockTimers(session, ids = null) {
-    if (Array.isArray(ids)) {
-      for (const id of ids) {
-        const timer = session.shockTimers.get(id);
-        if (timer) {
-          this.clearTimer(timer);
-          session.shockTimers.delete(id);
-        }
-      }
-      return;
-    }
+  _clearShockTimers(session) {
     for (const timer of session.shockTimers.values()) this.clearTimer(timer);
     session.shockTimers.clear();
   }
@@ -766,18 +793,88 @@ class GameHostService {
     this.logger?.warn?.('GameHost', message);
   }
 
+  _getControlConnectionState(deviceId) {
+    const dev = this.devices.getDeviceById?.(deviceId) || null;
+    if (typeof this.devices.getControlConnection === 'function') {
+      const conn = this.devices.getControlConnection(deviceId) || null;
+      if (!dev || dev.connected === false || !conn) {
+        return { dev, online: false, conn: null, epochKey: null };
+      }
+      return { dev, online: true, conn, epochKey: controlEpochKey(conn) };
+    }
+    if (!dev || dev.connected === false) {
+      return { dev, online: false, conn: null, epochKey: null };
+    }
+    return { dev, online: true, conn: null, epochKey: null };
+  }
+
+  _readCurrentConnectionProperties(deviceId, dev) {
+    if (typeof this.devices.getConsoleProperties === 'function') {
+      const props = this.devices.getConsoleProperties(deviceId);
+      return { data: props && typeof props === 'object' ? { ...props } : {}, strict: true };
+    }
+    if (typeof this.devices.getReportedProperties === 'function') {
+      const props = this.devices.getReportedProperties(deviceId);
+      return { data: props && typeof props === 'object' ? { ...props } : {}, strict: true };
+    }
+    return { data: dev?.data && typeof dev.data === 'object' ? { ...dev.data } : {}, strict: false };
+  }
+
+  _bindControlConnection(session, deviceId, state) {
+    session.boundConnections ??= new Map();
+    if (state?.epochKey != null) {
+      session.boundConnections.set(deviceId, {
+        epochKey: state.epochKey,
+        type: state.conn?.type ?? state.conn?.connectionType ?? null,
+        connectionSeq: state.conn?.connectionSeq ?? null,
+        sessionId: state.conn?.sessionId ?? null,
+      });
+    } else {
+      session.boundConnections.delete(deviceId);
+    }
+  }
+
+  _markDeviceDisconnected(session, deviceId, role, { emit = true } = {}) {
+    session.offlineDevices ??= new Set();
+    session.boundConnections ??= new Map();
+    session.offlineDevices.add(deviceId);
+    session.boundConnections.delete(deviceId);
+    for (const key of Array.from(session.propValues.keys())) {
+      if (key.startsWith(`${deviceId}\u0000`)) session.propValues.delete(key);
+    }
+    if (emit) {
+      session.runtime.enqueue({ type: 'device-event', role, deviceId, name: 'disconnected', payload: {} });
+    }
+  }
+
   _seedSensor(session) {
     if (session.eventsMode === 'v2') {
-      // 通用事件：把每个已映射设备的当前属性当作一次初始变化喂给核心，
+      // 通用事件：把每个已映射设备的当前控制连接已上报属性当作一次初始变化喂给核心，
       // 对齐页面版启动时的 readValue（否则开局前已按住/已有压力会漏判）。
       // 补发的事件带 seed:true：按钮类属性的「已按住」只作为基线，
       // 核心必须等真实变化（oldValue 非 null）才判违规，否则开局就电击（契约第 3 节）。
+      session.offlineDevices ??= new Set();
+      session.boundConnections ??= new Map();
       const rows = [];
       for (const [deviceId, role] of session.roles) {
-        const dev = this.devices.getDeviceById?.(deviceId);
-        if (!dev || dev.connected === false) continue;
-        const data = dev.data || {};
-        for (const [name, value] of Object.entries(data)) rows.push({ role, deviceId, name, value });
+        const state = this._getControlConnectionState(deviceId);
+        if (!state.online) {
+          // 开局离线不发 disconnected，仅记入 offlineDevices 等后续重连上报
+          session.offlineDevices.add(deviceId);
+          session.boundConnections.delete(deviceId);
+          continue;
+        }
+        const { data, strict } = this._readCurrentConnectionProperties(deviceId, state.dev);
+        const entries = Object.entries(data).filter(([, value]) => value !== undefined);
+        if (strict && !entries.length) {
+          // 在线但当前控制连接尚未上报任何属性：暂记入 offlineDevices，等首次属性到达再 seed:true
+          session.offlineDevices.add(deviceId);
+          session.boundConnections.delete(deviceId);
+          continue;
+        }
+        session.offlineDevices.delete(deviceId);
+        this._bindControlConnection(session, deviceId, state);
+        for (const [name, value] of entries) rows.push({ role, deviceId, name, value });
       }
       this._pushDeviceProperties(session, rows, { seed: true });
       return;
@@ -801,15 +898,46 @@ class GameHostService {
     if (session.eventsMode === 'v2') {
       const role = session.roles.get(deviceId);
       if (!role) return; // 未映射设备：不转发任何事件
-      const dev = this.devices.getDeviceById?.(deviceId);
-      if (!dev || dev.connected === false) return;
-      if (session.offlineDevices?.delete(deviceId)) {
-        // 若属性回调先于定时 tick，合并最新变化，只给核心一份初始值。
-        const data = this.devices.getReportedProperties?.(deviceId) ?? { ...dev.data, ...event.nextData };
+      session.offlineDevices ??= new Set();
+      session.boundConnections ??= new Map();
+      const state = this._getControlConnectionState(deviceId);
+      if (!state.online) {
+        if (!session.offlineDevices.has(deviceId)) {
+          this._markDeviceDisconnected(session, deviceId, role, { emit: true });
+          this.tick(this.now());
+        }
+        return;
+      }
+      const wasOffline = session.offlineDevices.has(deviceId);
+      const bound = session.boundConnections.get(deviceId);
+      const epochChanged = Boolean(
+        !wasOffline && state.epochKey != null && bound && bound.epochKey !== state.epochKey,
+      );
+      if (epochChanged) {
+        this._markDeviceDisconnected(session, deviceId, role, { emit: true });
+      }
+      if (state.conn && !matchesConnectionSource(event, state.conn)) {
+        if (epochChanged) this.tick(this.now());
+        return;
+      }
+      if (session.offlineDevices.has(deviceId)) {
+        // 若属性回调先于定时 tick，合并当前控制连接已上报属性与最新变化，只给核心一份初始值。
+        const { data, strict } = this._readCurrentConnectionProperties(deviceId, state.dev);
+        if (!strict && event.nextData && typeof event.nextData === 'object') {
+          Object.assign(data, event.nextData);
+        }
         for (const [name, change] of Object.entries(changes)) {
           if (change?.new !== undefined) data[name] = change.new;
         }
-        const rows = Object.entries(data).map(([name, value]) => ({ role, deviceId, name, value }));
+        const rows = Object.entries(data)
+          .filter(([, value]) => value !== undefined)
+          .map(([name, value]) => ({ role, deviceId, name, value }));
+        if (!rows.length) {
+          if (epochChanged) this.tick(this.now());
+          return;
+        }
+        session.offlineDevices.delete(deviceId);
+        this._bindControlConnection(session, deviceId, state);
         this._pushDeviceProperties(session, rows, { seed: true });
         return;
       }
@@ -841,6 +969,15 @@ class GameHostService {
     const name = String(payload.action || payload.method || '');
     if (!name) return;
     if (session.eventsMode !== 'v2') return; // 内置核心只收传感器事件，行为与改动前一致
+    session.offlineDevices ??= new Set();
+    session.boundConnections ??= new Map();
+    if (session.offlineDevices.has(deviceId)) return;
+    const state = this._getControlConnectionState(deviceId);
+    if (!state.online) return;
+    const bound = session.boundConnections.get(deviceId);
+    if (state.epochKey != null && (!bound || bound.epochKey !== state.epochKey)) return;
+    if (state.conn && !matchesConnectionSource(event, state.conn)) return;
+    if (bound && !matchesConnectionSource(event, bound)) return;
     if (payload.method === 'action' && name === 'key_clicked') {
       // 契约里的锁按键事件名：核心按 {type:'action', name:'lock-key'} 处理
       session.runtime.enqueue({ type: 'action', name: 'lock-key', role, deviceId });

@@ -41,9 +41,11 @@ const (
 )
 
 // loadGameIDOwnership 判定归属，优先级：game_owners 手工指定 > 最早的社区 release 作者 > 官方保留。
-// release 按发布时间从早到晚读取（含已下架）；最早一条是官方 release（submission_id 为空）时该 ID 保留。
+// release 按发布时间从早到晚读取（含已下架）；最早一条是官方 release（submission_id 为空，
+// 或本机审核通道 stagedOfficial 的投稿）时该 ID 保留。
 func loadGameIDOwnership(ctx context.Context, q queryer, gameID string) (gameIDOwnership, error) {
-	rows, err := q.QueryContext(ctx, `SELECT COALESCE(r.submission_id, ''), COALESCE(s.author_id, ''), COALESCE(s.author_name, ''), r.version, r.created_at
+	rows, err := q.QueryContext(ctx, `SELECT COALESCE(r.submission_id, ''), COALESCE(s.author_id, ''), COALESCE(s.author_name, ''),
+		COALESCE(s.author_is_admin, 0), r.version, r.created_at
 		FROM releases r LEFT JOIN submissions s ON s.id = r.submission_id
 		WHERE r.game_id = ? ORDER BY r.created_at ASC, r.rowid ASC`, gameID)
 	if err != nil {
@@ -55,12 +57,17 @@ func loadGameIDOwnership(ctx context.Context, q queryer, gameID string) (gameIDO
 	hasOfficial := false
 	for rows.Next() {
 		var submissionID, authorID, authorName, version string
+		var authorIsAdmin bool
 		var createdAt int64
-		if err := rows.Scan(&submissionID, &authorID, &authorName, &version, &createdAt); err != nil {
+		if err := rows.Scan(&submissionID, &authorID, &authorName, &authorIsAdmin, &version, &createdAt); err != nil {
 			return gameIDOwnership{}, err
 		}
 		state.LatestVersion = version
-		if submissionID == "" {
+		// 代更只推进版本，即使撤销手工指定也不能把归属或分成转给服务账号。
+		if authorID == reviewCommunityActor {
+			continue
+		}
+		if submissionID == "" || stagedOfficial(authorID, authorIsAdmin) {
 			if !hasOfficial {
 				hasOfficial, officialAt = true, createdAt
 			}
@@ -189,6 +196,35 @@ func requireHigherVersion(version string, ownership gameIDOwnership) error {
 	}
 	if comparison <= 0 {
 		return fmt.Errorf("版本号 %s 必须高于该游戏 ID 当前最新版本 %s", version, ownership.LatestVersion)
+	}
+	return nil
+}
+
+func (a *App) requireCommunityOwner(ctx context.Context, q queryer, gameID string, owner gameIDOwnership) error {
+	// exists() 也包含仅指定归属、尚未首发的 ID；代更必须已有发布版本。
+	if !owner.exists() || owner.LatestVersion == "" || owner.Official || owner.OwnerAuthorID == "" || isReviewActor(owner.OwnerAuthorID) {
+		return errors.New("community update requires an existing community owner")
+	}
+	// 可信发布者的首发也可能是官方游戏，即使有可用于分成的归属账号。
+	official, err := a.registryOfficial(ctx, q, gameID, owner)
+	if err != nil {
+		return err
+	}
+	// 与重建目录时相同，旧版内置包还要按具体版本和包摘要认定。
+	if !official && !owner.Assigned && gameID == legacyBundledGameID {
+		var raw string
+		if err := q.QueryRowContext(ctx, `SELECT entry_json FROM releases WHERE game_id = ?
+			ORDER BY created_at DESC, rowid DESC LIMIT 1`, gameID).Scan(&raw); err != nil {
+			return err
+		}
+		entry, _, _, err := decodeRegistryEntry(raw)
+		if err != nil {
+			return err
+		}
+		official = verifiedBundledRelease(entry, owner)
+	}
+	if official {
+		return errors.New("community update cannot target an official game")
 	}
 	return nil
 }
@@ -345,8 +381,8 @@ func comparePrereleaseIdentifiers(left, right string) int {
 func (a *App) submissionArchive(ctx context.Context, submission Submission) ([]byte, error) {
 	if submission.Kind == "zip" {
 		body, err := a.store.Get(ctx, submission.ZipKey, a.config.MaxUploadBytes)
-		if err == nil && submission.UserID == reviewActor && submission.ZipKey != a.config.SubmissionPrefix+"/"+submission.ID+"/"+sha256Hex(body)+".zip" {
-			return nil, errors.New("official archive changed since staging")
+		if err == nil && isReviewActor(submission.UserID) && submission.ZipKey != a.config.SubmissionPrefix+"/"+submission.ID+"/"+sha256Hex(body)+".zip" {
+			return nil, errors.New("review archive changed since staging")
 		}
 		return body, err
 	}

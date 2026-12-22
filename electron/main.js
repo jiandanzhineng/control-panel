@@ -907,6 +907,7 @@ function createWindow() {
     },
   });
   mainWindow = win;
+  require('./game-studio/register').guardNavigation(win.webContents);
   // 窗口状态变化上报给 /api/client/state 与事件流（client.window）
   for (const eventName of ['show', 'hide', 'focus', 'blur', 'minimize', 'maximize', 'restore', 'enter-full-screen', 'leave-full-screen']) {
     win.on(eventName, reportClientWindow);
@@ -1188,6 +1189,11 @@ function startBackendThenWindow() {
     const logService = require(path.join(appPath, 'backend', 'services', 'logService.js'));
     logService.cleanOldLogs();
     backendApp = require(backendPath);
+    require('./game-studio/register')({
+      electron: require('electron'), getWindow: () => mainWindow,
+      hardware: backendApp.freeConsole, directory: path.join(userDataDir, 'game-studio'),
+      subscribe: getDeviceService().onDeviceRawMessage,
+    });
     // 后端与主进程同进程：注册 /api/client/* 的宿主（窗口/路由/截图/navigate）。
     registerClientControlHost();
     const BACKEND_PORT = Number(process.env.CONTROL_PANEL_BACKEND_PORT) || 5278;
@@ -1239,6 +1245,8 @@ if (!hasSingleInstanceLock) {
 // macOS 仍走原生桥(ycy_bridge/dglab_bridge)，不触发 Web BLE，故不受影响。
 // 必须在 app ready 之前设置。
 app.commandLine.appendSwitch('enable-features', 'WebBluetooth');
+// 允许页面在无用户点击手势时自动播放音频（被控端自动打开远程游戏画面播报语音）。
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 app.whenReady().then(() => {
   if (!hasSingleInstanceLock) return;
@@ -1261,6 +1269,7 @@ app.whenReady().then(() => {
   registerPluginIpcHandlers();
   registerBrowserDeviceIpcHandlers();
   registerGameHostIpcHandlers();
+  require('./game-lab').register(() => mainWindow);
   registerLocalAppWindowHandlers();
   setupWebviewHandling();
   startBackendThenWindow();

@@ -224,7 +224,7 @@ const DEVICE_CAPABILITIES = {
   CUNZHI01: ['sphincterPressure', 'tiptoePressure', 'strength', 'shock', 'reporting'],
   DAN01: ['attitude', 'reporting', 'buttonInput'],
   RT01: ['sphincterPressure', 'buttonInput'],
-  HX01: ['reporting', 'buttonInput'],
+  HX01: ['breath', 'reporting', 'buttonInput'],
   HRM: ['heartRate'],
   DGLAB: ['shock', 'estim'],
   YCY_EMS: ['shock', 'estim'],

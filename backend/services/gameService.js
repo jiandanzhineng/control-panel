@@ -7,10 +7,7 @@ const logger = require('../utils/logger');
 const { withPlayI18n } = require('../utils/playI18n');
 
 const backendRoot = path.resolve(__dirname, '..');
-const projectRoot = path.resolve(backendRoot, '..');
 const newGameDir = path.resolve(backendRoot, 'games');
-// 老版独立核心的渲染页仍由游戏站目录维护，打包时仅带上对应页面资源。
-const bundledRenderer = path.join(projectRoot, 'play-registry', 'games', 'surge-edging');
 const SAVED_GAMES_KEY = 'games';
 const REMOVED_BUILTIN_GAMES_KEY = 'removedBuiltinGames';
 const RELEASES_KEY = 'game-local-releases';
@@ -89,9 +86,6 @@ function scanHtmlGames() {
   const gameRoot = getGameRoot();
   const entries = fs.existsSync(gameRoot) ? fs.readdirSync(gameRoot, { withFileTypes: true }) : [];
   const folders = entries.filter((ent) => ent.isDirectory()).map((ent) => path.join(gameRoot, ent.name));
-  if (!process.env.BACKEND_GAMES_DIR && !entries.some((ent) => ent.name === 'surge-edging')) {
-    folders.push(bundledRenderer);
-  }
   for (const dir of folders) {
     const folder = path.basename(dir);
     const indexPath = path.join(dir, 'index.html');
@@ -337,7 +331,6 @@ module.exports = {
   savePlayedGame: (input) => saveGame(input, true),
   saveInstalledGame: (input) => saveGame(input, false),
   newerVersion,
-  bundledRenderer,
   getGameRoot,
   extractManifestFromHtml,
   scanHtmlGames,

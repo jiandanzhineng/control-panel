@@ -52,7 +52,8 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import { trackPlayEnd } from '../playAnalytics';
-import { clearActivePlay, setActivePlay } from '../composables/useActivePlay';
+import { clearActivePlay, setActivePlay, useActivePlay } from '../composables/useActivePlay';
+import { useRemoteSession } from '../composables/useRemoteSession';
 import { listenDeviceButtonPress } from '../composables/useButtonStart';
 import { listenVoicePhrase } from '../composables/useVoiceStart';
 import { DEFAULT_MIC_ID } from '../play/voiceStart';
@@ -62,6 +63,8 @@ import PlayCarrierShell from '../components/PlayCarrierShell.vue';
 const { t } = useI18n();
 const route = useRoute();
 const router = useRouter();
+const { activePlay } = useActivePlay();
+const remoteSession = useRemoteSession();
 const iframeSrc = ref('');
 const stopping = ref(false);
 const triggerId = String(route.query.startTriggerDeviceId || '');
@@ -184,10 +187,14 @@ onMounted(() => {
   // setActivePlay；补一次，让游戏库页的「当前运行」提示条与用户手动启动一致。
   const gameId = String(route.query.id || '');
   if (gameId) {
+    const existing = activePlay.value;
+    const remoteSessionId = (existing?.carrierType === 'game' && existing.id === gameId && existing.remoteSessionId)
+      || (remoteSession.isOperatorRemote.value ? (remoteSession.sessionId.value || null) : null);
     setActivePlay({
       carrierType: 'game',
       id: gameId,
       title: String(route.query.title || gameId),
+      ...(remoteSessionId ? { remoteSessionId } : {}),
       resume: { name: 'game_current', query: { ...route.query } },
     });
   }

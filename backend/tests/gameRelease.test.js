@@ -381,10 +381,6 @@ test('incompatible package cannot replace the selected version', async () => {
   await refresh();
   expect((await update().expect(409)).body.error.code).toBe('GAME_RUNTIME_INCOMPATIBLE');
   expect(games.getGameById(id).version).toBe('1.0.0');
-  entry = pack('200.0.0', { gameId: 'surge-edging', hosted: false });
-  entry.meta.source = 'builtin';
-  await refresh();
-  await update().expect(409);
 });
 
 test('same version with a different digest is a conflict even when nothing is running', async () => {
@@ -587,12 +583,10 @@ test('a client version requirement is exposed and rejects installation before do
   expect(downloads).toBe(0);
 });
 
-test('bundled legacy renderers ship with matching core versions and runtime bridge', () => {
-  delete process.env.BACKEND_GAMES_DIR;
-  for (const key of ['pressure-edging-v2', 'surge-edging']) {
-    const game = games.getGameById(key);
-    const dir = key === 'surge-edging' ? games.bundledRenderer : path.join(games.getGameRoot(), key);
-    expect(game.version).toBe(host.coreResolver.createCore(key).snapshot().version);
-    expect(fs.readFileSync(path.join(dir, 'index.html'), 'utf8')).toContain('/bridge-api/game-runtime-bridge.js');
-  }
+test('hosted packages always run their own bundled core', async () => {
+  // 客户端不内置游戏核心：托管游戏（含 surge-edging / pressure-edging-v2）只用包里的 game-core.js。
+  builtin(pack('1.0.0'));
+  const game = games.getGameById(id);
+  expect(game).toMatchObject({ source: 'builtin', runtime: 'host' });
+  expect(host.coreResolver.createCore(id, { game }).snapshot()).toMatchObject({ gameId: id, version: '1.0.0' });
 });

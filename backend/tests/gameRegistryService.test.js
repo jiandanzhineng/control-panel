@@ -15,8 +15,11 @@ describe('gameRegistryService', () => {
   let previousDataDir;
   let previousSource;
   let previousFetch;
+  let previousGamesDir;
 
   beforeEach(() => {
+    previousGamesDir = process.env.BACKEND_GAMES_DIR;
+    process.env.BACKEND_GAMES_DIR = require('./helpers/hostFixtureEnv').FIXTURE_GAMES_DIR;
     jest.resetModules();
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'game-registry-service-'));
     previousDataDir = process.env.BACKEND_DATA_DIR;
@@ -31,6 +34,7 @@ describe('gameRegistryService', () => {
     jest.restoreAllMocks();
     restoreEnv('BACKEND_DATA_DIR', previousDataDir);
     restoreEnv('GAME_REGISTRY_URL', previousSource);
+    restoreEnv('BACKEND_GAMES_DIR', previousGamesDir);
     global.fetch = previousFetch;
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
@@ -158,6 +162,40 @@ describe('gameRegistryService', () => {
       { official: true, test: false, releaseNotes: 'New', minClientVersion: '200.0.0', compatible: false }, { official: false },
     ]);
     expect(global.fetch).toHaveBeenLastCalledWith(service.DEFAULT_SOURCE, expect.objectContaining({ redirect: 'error' }));
+  });
+
+  it('uses the desktop key of minClientVersions and ignores the legacy floor when it exists', async () => {
+    const service = require('../services/gameRegistryService');
+    const row = (id, extra) => ({ ...registry().games[0], id, ...extra });
+    mockRegistry({ schemaVersion: 2, games: [
+      row('both', { minClientVersion: '200.0.0', minClientVersions: { desktop: '0.0.1', mobile: '200.0.0' } }),
+      row('pc-too-old', { minClientVersions: { desktop: '200.0.0' } }),
+      row('mobile-only-floor', { minClientVersion: '200.0.0', minClientVersions: { mobile: '200.0.0' } }),
+      row('in-manifest', { minClientVersion: '200.0.0', manifest: { minClientVersions: { desktop: '0.0.1' } } }),
+      row('legacy', { minClientVersion: '200.0.0' }),
+    ] });
+    const games = Object.fromEntries((await service.listForClient({ force: true })).games.map((g) => [g.id, g]));
+    expect(games.both).toMatchObject({ minClientVersion: '0.0.1', compatible: true });
+    expect(games['pc-too-old']).toMatchObject({ minClientVersion: '200.0.0', compatible: false });
+    expect(games['mobile-only-floor']).toMatchObject({ minClientVersion: null, compatible: true });
+    expect(games['in-manifest']).toMatchObject({ compatible: true });
+    expect(games.legacy).toMatchObject({ compatible: false });
+    expect(service.meetsClientRequirement({ minClientVersion: '200.0.0', minClientVersions: {} })).toBe(true);
+    expect(service.meetsClientRequirement({ minClientVersions: { desktop: '200.0.0' } })).toBe(false);
+    expect(service.meetsClientRequirement({ minClientVersion: '0.0.1' })).toBe(true);
+  });
+
+  it('treats the bundled community baseline as official only from the official source with the right author', async () => {
+    const service = require('../services/gameRegistryService');
+    const row = (id, extra) => ({ ...registry().games[0], id, ...extra });
+    const games = [row('surge-edging', { official: false, authorName: 'DK' }), row('other', { official: false, authorName: 'DK' })];
+    mockRegistry({ schemaVersion: 2, games });
+    expect((await service.listForClient({ force: true })).games.map((g) => g.official)).toEqual([false, false]);
+    process.env.GAME_REGISTRY_URL = service.DEFAULT_SOURCE;
+    expect((await service.listForClient({ force: true })).games.map((g) => [g.id, g.official]))
+      .toEqual([['surge-edging', true], ['other', false]]);
+    games[0].authorName = 'someone';
+    expect((await service.listForClient({ force: true })).games[0].official).toBe(false);
   });
 
   it('coalesces concurrent forced requests without committing an obsolete response', async () => {

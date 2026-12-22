@@ -28,6 +28,7 @@ export interface RemoteGameStatus {
   gameSessionId?: string | null
   operatorUserId?: string | null
   waitingForHost?: boolean
+  hostStatusKnown?: boolean
   games?: Array<HostGameRow & { title?: string; params?: any[]; devices?: any[] }>
   release?: ReleaseIdentity
   devices?: Array<{ id: string; name?: string; type?: string; connected?: boolean; capabilities?: string[] }>

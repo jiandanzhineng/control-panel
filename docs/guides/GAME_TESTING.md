@@ -7,15 +7,15 @@
 - [游戏与玩法运行时说明](../requirements/Game_Runtime.md)
 - [设备能力说明](../device/capabilities.md)
 - [Electron 调试速查](ELECTRON_DEBUG.md)
+- [本地开发：文件夹、虚拟设备、手机配对与自动化](LOCAL_GAME_LAB.md)
 - [虚拟设备命令行工具](../../tools/vdev-cli/README.md)
 
 ## 一、文件位置
 
-`TESTING.md` 必须和游戏代码放在同一目录：
+`TESTING.md` 必须和游戏代码放在同一目录。游戏源码统一在游戏仓 `jiandanzhineng/undersilicon-games`（见 [游戏源码与双端内置](SHARED_GAME_SOURCES.md)），客户端仓库不再存放游戏：
 
 ```text
-backend/games/<game-id>/TESTING.md       # 内置游戏
-play-registry/games/<game-id>/TESTING.md # 在线扩展游戏
+undersilicon-games/games/<game-id>/TESTING.md
 ```
 
 新增游戏时必须同时新增该文件。修改玩法规则、状态迁移、阈值语义、设备输入或设备输出时，必须同步更新该文件。

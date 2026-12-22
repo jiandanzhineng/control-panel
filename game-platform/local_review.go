@@ -19,6 +19,11 @@ import (
 // No TCP listener, public route, browser session, or account-center credential.
 const reviewSocket = "/run/game-platform/review.sock"
 const reviewActor = "service:game-review"
+const reviewCommunityActor = "service:game-review-community"
+
+func isReviewActor(id string) bool {
+	return id == reviewActor || id == reviewCommunityActor
+}
 
 var submissionIDPattern = regexp.MustCompile(`^sub_[0-9a-f]{32}$`)
 var reviewDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -41,11 +46,17 @@ type reviewRequest struct {
 	Note     string `json:"note"`
 	Archive  []byte `json:"archive"`
 	Apply    bool   `json:"apply"`
+	// NewOfficial lets stage claim an entirely unused ID as a new official game.
+	NewOfficial     bool `json:"newOfficial"`
+	CommunityUpdate bool `json:"communityUpdate"`
 }
 
 // Include the actor, metadata and monotonic resubmission timestamp, but return only the digest.
 func reviewRevision(s Submission) string {
-	body, _ := json.Marshal(s)
+	body, _ := json.Marshal(struct {
+		Submission
+		OwnerID string `json:"stagedOwnerId,omitempty"`
+	}{s, s.StagedOwnerID})
 	return sha256Hex(body)
 }
 
@@ -108,13 +119,13 @@ func (a *App) localReview(w http.ResponseWriter, r *http.Request) {
 }
 
 // Non-login service identity, solely for reviewer/author foreign keys and audit.
-func (a *App) ensureReviewActor(ctx context.Context) error {
-	_, err := a.db.ExecContext(ctx, `INSERT INTO identities(id,email,created_at,updated_at) VALUES(?,NULL,?,?) ON CONFLICT(id) DO NOTHING`, reviewActor, nowUnix(), nowUnix())
+func (a *App) ensureReviewActor(ctx context.Context, actor string) error {
+	_, err := a.db.ExecContext(ctx, `INSERT INTO identities(id,email,created_at,updated_at) VALUES(?,NULL,?,?) ON CONFLICT(id) DO NOTHING`, actor, nowUnix(), nowUnix())
 	if err != nil {
 		return err
 	}
 	var id string
-	return a.db.QueryRowContext(ctx, `SELECT id FROM identities WHERE id=? AND email IS NULL AND phone_masked=''`, reviewActor).Scan(&id)
+	return a.db.QueryRowContext(ctx, `SELECT id FROM identities WHERE id=? AND email IS NULL AND phone_masked=''`, actor).Scan(&id)
 }
 
 func reviewSummary(s Submission) map[string]any {
@@ -123,6 +134,9 @@ func reviewSummary(s Submission) map[string]any {
 }
 
 func (a *App) runReview(ctx context.Context, req reviewRequest) (any, error) {
+	if req.Action != "stage" && (req.NewOfficial || req.CommunityUpdate) {
+		return nil, errors.New("newOfficial and communityUpdate only apply to stage")
+	}
 	switch req.Action {
 	case "pending":
 		rows, err := a.listSubmissions(ctx, "", "pending", true)
@@ -165,7 +179,7 @@ func (a *App) runReview(ctx context.Context, req reviewRequest) (any, error) {
 	}
 	prefix := a.config.SubmissionPrefix + "/" + s.ID + "/"
 	validKey := s.ZipKey == prefix+"source.zip"
-	if s.UserID == reviewActor {
+	if isReviewActor(s.UserID) {
 		digest := strings.TrimSuffix(strings.TrimPrefix(s.ZipKey, prefix), ".zip")
 		validKey = reviewDigestPattern.MatchString(digest) && s.ZipKey == prefix+digest+".zip"
 	}
@@ -176,7 +190,7 @@ func (a *App) runReview(ctx context.Context, req reviewRequest) (any, error) {
 		return nil, errors.New("review revision mismatch; inspect again")
 	}
 	if req.Action == "publish" {
-		if err := a.ensureReviewActor(ctx); err != nil {
+		if err := a.ensureReviewActor(ctx, reviewActor); err != nil {
 			return nil, err
 		}
 		entry, err := a.publishChecked(ctx, s, reviewActor, &req.reviewPin)
@@ -206,13 +220,20 @@ func (a *App) runReview(ctx context.Context, req reviewRequest) (any, error) {
 		out["description"], out["gameId"], out["version"] = s.Description, game.ID, game.Version
 		out["sha256"], out["packageSha256"] = sha256Hex(source), game.PackageHash
 		out["files"], out["manifest"] = game.RegistryFiles, game.Manifest
-		out["ownership"] = a.gameIDStatus(ctx, a.db, s.UserID, s.AuthorIsAdmin, game.ID, game.Version)
+		if s.UserID == reviewCommunityActor {
+			out["ownership"] = gameIDStatusAdmin
+			if _, err := a.checkPublicationOwnership(ctx, a.db, s, game.ID, game.Version); err != nil {
+				out["ownership"] = gameIDStatusConflict
+			}
+		} else {
+			out["ownership"] = a.gameIDStatus(ctx, a.db, s.UserID, s.AuthorIsAdmin, game.ID, game.Version)
+		}
 		return out, nil
 	}
 	if !req.matches(game, source) {
 		return nil, errors.New("review pin mismatch")
 	}
-	if err := a.ensureReviewActor(ctx); err != nil {
+	if err := a.ensureReviewActor(ctx, reviewActor); err != nil {
 		return nil, err
 	}
 	updated, err := a.reviewPending(ctx, s, reviewActor, req.Action, req.Note)
@@ -222,14 +243,17 @@ func (a *App) runReview(ctx context.Context, req reviewRequest) (any, error) {
 	return reviewSummary(updated), nil
 }
 
-// Staging cannot claim new IDs or update a community-owned game.
+// Existing official IDs are the default. Other modes must be explicitly selected.
 func (a *App) stageOfficial(ctx context.Context, req reviewRequest) (any, error) {
+	if req.NewOfficial && req.CommunityUpdate {
+		return nil, errors.New("newOfficial and communityUpdate are mutually exclusive")
+	}
 	game, err := prepareGameArchive(req.Archive, a.config)
 	if err != nil {
 		return nil, err
 	}
 	if !req.matches(game, req.Archive) {
-		return nil, errors.New("official source pin mismatch")
+		return nil, errors.New("stage source pin mismatch")
 	}
 	a.publishMu.Lock()
 	defer a.publishMu.Unlock()
@@ -237,13 +261,26 @@ func (a *App) stageOfficial(ctx context.Context, req reviewRequest) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	if !owner.Official {
+	actor, authorName, stagedOwnerID := reviewActor, "UnderSilicon", ""
+	if req.CommunityUpdate {
+		if err := a.requireCommunityOwner(ctx, a.db, game.ID, owner); err != nil {
+			return nil, err
+		}
+		actor, authorName, stagedOwnerID = reviewCommunityActor, owner.OwnerAuthorName, owner.OwnerAuthorID
+	} else if req.NewOfficial {
+		if owner.exists() {
+			return nil, errors.New("game ID already exists; stage without newOfficial")
+		}
+		if err := a.requireUnclaimedGameID(ctx, a.db, game.ID, ""); err != nil {
+			return nil, err
+		}
+	} else if !owner.Official {
 		return nil, errors.New("only existing, unassigned official IDs can be staged")
 	}
 	if err := requireHigherVersion(game.Version, owner); err != nil {
 		return nil, err
 	}
-	if err := a.ensureReviewActor(ctx); err != nil {
+	if err := a.ensureReviewActor(ctx, actor); err != nil {
 		return nil, err
 	}
 	// Deterministic ID prevents creating another pending submission after a lost response.
@@ -264,11 +301,56 @@ func (a *App) stageOfficial(ctx context.Context, req reviewRequest) (any, error)
 		return nil, errors.New("private archive readback failed")
 	}
 	now := nowUnix()
-	_, err = a.db.ExecContext(ctx, `INSERT INTO submissions(id,author_id,author_name,title,description,kind,zip_key,status,author_is_admin,created_at,updated_at)
-		VALUES(?,?,?,?,?,'zip',?,'pending',1,?,?)`, id, reviewActor, "UnderSilicon", game.Title, game.Description, key, now, now)
+	_, err = a.db.ExecContext(ctx, `INSERT INTO submissions(id,author_id,author_name,title,description,kind,zip_key,status,author_is_admin,staged_owner_id,created_at,updated_at)
+		VALUES(?,?,?,?,?,'zip',?,'pending',1,?,?,?)`, id, actor, authorName, game.Title, game.Description, key, stagedOwnerID, now, now)
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("review staged id=%s game=%s version=%s sha=%s", id, game.ID, game.Version, req.SHA256)
+	log.Printf("review staged id=%s game=%s version=%s sha=%s new=%t author=%s", id, game.ID, game.Version, req.SHA256, req.NewOfficial, actor)
 	return map[string]string{"id": id, "status": "pending", "sha256": req.SHA256}, nil
+}
+
+// A new official ID must not be in use by anyone else: no approval or partial
+// publication, and no other author's open ZIP submission declaring this ID.
+// Open submissions do not own an ID (the first release does), so this is a
+// courtesy check: unreadable archives are skipped instead of blocking every
+// first release. Git submissions are not cloned; publication enforces ownership.
+func (a *App) requireUnclaimedGameID(ctx context.Context, q queryer, gameID, self string) error {
+	var approvals int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM publication_approvals WHERE game_id=? AND submission_id<>?`, gameID, self).Scan(&approvals); err != nil {
+		return err
+	}
+	if approvals != 0 {
+		return errors.New("game ID has a recorded approval; check releases first")
+	}
+	rows, err := q.QueryContext(ctx, `SELECT id, status, zip_key FROM submissions
+		WHERE kind='zip' AND status IN ('draft','pending','changes_requested') AND author_id<>?`, reviewActor)
+	if err != nil {
+		return err
+	}
+	type openZip struct{ id, status, key string }
+	var open []openZip
+	for rows.Next() {
+		var item openZip
+		if err := rows.Scan(&item.id, &item.status, &item.key); err != nil {
+			rows.Close()
+			return err
+		}
+		open = append(open, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, item := range open {
+		source, err := a.store.Get(ctx, item.key, a.config.MaxUploadBytes)
+		if err != nil {
+			log.Printf("review new-official skipped unreadable submission id=%s status=%s", item.id, item.status)
+			continue
+		}
+		if game, err := prepareGameArchive(source, a.config); err == nil && game.ID == gameID {
+			return fmt.Errorf("game ID is claimed by open submission %s", item.id)
+		}
+	}
+	return nil
 }

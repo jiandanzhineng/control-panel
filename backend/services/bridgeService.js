@@ -178,6 +178,8 @@ function init(server) {
           replaceActiveSession();
         }
         session = new GameSession(ws, {
+          kind: msg.hostRenderer === true && !config.gameToken && !Object.keys(config.deviceMap).length
+            ? 'host-renderer' : 'play',
           deviceMap: config.deviceMap,
           params: config.params,
           gameToken: config.gameToken,
@@ -188,7 +190,7 @@ function init(server) {
         activeSession = session;
         pendingDisconnect = null;
         session.send({ id: msg.id, result: { sessionId: session.id, ready: true } });
-        notifyCarrierStart();
+        notifyCarrierStart(session);
         return;
       }
 
@@ -348,7 +350,7 @@ function handleMessage(session, msg) {
 
       case 'speechCommandsStatus': {
         const reason = remoteSpeechReason();
-        const supported = resolveSessionGameId(session) === 'vocab-game';
+        const supported = sessionAllowsSpeechCommands(session);
         session.send({ id, result: {
           ready: supported && !reason, mode: 'kws', model: VOCAB_KWS_MODEL,
           ...(reason ? { reason: 'REMOTE_LOCKED' } : {}),
@@ -357,7 +359,7 @@ function handleMessage(session, msg) {
       }
 
       case 'speechCommandsStart': {
-        if (remoteSpeechReason() || resolveSessionGameId(session) !== 'vocab-game') {
+        if (remoteSpeechReason() || !sessionAllowsSpeechCommands(session)) {
           session.send({ id, error: '当前游戏不可使用本机口令', code: 'NO_KWS' });
           break;
         }
@@ -700,6 +702,7 @@ function invokeForSession(session, msg) {
       }
     }
     const safeParams = sanitizeCapabilityInput(msg.capability, msg.actionName, msg.params || {});
+    if (msg.capability === 'lock' && msg.actionName === 'setOpen') trackLock(session, physId, !!safeParams.open);
     if (virtualDeviceService.isVirtualDevice(physId)) {
       virtualDeviceService.interceptCommand(physId, { action: 'invoke', capability: msg.capability, actionName: msg.actionName, params: safeParams });
     } else {
@@ -710,10 +713,18 @@ function invokeForSession(session, msg) {
   return gameGuard ? { ok: true, gameGuard: true } : { ok: true };
 }
 
+// 记录本会话亲手锁上的设备：退出复位只解开这些，不碰会话外（手动、其他玩法、仅作按键映射）的锁。
+function trackLock(session, physId, opened) {
+  if (!session.lockedPhysIds) session.lockedPhysIds = new Set();
+  if (opened) session.lockedPhysIds.delete(physId);
+  else session.lockedPhysIds.add(physId);
+}
+
 function writePropsForSession(session, msg) {
   const physIds = requirePhysicalIds(session, msg.deviceId);
   if (!physIds.length) return null;
   for (const physId of physIds) {
+    if (msg.props && typeof msg.props === 'object' && 'open' in msg.props) trackLock(session, physId, Number(msg.props.open) !== 0);
     if (virtualDeviceService.isVirtualDevice(physId)) {
       virtualDeviceService.interceptCommand(physId, { action: 'writeProps', props: msg.props });
     } else {
@@ -775,14 +786,15 @@ function buildReverseMap(deviceMap) {
 
 function replaceActiveSession() {
   if (!activeSession) return;
-  resetSessionDevices(activeSession);
+  const session = activeSession;
+  resetSessionDevices(session);
   try {
-    if (activeSession.ws && activeSession.ws.readyState === 1) {
-      activeSession.ws.close(4000, 'Replaced by a new play session');
+    if (session.ws && session.ws.readyState === 1) {
+      session.ws.close(4000, 'Replaced by a new play session');
     }
   } catch (_) {}
-  removeSession(activeSession);
-  notifyCarrierExit('replaced');
+  removeSession(session);
+  notifyCarrierExit('replaced', session);
 }
 
 function isSameSessionConfig(session, config) {
@@ -804,7 +816,7 @@ function resetActiveSession(reason) {
     }
   } catch (_) {}
   removeSession(session);
-  notifyCarrierExit(reason || 'exit');
+  notifyCarrierExit(reason || 'exit', session);
 }
 
 function scheduleGracefulClose(session) {
@@ -815,7 +827,7 @@ function scheduleGracefulClose(session) {
     if (!session.active) return;
     resetSessionDevices(session);
     removeSession(session);
-    notifyCarrierExit('grace-expired');
+    notifyCarrierExit('grace-expired', session);
   }, DISCONNECT_GRACE_MS);
 }
 
@@ -906,6 +918,24 @@ function resetPhysicalDevice(session, logicalId, physId) {
         error: error?.message || String(error),
       });
     }
+  }
+
+  // 退出时页面往往来不及自己解锁（iframe 已被移除）。只释放本会话锁上且尚未解开的锁。
+  try {
+    if (resetCaps.has('lock') && session.lockedPhysIds?.has(physId)) {
+      session.lockedPhysIds.delete(physId);
+      // 释放本会话自己上的锁属于安全方向，不受 agent 租约限幅（租约过期时限幅层只放行 stop/归零）。
+      agentControl.runWithoutClient(() => {
+        if (virtualDeviceService.isVirtualDevice(physId)) {
+          virtualDeviceService.interceptCommand(physId, { action: 'invoke', capability: 'lock', actionName: 'setOpen', params: { open: true } });
+        } else {
+          deviceService.invokeDeviceCapability(physId, 'lock', 'setOpen', { open: true });
+        }
+      });
+    }
+  } catch (error) {
+    logService.warn('BridgeReset', `release lock failed: ${physId} ${error?.message || error}`);
+    emitSystemLog(session, 'warn', `复位自动锁失败: ${logicalId}`, { physId, error: error?.message || String(error) });
   }
 }
 
@@ -1065,6 +1095,16 @@ function resolveSessionGameId(session) {
   return gameLaunchTokenService.resolve(session.gameToken);
 }
 
+// 本机离线口令（KWS）按启动时那一版清单 permissions 含 speech-commands 开放（权限随令牌签发）；
+// 背单词旧包未声明该权限，按 ID 保留兼容。
+const LEGACY_SPEECH_COMMAND_GAMES = new Set(['vocab-game']);
+
+function sessionAllowsSpeechCommands(session) {
+  const entry = gameLaunchTokenService.resolveEntry(session.gameToken);
+  if (!entry) return false;
+  return entry.speechCommands === true || LEGACY_SPEECH_COMMAND_GAMES.has(entry.gameId);
+}
+
 // 409 冲突时把云端当前内容带回页面（err.remote），其余只回错误码。
 function sendCloudError(session, id, error) {
   const payload = { id, error: error?.message || String(error), code: error?.code || null };
@@ -1108,18 +1148,21 @@ function transcribeForSession(msg) {
 
 // 本机（页面式游戏 / 插件）开始与退出玩法：广播给远程占用仲裁。
 // bridge 的 init 就是「本机开始一次玩法」；复位路径（显式退出 / 被顶替 / 宽限超时）即退出。
-function notifyCarrierStart() {
+// host-renderer 只是 HostRuntime 页面的渲染桥（本身不是独立本地玩法），由 gameHostService 负责广播载体事件。
+function notifyCarrierStart(session = activeSession) {
+  if (session?.kind === 'host-renderer') return;
   // iframe 游戏没有单独的 gameId 通道：启动时签发的令牌能反查游戏 id，
   // 让全局事件流（game.started）与远程占用仲裁拿到同一个 id。
-  const gameId = activeSession?.gameToken
-    ? (require('./gameLaunchTokenService').resolve(activeSession.gameToken) || null)
+  const gameId = session?.gameToken
+    ? (require('./gameLaunchTokenService').resolve(session.gameToken) || null)
     : null;
   playCarrierBus.emitPlayCarrierStart({ kind: 'bridge', gameId });
 }
 
-function notifyCarrierExit(reason) {
-  const gameId = activeSession?.gameToken
-    ? (require('./gameLaunchTokenService').resolve(activeSession.gameToken) || null)
+function notifyCarrierExit(reason, session = activeSession) {
+  if (session?.kind === 'host-renderer') return;
+  const gameId = session?.gameToken
+    ? (require('./gameLaunchTokenService').resolve(session.gameToken) || null)
     : null;
   playCarrierBus.emitPlayCarrierExit({ kind: 'bridge', reason, gameId });
 }

@@ -7,6 +7,11 @@
         <p class="lib-subtitle">{{ t('plays.desc') }}</p>
       </div>
       <div class="lib-header__actions">
+        <el-button v-if="desktopStudio && !remoteSession.isOperatorRemote.value" type="primary"
+          :icon="MagicStick" @click="router.push('/plays/studio')">{{ t('nav.studio') }}</el-button>
+        <el-button v-if="openLab && !remoteSession.isOperatorRemote.value" :icon="FolderOpened" @click="openLab">
+          {{ locale === 'zh' ? '本地开发' : 'Local lab' }}
+        </el-button>
         <div class="lib-contribute">
           <!-- 远程主控模式下 /browser 被锁，投稿页打不开，直接隐藏 -->
           <el-tooltip
@@ -218,11 +223,13 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ChatLineSquare, Close, Loading, MoreFilled, Operation, Reading, Refresh, Search, TopRight, Upload } from '@element-plus/icons-vue';
+import { ChatLineSquare, Close, FolderOpened, Loading, MagicStick, MoreFilled, Operation, Reading, Refresh, Search, TopRight, Upload } from '@element-plus/icons-vue';
 import { track } from '../analytics';
 import { trackPlayEnd } from '../playAnalytics';
 import { clearActivePlay, setActivePlay, useActivePlay } from '../composables/useActivePlay';
 import { useRemoteSession } from '../composables/useRemoteSession';
+import { shouldRecordActiveHostPlay } from '../remote/remoteOwnerGame';
+import { isRemoteHostStopGoneError } from '../remote/remoteHostRun';
 import LocalAppCard from '../components/LocalAppCard.vue';
 import { currentLocale } from '../i18n';
 import { localizePlay } from '../i18n/play';
@@ -230,7 +237,7 @@ import { runtimeTagFor, type RuntimeTag } from '../play/runtimeTag';
 import { sendRemoteGameCommand } from '../api/remoteGame';
 import { localGameList, refreshCatalog, useGameCatalog } from '../composables/useGameCatalog';
 import { downloadable, mutateRelease, skipRelease } from '../play/gameCatalog';
-import { friendlyMessage } from '../api/errorMessage';
+import { errorCode, friendlyMessage } from '../api/errorMessage';
 import {
   deviceChips,
   filterGames,
@@ -270,7 +277,9 @@ interface PluginCard {
 }
 
 const router = useRouter();
+const desktopStudio = Boolean(window.gameStudio);
 const { t, te, locale } = useI18n();
+const openLab = window.openGameLab;
 const { activePlay } = useActivePlay();
 const remoteSession = useRemoteSession();
 
@@ -468,12 +477,21 @@ const loadRegistry = refreshCatalog;
 
 async function loadStatus() {
   try {
+    // 远控会话已结束但本地仍残着远程托管局的 activePlay：兜底清理，避免横幅残留
+    if (activePlay.value?.remoteHost && remoteSession.loaded.value && !remoteSession.ui.value.isOperator) {
+      clearActivePlay();
+    }
     const status = await fetch('/api/games/status').then((r) => r.json());
-    if (status?.running && status.runtimeMode === 'host') {
+    // 仅在被控端远程会话 live 时忽略 source === 'remote'；会话结束后托管局若仍在跑，保留 /plays 停止入口
+    if (shouldRecordActiveHostPlay(status, remoteSession.ui.value)) {
+      const existing = activePlay.value;
+      const remoteSessionId = (existing?.carrierType === 'game' && existing.id === status.gameId && existing.remoteSessionId)
+        || (remoteSession.isOperatorRemote.value ? (remoteSession.sessionId.value || null) : null);
       setActivePlay({
         carrierType: 'game',
         id: status.gameId,
         title: status.snapshot?.title || status.gameId,
+        ...(remoteSessionId ? { remoteSessionId } : {}),
         resume: { name: 'game_runtime', query: { id: status.gameId } },
       });
     }
@@ -665,8 +683,8 @@ async function stopCurrent() {
         gameId: current.id,
         gameName: current.title || undefined,
       }).catch((error: any) => {
-        // 本局已结束或被替换：没有可停的，直接清掉「正在运行」
-        if (error?.code !== 'STALE_GAME_SESSION') throw error;
+        // 本局已结束、被替换或远程会话已失活/失权：没有可停的，直接清掉「正在运行」避免死锁
+        if (!isRemoteHostStopGoneError(errorCode(error))) throw error;
       });
       trackPlayEnd('user_stop');
     } else {
@@ -713,6 +731,12 @@ watch(locale, () => {
   void loadAll();
 });
 watch(changed, () => { void loadLocalGames(); });
+watch(
+  () => remoteSession.ui.value.isOwner && remoteSession.ui.value.live,
+  (liveOwner, prevLiveOwner) => {
+    if (prevLiveOwner && !liveOwner) void loadStatus();
+  },
+);
 onMounted(loadAll);
 </script>
 

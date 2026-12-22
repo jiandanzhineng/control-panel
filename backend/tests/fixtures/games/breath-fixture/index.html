@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>HX01 宿主契约假游戏</title>
+<!-- 客户端宿主契约测试用的最小游戏包：验证 HX01 呼吸上报经 events:v2 到达托管核心。 -->
+<script type="application/json" id="game-manifest">
+{
+  "id": "breath-fixture", "title": "HX01 宿主契约假游戏", "version": "1.0.0",
+  "runtime": "host", "core": "game-core.js", "events": "v2",
+  "devices": [
+    {"id": "sensor", "label": "HX01", "capabilities": ["breath"], "required": true, "maxDevices": 1},
+    {"id": "shock", "label": "电击", "capabilities": ["shock"], "required": false, "maxDevices": 1}
+  ],
+  "params": []
+}
+</script>
+<script src="/bridge-api/game-runtime-bridge.js"></script>
+<body>breath-fixture</body>
+</html>

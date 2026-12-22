@@ -54,6 +54,26 @@ func (a *App) publishSubmission(ctx context.Context, submission Submission, revi
 	return a.publishChecked(ctx, submission, reviewer.ID, nil)
 }
 
+// Apply the same service-account restrictions before public uploads and in the release transaction.
+func (a *App) checkPublicationOwnership(ctx context.Context, q queryer, s Submission, gameID, version string) (gameIDOwnership, error) {
+	owner, err := a.checkGameIDOwnership(ctx, q, s.UserID, s.AuthorIsAdmin, gameID, version)
+	if err != nil {
+		return owner, err
+	}
+	switch s.UserID {
+	case reviewCommunityActor:
+		if !s.AuthorIsAdmin || s.StagedOwnerID == "" || s.StagedOwnerID != owner.OwnerAuthorID {
+			return owner, errors.New("community ownership changed")
+		}
+		return owner, a.requireCommunityOwner(ctx, q, gameID, owner)
+	case reviewActor:
+		if !owner.Official && (owner.exists() || !stagedOfficial(s.UserID, s.AuthorIsAdmin)) {
+			return owner, errors.New("official ownership changed")
+		}
+	}
+	return owner, nil
+}
+
 // The web and local review paths share ownership, serialization and the release transaction.
 func (a *App) publishChecked(ctx context.Context, submission Submission, reviewerID string, pin *reviewPin) (RegistryEntry, error) {
 	if submission.Status != "pending" {
@@ -123,7 +143,7 @@ func (a *App) publishChecked(ctx context.Context, submission Submission, reviewe
 	}
 	defer transaction.Rollback()
 	// 归属校验必须在同一事务里再跑一次：投稿进入待审后归属可能已变，并发发布也不能绕过。
-	ownership, err := a.checkGameIDOwnership(ctx, transaction, submission.UserID, submission.AuthorIsAdmin, entry.ID, entry.Version)
+	ownership, err := a.checkPublicationOwnership(ctx, transaction, submission, entry.ID, entry.Version)
 	if err != nil {
 		return RegistryEntry{}, err
 	}
@@ -133,13 +153,18 @@ func (a *App) publishChecked(ctx context.Context, submission Submission, reviewe
 		entry.AuthorName = ownership.OwnerAuthorName
 	}
 	if submission.UserID == reviewActor {
-		if !ownership.Official {
-			return RegistryEntry{}, errors.New("official ownership changed")
+		// Re-check at publish time: someone may have claimed the new ID since staging.
+		if !ownership.exists() {
+			if err := a.requireUnclaimedGameID(ctx, transaction, entry.ID, submission.ID); err != nil {
+				return RegistryEntry{}, err
+			}
 		}
 		entry.Source = "builtin"
 	}
-	official := a.isOfficialPublisher(submission.UserID, submission.AuthorIsAdmin)
-	if ownership.exists() {
+	official := a.isOfficialPublisher(submission.UserID, submission.AuthorIsAdmin) || stagedOfficial(submission.UserID, submission.AuthorIsAdmin)
+	if submission.UserID == reviewCommunityActor {
+		official = false
+	} else if ownership.exists() {
 		official, err = a.registryOfficial(ctx, transaction, entry.ID, ownership)
 		if err != nil {
 			return RegistryEntry{}, err
@@ -184,12 +209,8 @@ func (a *App) recordApproval(ctx context.Context, s Submission, reviewerID, rele
 	if err != nil || current != s || current.Status != "pending" {
 		return errors.New("submission changed before approval")
 	}
-	owner, err := a.checkGameIDOwnership(ctx, tx, s.UserID, s.AuthorIsAdmin, game.ID, game.Version)
-	if err != nil {
+	if _, err := a.checkPublicationOwnership(ctx, tx, s, game.ID, game.Version); err != nil {
 		return err
-	}
-	if s.UserID == reviewActor && !owner.Official {
-		return errors.New("official ownership changed")
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO publication_approvals
 		(release_id,submission_id,revision,reviewer,source_sha256,package_sha256,game_id,version,created_at)
@@ -255,8 +276,8 @@ func (a *App) activeEntries(ctx context.Context) ([]RegistryEntry, error) {
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `SELECT r.game_id, r.entry_json, COALESCE(s.author_name, ''), COALESCE(s.status, ''),
-		(r.submission_id IS NULL OR COALESCE(s.author_is_admin, 0) = 1 OR COALESCE(s.author_id, '') = ?)
-		FROM releases r LEFT JOIN submissions s ON s.id = r.submission_id WHERE r.status = 'active' ORDER BY r.game_id ASC`, reviewActor)
+		(r.submission_id IS NULL OR (COALESCE(s.author_is_admin, 0) = 1 AND s.author_id <> ?) OR COALESCE(s.author_id, '') = ?)
+		FROM releases r LEFT JOIN submissions s ON s.id = r.submission_id WHERE r.status = 'active' ORDER BY r.game_id ASC`, reviewCommunityActor, reviewActor)
 	if err != nil {
 		return nil, err
 	}

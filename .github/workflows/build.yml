@@ -87,7 +87,13 @@ jobs:
       run: npm run build:bridge
 
     - name: Bundle verified official games
-      run: python scripts/bundle_official_games.py --apply
+      run: python -B scripts/bundle_official_games.py --bundle
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: official-games-${{ github.run_attempt }}
+        path: official-games.snapshot.json
+        if-no-files-found: error
 
     - name: Build and publish application
       run: npm run build:installer
@@ -148,7 +154,15 @@ jobs:
           Remove-Item $archivePath -Force
         }
 
-        git archive --format=zip --output=$archivePath --prefix="control-panel-main/" HEAD
+        # Build an isolated index so the source distribution gets the same verified games.
+        $env:GIT_INDEX_FILE = Join-Path $env:RUNNER_TEMP "games-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.index"
+        git read-tree HEAD
+        if ($LASTEXITCODE -ne 0) { throw "Failed to initialize source index" }
+        git -c core.autocrlf=false add -f -- backend/games official-games.snapshot.json
+        if ($LASTEXITCODE -ne 0) { throw "Failed to stage game snapshot" }
+        $tree = git write-tree
+        if ($LASTEXITCODE -ne 0) { throw "Failed to prepare source tree" }
+        git archive --format=zip --output=$archivePath --prefix="control-panel-main/" $tree
         if ($LASTEXITCODE -ne 0) {
           throw "Failed to create source archive"
         }

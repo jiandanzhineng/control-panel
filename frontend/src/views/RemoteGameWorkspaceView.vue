@@ -1,6 +1,7 @@
 <template>
   <div class="remote-workspace-page">
-    <header class="workspace-header">
+    <!-- 开局后面板切到全屏运行层，页头不再挂载 -->
+    <header v-if="!running" class="workspace-header">
       <div>
         <span class="eyebrow">CONTROL PANEL / REMOTE WORKSPACE</span>
         <h1>{{ t('remoteGame.title') }}</h1>
@@ -8,17 +9,19 @@
       </div>
       <el-button @click="router.push('/devices')">{{ t('common.back') }}</el-button>
     </header>
-    <RemoteGamePanel standalone />
+    <RemoteGamePanel standalone @running="running = $event" />
   </div>
 </template>
 
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import RemoteGamePanel from '../components/RemoteGamePanel.vue'
 
 const { t } = useI18n()
 const router = useRouter()
+const running = ref(false)
 </script>
 
 <style scoped>

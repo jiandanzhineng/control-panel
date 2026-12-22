@@ -47,6 +47,7 @@ const routes: RouteRecordRaw[] = [
 
   // 游戏库（游戏 + 插件 + 本机应用统一入口）
   { path: '/plays', name: 'play_library', component: PlayLibraryView, meta: { titleKey: 'nav.plays' } },
+  { path: '/plays/studio', name: 'game_studio', component: () => import('../views/GameStudioView.vue'), meta: { titleKey: 'nav.studio' } },
   { path: '/plays/:type/:id/config', name: 'play_config', component: PlayConfigView, meta: { titleKey: 'playConfig.title' } },
   // 运行态（全屏覆盖层，靠「启动」进入、「停止」退出，不进侧边栏）
   { path: '/plays/game/current', name: 'game_current', component: GameCurrentView, meta: { titleKey: 'gameRun.title' } },

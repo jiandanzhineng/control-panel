@@ -82,6 +82,9 @@
             </el-tag>
           </div>
           <div class="actions">
+            <el-button v-if="ownerGameActive" type="primary" @click="onViewGame">
+              {{ t('remoteSession.viewGame') }}
+            </el-button>
             <el-button type="danger" :loading="busy" @click="onEmergencyStop">{{ t('remoteSession.bar.emergencyStop') }}</el-button>
             <el-button plain :loading="busy" @click="onKick">{{ t('remoteSession.bar.kick') }}</el-button>
             <el-button plain :loading="busy" @click="onStop">{{ t('remoteSession.host.stop') }}</el-button>
@@ -167,16 +170,20 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { useRemoteSession } from '../composables/useRemoteSession'
+import { useOwnerRemoteGame } from '../composables/useOwnerRemoteGame'
 import { useAuth } from '../composables/useAuth'
 import { getRemoteOutputLimits, setRemoteOutputLimit } from '../api/remoteSession'
 import { peerLabel, formatClock, detailText as detailTextOf, normalizeJoinCode } from '../remote/remoteSessionFormat'
+import { OWNER_GAME_RUNTIME_PATH } from '../remote/remoteOwnerGame'
 
 const { t } = useI18n()
 const router = useRouter()
 const session = useRemoteSession()
+const ownerGame = useOwnerRemoteGame()
 const { authState } = useAuth()
 
 const ui = computed(() => session.ui.value)
+const ownerGameActive = computed(() => ownerGame.active.value)
 const busy = computed(() => session.busy.value)
 const error = computed(() => session.error.value)
 const authed = computed(() => authState.status === 'authed')
@@ -257,6 +264,12 @@ async function onKick() {
     })
   } catch (_) { return }
   try { await session.kick(userId) } catch (e: any) { fail(e) }
+}
+
+function onViewGame() {
+  if (router.currentRoute.value.path !== OWNER_GAME_RUNTIME_PATH) {
+    router.push(OWNER_GAME_RUNTIME_PATH)
+  }
 }
 
 async function onEmergencyStop() {

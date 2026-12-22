@@ -38,7 +38,7 @@ func newApp(config Config) (*App, error) {
 func (a *App) close() error { return a.db.Close() }
 
 func (a *App) syncIdentity(ctx context.Context, user User) error {
-	if user.ID == reviewActor {
+	if isReviewActor(user.ID) {
 		return errors.New("reserved service identity")
 	}
 	user.Email = normalizeEmail(user.Email)

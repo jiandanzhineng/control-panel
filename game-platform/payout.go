@@ -220,7 +220,7 @@ func (a *App) setGameOwner(ctx context.Context, gameID, email, authorName, opera
 	email = strings.TrimSpace(email)
 	var authorID, authorEmail, phoneMasked string
 	err := a.db.QueryRowContext(ctx, `SELECT id,COALESCE(email,''),phone_masked FROM identities WHERE id = ? OR email = ? ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1`, email, normalizeEmail(email), email).Scan(&authorID, &authorEmail, &phoneMasked)
-	if errors.Is(err, sql.ErrNoRows) || authorID == reviewActor {
+	if errors.Is(err, sql.ErrNoRows) || isReviewActor(authorID) {
 		return assignedOwner{}, errGameOwnerEmailMissing
 	}
 	if err != nil {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import * as vue from 'vue'
@@ -15,6 +16,7 @@ const name = 'game_remote_runtime'
 const gameId = 'example-game'
 const release = { kind: 'builtin', version: '1.0.0' } as const
 const running = { active: true, authorized: true, gameSessionId: 'a', snapshot: { gameId, running: true, startedAtMs: 10, release } }
+const preparing = { ...running, snapshot: { ...running.snapshot, gameSessionId: 'a', running: false, startedAtMs: 0 } }
 const ended = { active: true, gameSessionId: 'a', snapshot: { gameId, running: false, ended: true, startedAtMs: 10 } }
 
 // 执行实际 SFC 的 setup 和渲染函数；只替换 I/O 与子组件，不依赖 DOM。
@@ -71,6 +73,32 @@ function mount() {
   const content = () => (root().children as { default: () => Array<{ children: vue.VNode[] }> }).default()[0]!.children
   return { card, activePlay, route, pushes, streams, send, poll, pageLookup, root, content, game, unmount: () => scope.stop() }
 }
+
+test('a preparing frame must belong to the current, authorized game session', () => {
+  const classify = (status: runtime.RemoteHostRunStatus) => runtime.classifyRemoteHostFrame({ gameId, gameSessionId: 'a' }, status)
+  assert.equal(classify(preparing), 'preparing')
+  assert.equal(classify({ ...preparing, gameSessionId: null }), 'waiting')
+  assert.equal(classify({ ...preparing, gameSessionId: 'b' }), 'waiting')
+  assert.equal(classify({ ...preparing, snapshot: { ...preparing.snapshot, gameSessionId: 'b' } }), 'waiting')
+  assert.equal(classify({ ...preparing, snapshot: { ...preparing.snapshot, gameId: 'other' } }), 'waiting')
+  assert.equal(classify({ ...preparing, authorized: false }), 'waiting')
+  assert.equal(classify({ ...preparing, connected: false }), 'reconnecting')
+  assert.equal(classify({ ...preparing, snapshot: { ...preparing.snapshot, ended: true } }), 'ended')
+})
+
+test('a preparing game renders before the timer starts, with a session-bound stop', async (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  view.streams[0]!.onState(preparing)
+  await setImmediate() // 等待跨 VM 的包查询和 Vue watcher 都结算
+  assert.equal(view.content()[1]?.type, view.game)
+  assert.equal(view.content()[1]?.props?.['page-path'], '/games/example/index.html')
+  assert.equal(view.root().props?.stoppable, true)
+  await view.root().props?.onStop()
+  assert.equal(view.send.mock.calls[0]?.arguments[0], 'game.stop')
+  assert.deepEqual(view.send.mock.calls[0]?.arguments[1], { gameSessionId: 'a', gameId, gameName: undefined })
+  assert.deepEqual(view.pushes, ['/plays'])
+})
 
 test('the runtime loads only the selected local build; a different remote release cannot switch the iframe', async (t) => {
   const view = mount()
@@ -223,4 +251,93 @@ test('a stale stop response closes only the old run and never retries unbound', 
   assert.deepEqual(view.send.mock.calls[0]?.arguments[1], { gameSessionId: 'a', gameId, gameName: undefined })
   assert.equal(view.activePlay.value, null)
   assert.deepEqual(view.pushes, ['/plays'])
+})
+
+test('classifyRemoteHostFrame handles waitingForHost, session teardown, and empty recovery snapshot', () => {
+  const target = { gameId, gameSessionId: 'a' }
+  assert.equal(runtime.classifyRemoteHostFrame(target, { ...running, waitingForHost: true }), 'reconnecting')
+  assert.equal(runtime.classifyRemoteHostFrame(target, { active: false }, undefined, { seenSession: false }), 'waiting')
+  assert.equal(runtime.classifyRemoteHostFrame(target, { active: false }, undefined, { seenSession: true }), 'ended')
+  assert.equal(runtime.classifyRemoteHostFrame(target, { ...running, authorized: false }, undefined, { seenSession: true }), 'ended')
+  assert.equal(
+    runtime.classifyRemoteHostFrame(target, { active: true, authorized: true, gameSessionId: null, snapshot: null }, undefined, { seenSession: true, seenRun: false }),
+    'waiting',
+  )
+  assert.equal(
+    runtime.classifyRemoteHostFrame(target, { active: true, authorized: true, gameSessionId: null, snapshot: null }, undefined, { seenSession: true, seenRun: true }),
+    'ended',
+  )
+  assert.equal(
+    runtime.classifyRemoteHostFrame(
+      target,
+      { active: true, authorized: true, hostStatusKnown: false, gameSessionId: null, snapshot: null },
+      undefined,
+      { seenSession: true, seenRun: true },
+    ),
+    'waiting',
+  )
+})
+
+test('isRemoteHostStopGoneError recognizes dead-session and unauthorized stop errors', () => {
+  for (const code of ['STALE_GAME_SESSION', 'NOT_OPERATOR', 'SESSION_REVOKED', 'CONTROL_NOT_AUTHORIZED']) {
+    assert.equal(runtime.isRemoteHostStopGoneError(code), true)
+  }
+  assert.equal(runtime.isRemoteHostStopGoneError('INTERNAL_ERROR'), false)
+  assert.equal(runtime.isRemoteHostStopGoneError(null), false)
+  assert.equal(runtime.isRemoteHostStopGoneError(undefined), false)
+})
+
+test('waitingForHost shows reconnecting and grace timeout clears activePlay', (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  const stream = view.streams[0]!
+  stream.onState(running)
+  assert.equal(view.content()[1]?.type, view.game)
+  stream.onState({ ...running, waitingForHost: true })
+  assert.equal(view.content()[1]?.children, 'gameRuntime.reconnecting')
+  assert.ok(view.activePlay.value)
+  assert.deepEqual(view.pushes, [])
+  stream.onState({ active: false })
+  assert.equal(view.activePlay.value, null)
+  assert.deepEqual(view.pushes, ['/plays'])
+})
+
+test('host recovery with cleared snapshot exits the runtime and clears activePlay', (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  const stream = view.streams[0]!
+  stream.onState(running)
+  assert.equal(view.content()[1]?.type, view.game)
+  stream.onState({ ...running, waitingForHost: true })
+  assert.equal(view.content()[1]?.children, 'gameRuntime.reconnecting')
+  stream.onState({ active: true, authorized: true, waitingForHost: false, gameSessionId: null, snapshot: null })
+  assert.equal(view.activePlay.value, null)
+  assert.deepEqual(view.pushes, ['/plays'])
+})
+
+test('stop clears activePlay when backend reports session already revoked or unauthorized', async (t) => {
+  for (const code of ['NOT_OPERATOR', 'SESSION_REVOKED', 'CONTROL_NOT_AUTHORIZED']) {
+    const view = mount()
+    t.after(view.unmount)
+    view.send.mock.mockImplementationOnce(async () => {
+      throw Object.assign(new Error(code), { code })
+    })
+    await view.root().props?.onStop()
+    assert.equal(view.activePlay.value, null)
+    assert.deepEqual(view.pushes, ['/plays'])
+  }
+})
+
+test('transient hostStatusKnown=false empty status keeps activePlay and stop control', (t) => {
+  const view = mount()
+  t.after(view.unmount)
+  const stream = view.streams[0]!
+  stream.onState(running)
+  assert.equal(view.content()[1]?.type, view.game)
+  stream.onState({ active: true, authorized: true, hostStatusKnown: false, gameSessionId: null, snapshot: null })
+  assert.ok(view.activePlay.value)
+  assert.equal(view.root().props?.stoppable, true)
+  assert.deepEqual(view.pushes, [])
+  stream.onState(running)
+  assert.equal(view.content()[1]?.type, view.game)
 })

@@ -15,6 +15,7 @@ export const LOCKED_ROUTE_PREFIXES: string[] = [
   '/test',
   '/devices/firmware',
   '/plays/plugin',
+  '/plays/studio',
 ]
 
 /** 命中即锁定；前后带边界，避免 /test 误伤 /testing */
@@ -27,6 +28,7 @@ const LOCKED_ROUTE_PATTERNS: RegExp[] = [
   /^\/test(\/|$)/,
   /^\/devices\/firmware(\/|$)/,
   /^\/plays\/plugin(\/|$)/,
+  /^\/plays\/studio(\/|$)/,
 ]
 
 export function isRouteLocked(path: string, remoteMode: boolean): boolean {

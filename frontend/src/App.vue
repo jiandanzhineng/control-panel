@@ -1,8 +1,10 @@
 <template>
   <el-config-provider :locale="elementLocale">
-  <div id="app">
+  <div id="app" :class="{ 'has-remote-bar': hasRemoteBar }">
     <div class="app-container">
       <AppTitleBar :collapsed="isCollapsed" @toggle-sidebar="toggleSidebar" />
+      <!-- 远程会话条：两端共用，挂在标题栏之下，全屏运行层也可见 -->
+      <RemoteSessionBar />
 
       <!-- 左侧导航栏 -->
       <div
@@ -102,9 +104,6 @@
 
       <!-- 主内容区域 -->
       <div class="main-container" :style="isMobile ? { marginLeft: 0 } : { marginLeft: isCollapsed ? '64px' : '200px', width: 'calc(100% - ' + (isCollapsed ? '64px' : '200px') + ')' }">
-        <!-- 远程会话条：两端共用，挂在顶栏之上，沉浸页也可见 -->
-        <RemoteSessionBar />
-
         <!-- 主要内容 -->
         <div class="main-content">
           <router-view />
@@ -138,6 +137,7 @@ import RemoteSessionBar from './components/RemoteSessionBar.vue'
 import { useLocale } from './i18n/useLocale'
 import { useRemoteSession } from './composables/useRemoteSession'
 import { isMenuItemLocked } from './remote/remoteLock'
+import { barVisible } from './remote/remoteSessionState'
 
 const { t } = useI18n()
 const { checkSession } = useAuth()
@@ -147,6 +147,7 @@ const remoteSession = useRemoteSession()
 
 // 主控端远程模式下：网络/账号/设置/日志置灰（客服入口保持可用）
 const isMenuLocked = (path: string) => isMenuItemLocked(path, remoteSession.isOperatorRemote.value)
+const hasRemoteBar = computed(() => barVisible(remoteSession.ui.value))
 
 const route = useRoute()
 const { automatic } = useGameCatalog()
@@ -268,6 +269,14 @@ html, body {
 </style>
 
 <style scoped>
+#app {
+  --shell-top: 40px;
+}
+
+#app.has-remote-bar {
+  --shell-top: 76px;
+}
+
 .app-container {
   height: 100vh;
   position: relative;
@@ -279,10 +288,10 @@ html, body {
   background-color: var(--bg-app);
   border-right: 1px solid var(--border-subtle);
   transition: width 0.3s ease;
-  height: calc(100vh - 40px);
+  height: calc(100vh - var(--shell-top, 40px));
   overflow-y: auto;
   position: fixed;
-  top: 40px;
+  top: var(--shell-top, 40px);
   left: 0;
   z-index: 1000;
 }
@@ -424,7 +433,7 @@ html, body {
 .main-container {
   width: 100%;
   height: 100vh;
-  padding-top: 40px;
+  padding-top: var(--shell-top, 40px);
   background-color: var(--bg-app);
   transition: margin-left 0.3s ease;
   display: flex;
@@ -444,7 +453,7 @@ html, body {
 
 .mobile-overlay {
   position: fixed;
-  top: 40px;
+  top: var(--shell-top, 40px);
   left: 0;
   right: 0;
   bottom: 0;

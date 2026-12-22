@@ -348,4 +348,38 @@ describe('device transport routing', () => {
     expect(deviceService.disconnectTransportDevice(id, 'ble', { sessionId: 'ble-s2', adapter: newAdapter })).toBe(true);
     expect(deviceService.getDeviceForApi(id).connected).toBe(false);
   });
+
+  it('exposes control connection epoch and attaches source metadata to raw messages', () => {
+    const id = 'hx-meta';
+    const rawEvents = [];
+    const unsubscribe = deviceService.onDeviceRawMessage((event) => rawEvents.push(event));
+    try {
+      expect(deviceService.getControlConnection(id)).toBeNull();
+      deviceService.connectTransportDevice({
+        id, name: 'HX01', type: 'HX01', connectionType: 'ble', sessionId: 'ble-1',
+      }, { kind: 'ble', sessionId: 'ble-1', send() {} });
+      const first = deviceService.getControlConnection(id);
+      expect(first).toEqual(expect.objectContaining({ type: 'ble', sessionId: 'ble-1' }));
+      expect(typeof first.connectionSeq).toBe('number');
+
+      deviceService.handleTransportMessage(id, { method: 'update', key: 'breath_state', value: 1 }, 'ble', { sessionId: 'ble-1' });
+      deviceService.emitRawMessage(id, { method: 'custom' });
+
+      expect(rawEvents).toEqual([
+        expect.objectContaining({
+          deviceId: id,
+          payload: { method: 'update', key: 'breath_state', value: 1 },
+          connectionType: 'ble',
+          connectionSeq: first.connectionSeq,
+          sessionId: 'ble-1',
+        }),
+        { deviceId: id, payload: { method: 'custom' } },
+      ]);
+
+      deviceService.disconnectTransportDevice(id, 'ble', { sessionId: 'ble-1' });
+      expect(deviceService.getControlConnection(id)).toBeNull();
+    } finally {
+      unsubscribe();
+    }
+  });
 });

@@ -30,7 +30,7 @@ import GameRuntimeView from './GameRuntimeView.vue'
 import { clearActivePlay, useActivePlay } from '../composables/useActivePlay'
 import { getRemoteGameStatus, sendRemoteGameCommand } from '../api/remoteGame'
 import { createGameStateStream } from '../play/gameStateStreamClient'
-import { classifyRemoteHostFrame, remoteHostStopPayload, type RemoteHostRunStatus, type RemoteHostRunTarget } from '../remote/remoteHostRun'
+import { classifyRemoteHostFrame, isRemoteHostStopGoneError, remoteHostStopPayload, type RemoteHostRunStatus, type RemoteHostRunTarget } from '../remote/remoteHostRun'
 import { readRemoteGame } from '../play/gamePagePath'
 import { parseRelease } from '../play/gameCatalog'
 import { matchesRemoteRelease, sessionRemoteRelease } from '../remote/remoteHostLaunch'
@@ -136,7 +136,7 @@ async function stop() {
     leave(run)
   } catch (e) {
     if (!isCurrent(run)) return
-    if (errorCode(e) === 'STALE_GAME_SESSION') leave(run)
+    if (isRemoteHostStopGoneError(errorCode(e))) leave(run)
     else error.value = friendlyMessage(e, t, t('remoteGame.commandFailed'))
   } finally {
     if (isCurrent(run)) stopping.value = false
@@ -157,6 +157,8 @@ onMounted(() => {
 
     let matchedStartMs: number | undefined
     let frameEpoch = 0
+    let seenSession = false
+    let seenRun = false
     const stream = createGameStateStream({
       url: '/api/remote-game/stream',
       poll: async () => {
@@ -172,12 +174,19 @@ onMounted(() => {
       onState: (next: RemoteHostRunStatus | null) => {
         if (!isCurrent(run)) return
         frameEpoch += 1
-        const frame = classifyRemoteHostFrame(run, next, matchedStartMs)
+        if (next?.active === true && next.role !== 'owner' && next.authorized !== false) {
+          seenSession = true
+        }
+        const frame = classifyRemoteHostFrame(run, next, matchedStartMs, { seenSession, seenRun })
         reconnecting.value = frame === 'reconnecting'
         if (frame === 'ended') { leave(run); return }
         // 部分游戏从按键待命切入正式运行时会更新 startedAtMs，但会话 ID 不变。
-        if (frame === 'running') matchedStartMs = next?.snapshot?.startedAtMs || matchedStartMs
-        status.value = frame === 'running' ? next : null
+        const visible = frame === 'preparing' || frame === 'running'
+        if (visible) {
+          seenRun = true
+          matchedStartMs = next?.snapshot?.startedAtMs || matchedStartMs
+        }
+        status.value = visible ? next : null
       },
       onConnection: (state) => {
         if (!isCurrent(run) || state !== 'reconnecting') return

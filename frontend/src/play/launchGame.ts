@@ -4,6 +4,12 @@ import type { ReleaseIdentity } from './gameCatalog.ts'
 
 export { isHostRuntime }
 
+// 下载包保留的 externalUrl 是来源，并非本次将打开的网页。
+export function gameLaunchWarning(meta: { release?: ReleaseIdentity; externalUrl?: string }) {
+  if (meta.release?.kind === 'cache') return 'package'
+  return meta.externalUrl ? 'page' : null
+}
+
 export async function requestGameStart(
   id: string,
   deviceMapping: Record<string, unknown>,

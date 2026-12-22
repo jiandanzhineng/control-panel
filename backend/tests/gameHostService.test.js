@@ -1,3 +1,4 @@
+require('./helpers/hostFixtureEnv').useHostFixtureGames();
 const { GameHostService } = require('../game-runtime/gameHostService');
 const coreResolver = require('../game-runtime/gameCoreResolver');
 const playCarrierBus = require('../services/playCarrierBus');
@@ -98,12 +99,56 @@ const baseDevices = () => fakeDevices([
 ]);
 
 describe('game host runtime', () => {
+  test.each([false, true])('a waiting core holds its session until stop (start practice: %s)', (practice) => {
+    const { host } = createHost(baseDevices());
+    let running = false;
+    const snapshot = () => ({ gameId: 'host-fixture', running });
+    const core = {
+      snapshot,
+      start: () => ({ snapshot: snapshot() }),
+      action() { running = true; return { snapshot: snapshot() }; },
+      stop() { running = false; return { snapshot: snapshot() }; },
+    };
+    const create = jest.spyOn(coreResolver, 'createCore').mockReturnValueOnce(core);
+    try {
+      const { sessionId } = host.start({ gameId: 'host-fixture', source: 'remote' });
+      expect(host.getStatus()).toMatchObject({ sessionId, active: true, running: false, snapshot: { running: false } });
+      expect(host.getStateEvent().state).toMatchObject({ sessionId, active: true, running: false });
+      if (practice) expect(host.action('start')).toMatchObject({ sessionId, active: true, running: true });
+      host.stop();
+      expect(host.getStatus()).toMatchObject({
+        active: false, running: false, ended: true, snapshot: { gameSessionId: sessionId, ended: true },
+      });
+    } finally {
+      create.mockRestore();
+    }
+  });
+
+  test.each([false, true])('early stop write failure keeps the deadline (remote=%s)', remoteOutput => {
+    const devices = baseDevices();
+    const { host, time } = createHost(devices);
+    const session = {
+      remoteOutput, deviceMap: { punish: ['p1'] }, shockTimers: new Map(), errors: [],
+    };
+    host._scheduleShockStop(session, ['p1'], 1000);
+    const first = time.timers[0];
+    jest.spyOn(devices, 'invokeDeviceCapability').mockImplementationOnce(() => {
+      throw new Error('stop unavailable');
+    });
+    host._executeEffect(session, { type: 'device.shock-stop', role: 'punish' }, 10);
+    expect(session.errors.some(e => e.message.includes('stop unavailable'))).toBe(true);
+    expect(first.cleared).toBe(false);
+    first.fn();
+    expect(devices.calls).toContainEqual({ id: 'p1', capability: 'shock', action: 'stop', input: {} });
+    expect(session.shockTimers.size).toBe(0);
+  });
+
   test('SK02 guard follows host steps, and cannot survive stop', () => {
     const devices = baseDevices();
     devices.rows.get('lock1').type = 'SK02';
     const { host } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'], lock: ['lock1'] },
       params: { duration: 10 },
     });
@@ -122,7 +167,7 @@ describe('game host runtime', () => {
     const devices = baseDevices();
     const { host, time } = createHost(devices);
     const first = host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'] },
       params: { duration: 10 },
     });
@@ -130,7 +175,7 @@ describe('game host runtime', () => {
     expect(time.intervals[0].delay).toBeGreaterThanOrEqual(50);
     expect(time.intervals[0].delay).toBeLessThanOrEqual(100);
     const second = host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m2'] },
       params: { duration: 10 },
     });
@@ -145,7 +190,7 @@ describe('game host runtime', () => {
     const devices = baseDevices();
     const { host } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { motor: ['missing'], sensor: ['s1'] },
       params: { duration: 5 },
     });
@@ -160,7 +205,7 @@ describe('game host runtime', () => {
     const devices = baseDevices();
     const { host } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'] },
       params: { duration: 10, minSurgeMs: 900 },
     });
@@ -176,7 +221,7 @@ describe('game host runtime', () => {
     const { host, setNow } = createHost(devices, { virtualDevices: virtual });
     devices.rows.set('vb_m1', { id: 'vb_m1', type: 'TD01' });
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['vb_m1', 'm1'], punish: ['m1'] },
       params: { duration: 10, minSurgeMs: 100, surgeWindowMs: 500, shockVoltage: 20, shockDuration: 3 },
     });
@@ -199,7 +244,7 @@ describe('game host runtime', () => {
     const devices = baseDevices();
     const { host, time, setNow } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'], punish: ['p1'], lock: ['lock1'] },
       params: { duration: 1, endCalmLock: 0, minSurgeMs: 100, surgeWindowMs: 500, shockDuration: 3, lowPressureDelay: 2 },
     });
@@ -230,7 +275,7 @@ describe('game host runtime', () => {
     devices.calls.length = 0;
     setNow(0);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'], punish: ['p1'] },
       params: { duration: 1 },
     });
@@ -250,7 +295,7 @@ describe('game host runtime', () => {
     const devices = baseDevices();
     const { host } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'] },
       params: { duration: 10 },
     });
@@ -264,7 +309,7 @@ describe('game host runtime', () => {
     const devices = baseDevices();
     const { host, setNow } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'] },
       params: { duration: 10 },
     });
@@ -276,7 +321,7 @@ describe('game host runtime', () => {
     expect(host.getStatus().snapshot.phase).toBe('INITIAL_CALM');
     let seen = null;
     host.subscribe((status) => { seen = status; });
-    expect(seen.snapshot.gameId).toBe('surge-edging');
+    expect(seen.snapshot.gameId).toBe('host-fixture');
     expect(seen.snapshot.running).toBe(true);
     expect(seen.snapshot.params.duration).toBe(10);
   });
@@ -287,13 +332,13 @@ describe('game host runtime', () => {
       { id: 'm1', type: 'TD01' },
     ]);
     const { host } = createHost(devices);
-    host.start({ gameId: 'pressure-edging-v2', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
+    host.start({ gameId: 'host-fixture', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
     expect(host.getStatus().snapshot.currentPressure).toBe(18.4);
   });
 });
 
 // 通用设备事件（契约第 3 节）：manifest 声明 events:'v2' 的游戏收 device-property / device-event，
-// 内置核心（未声明）保持 legacy 通道，行为与接线前逐字一致。
+// 未声明 events 的核心（如 fixtures 里的 host-fixture）保持 legacy 通道，行为与接线前逐字一致。
 describe('host runtime device events (events:v2)', () => {
   // 事件开关只在游戏包声明；测试用一个假 core 观察 enqueue 到的事件
   const V2_PKG = { id: 'v2-game', manifest: { id: 'v2-game', runtime: 'host', events: 'v2' } };
@@ -488,7 +533,199 @@ describe('host runtime device events (events:v2)', () => {
     });
   });
 
-  test('builtin cores keep the legacy sensor channel and get no property events', () => {
+  test('starting with an offline device does not emit disconnected and seeds once online with fresh properties', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = false;
+      qtz.data = { button0: 1, distance: 350 };
+      let controlConn = null;
+      let consoleProps = {};
+      devices.getControlConnection = (id) => (id === 'qtz1' ? controlConn : { type: 'ble', connectionSeq: 10 });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host } = startV2(devices);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+      host.tick(100);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+
+      // 上线但尚未收到当前控制连接属性：暂不 seed，也不发 disconnected
+      qtz.connected = true;
+      controlConn = { type: 'ble', connectionSeq: 11, sessionId: 's1' };
+      host.tick(200);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+
+      // 收到当前控制连接首帧属性：移出 offlineDevices 并一次性 seed:true 补发
+      consoleProps = { button0: 0 };
+      host.tick(300);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+      ]);
+    });
+  });
+
+  test('start ignores stale cross-connection dev.data when current control connection has no reports yet', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = true;
+      qtz.data = { button0: 1, distance: 120 }; // 上次连接的残留数据
+      let consoleProps = {};
+      devices.getControlConnection = () => ({ type: 'ble', connectionSeq: 21, sessionId: 'ble-21' });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host, setNow } = startV2(devices);
+      // 当前连接空属性：开局不吃旧 dev.data，也不发 disconnected
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+      host.tick(100);
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([]);
+
+      // 首次当前连接属性到达才 seed:true
+      consoleProps = { button0: 0 };
+      setNow(200);
+      devices.emit({
+        deviceId: 'qtz1',
+        connectionType: 'ble',
+        connectionSeq: 21,
+        sessionId: 'ble-21',
+        changes: { button0: { old: 1, new: 0 } },
+        nextData: { button0: 0, distance: 120 },
+      });
+      expect(seenNow(host).filter((e) => e.deviceId === 'qtz1')).toEqual([
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+      ]);
+    });
+  });
+
+  test('control link disconnect emits disconnected even when a backup link remains connected, and waits for fresh reports before reseeding', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = true;
+      qtz.data = { button0: 0 };
+      let controlConn = { type: 'ble', connectionSeq: 1, sessionId: 'ble-1' };
+      let consoleProps = { button0: 0 };
+      devices.getControlConnection = (id) => (id === 'qtz1' ? controlConn : { type: 'ble', connectionSeq: 99 });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host } = startV2(devices);
+      const mark = seenNow(host).length;
+
+      // BLE 控制链路断开并回落到备用 MQTT（device.connected 仍为 true，但控制连接代次已切换且尚未上报）
+      controlConn = { type: 'mqtt', connectionSeq: 2, sessionId: null };
+      consoleProps = {};
+      host.tick(100);
+      expect(seenNow(host).slice(mark)).toEqual([
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'disconnected', payload: {} },
+      ]);
+
+      // 空属性期间持续 tick 不重复发 disconnected 也不提前 seed
+      host.tick(200);
+      expect(seenNow(host).slice(mark)).toHaveLength(1);
+
+      // 备用链路（非当前控制连接）或旧代次数据不触发 seed
+      devices.emit({
+        deviceId: 'qtz1',
+        connectionType: 'ble',
+        connectionSeq: 1,
+        changes: { button0: { old: 0, new: 1 } },
+      });
+      expect(seenNow(host).slice(mark)).toHaveLength(1);
+
+      // 当前控制连接（mqtt seq=2）上报非空属性后才移出 offlineDevices 并 seed:true
+      consoleProps = { button0: 0 };
+      host.tick(300);
+      expect(seenNow(host).slice(mark)).toEqual([
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'disconnected', payload: {} },
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+      ]);
+    });
+  });
+
+  test('raw messages while offline or from a stale connection epoch are dropped', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = true;
+      qtz.data = { button0: 0 };
+      let controlConn = { type: 'ble', connectionSeq: 5, sessionId: 'ble-5' };
+      let consoleProps = { button0: 0 };
+      devices.getControlConnection = (id) => (id === 'qtz1' ? controlConn : { type: 'ble', connectionSeq: 100 });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host, setNow } = startV2(devices);
+      const mark = seenNow(host).length;
+
+      // 当前代次 raw 消息正常转发
+      setNow(100);
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-5', payload: { method: 'ping', n: 1 } });
+      // 非当前控制连接 / 旧代次 raw 消息一律丢弃
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'mqtt', connectionSeq: 5, payload: { method: 'ping', n: 2 } });
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 4, sessionId: 'ble-4', payload: { method: 'ping', n: 3 } });
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-old', payload: { method: 'ping', n: 4 } });
+
+      // 断线后迟到 raw 消息丢弃
+      controlConn = null;
+      qtz.connected = false;
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-5', payload: { method: 'ping', n: 5 } });
+      host.tick(200);
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-5', payload: { method: 'ping', n: 6 } });
+
+      // 重连新代次但尚未拿到首帧属性（仍在 offlineDevices）：新代次 raw 消息也先丢弃
+      qtz.connected = true;
+      controlConn = { type: 'ble', connectionSeq: 6, sessionId: 'ble-6' };
+      consoleProps = {};
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 6, sessionId: 'ble-6', payload: { method: 'ping', n: 7 } });
+
+      // 拿到新代次属性完成 seed 后，新代次 raw 恢复转发，旧代次仍丢弃
+      consoleProps = { button0: 0 };
+      host.tick(300);
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 5, sessionId: 'ble-5', payload: { method: 'ping', n: 8 } });
+      devices.emitRaw({ deviceId: 'qtz1', connectionType: 'ble', connectionSeq: 6, sessionId: 'ble-6', payload: { method: 'ping', n: 9 } });
+
+      expect(seenNow(host).slice(mark)).toEqual([
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'ping', payload: { method: 'ping', n: 1 } },
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'disconnected', payload: {} },
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'ping', payload: { method: 'ping', n: 9 } },
+      ]);
+    });
+  });
+
+  test('rapid same-transport epoch replacement before tick emits disconnected and reseeds on new epoch', () => {
+    withV2Package(() => {
+      const devices = v2Devices();
+      const qtz = devices.rows.get('qtz1');
+      qtz.connected = true;
+      qtz.data = { button0: 1 };
+      let controlConn = { type: 'ble', connectionSeq: 1, sessionId: 's1' };
+      let consoleProps = { button0: 1 };
+      devices.getControlConnection = (id) => (id === 'qtz1' ? controlConn : { type: 'ble', connectionSeq: 100 });
+      devices.getConsoleProperties = (id) => (id === 'qtz1' ? { ...consoleProps } : (devices.rows.get(id)?.data || {}));
+
+      const { host, setNow } = startV2(devices);
+      const mark = seenNow(host).length;
+
+      // 同一链路快速断连重连换了 connectionSeq，且首帧属性在 tick 前就到达
+      controlConn = { type: 'ble', connectionSeq: 2, sessionId: 's2' };
+      consoleProps = { button0: 0 };
+      setNow(150);
+      devices.emit({
+        deviceId: 'qtz1',
+        connectionType: 'ble',
+        connectionSeq: 2,
+        sessionId: 's2',
+        changes: { button0: { old: 1, new: 0 } },
+      });
+
+      expect(seenNow(host).slice(mark)).toEqual([
+        { type: 'device-event', role: 'qtz', deviceId: 'qtz1', name: 'disconnected', payload: {} },
+        { type: 'device-property', role: 'qtz', deviceId: 'qtz1', name: 'button0', value: 0, oldValue: null, seed: true },
+      ]);
+    });
+  });
+
+  test('legacy cores keep the sensor channel and get no property events', () => {
     const devices = fakeDevices([
       { id: 's1', type: 'QIYA' },
       { id: 'm1', type: 'TD01' },
@@ -496,7 +733,7 @@ describe('host runtime device events (events:v2)', () => {
     ]);
     const { host, setNow } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'], punish: ['p1'] },
       params: { duration: 10 },
     });
@@ -509,7 +746,7 @@ describe('host runtime device events (events:v2)', () => {
     expect(host.getStatus().snapshot.shockCount).toBe(0);
   });
 
-  test('builtin cores still accept a device mapped to sensor and another role at once', () => {
+  test('legacy cores still accept a device mapped to sensor and another role at once', () => {
     // 改动前判据是「deviceMap.sensor 里有没有这台设备」；roleIndex 只保留先声明的角色，
     // 若用它判断，同一台设备同时映射到 sensor 与其他角色时会漏转发（行为回归）。
     const devices = fakeDevices([
@@ -518,7 +755,7 @@ describe('host runtime device events (events:v2)', () => {
     ]);
     const { host, setNow } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { motor: ['s1'], sensor: ['s1'], punish: ['m1'] },
       params: { duration: 10 },
     });
@@ -711,7 +948,7 @@ describe('host runtime remote output guard', () => {
     expect(time.timers.filter((timer) => timer.delay === 60000 && !timer.cleared)).toEqual([]);
   });
 
-  test('builtin cores under a remote session keep their outputs within limits', () => {
+  test('package cores under a remote session keep their outputs within limits', () => {
     const devices = fakeDevices([
       { id: 's1', type: 'QIYA' },
       { id: 'm1', type: 'TD01' },
@@ -720,7 +957,7 @@ describe('host runtime remote output guard', () => {
     ]);
     const { host, setNow } = createHost(devices);
     host.start({
-      gameId: 'surge-edging',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'], punish: ['p1'], lock: ['lock1'] },
       params: { duration: 10, minSurgeMs: 100, surgeWindowMs: 500, shockVoltage: 20, shockDuration: 3, endCalmLock: 0, lowPressureDelay: 2 },
       source: 'remote',
@@ -738,7 +975,7 @@ describe('host runtime remote output guard', () => {
     expect(strength.every((call) => call.input.value <= 128)).toBe(true);
   });
 
-  test('pressure-edging-v2 under a remote session passes its outputs through unchanged', () => {
+  test('outputs already within the remote limits pass through unchanged', () => {
     const devices = fakeDevices([
       { id: 's1', type: 'QIYA' },
       { id: 'm1', type: 'TD01' },
@@ -747,9 +984,9 @@ describe('host runtime remote output guard', () => {
     ]);
     const { host, setNow } = createHost(devices);
     host.start({
-      gameId: 'pressure-edging-v2',
+      gameId: 'host-fixture',
       deviceMap: { sensor: ['s1'], motor: ['m1'], punish: ['p1'], lock: ['lock1'] },
-      params: { duration: 10, shockVoltage: 20, shockDuration: 3, criticalPressure: 20, endCalmLock: 0 },
+      params: { duration: 10, shockVoltage: 20, shockDuration: 3, motorValue: 100 },
       source: 'remote',
     });
     for (let i = 0; i < 20; i += 1) {
@@ -778,7 +1015,7 @@ describe('host runtime state stream', () => {
     host.subscribeState((event) => events.push(event));
     expect(events[0]).toMatchObject({ type: 'snapshot', state: null });
 
-    host.start({ gameId: 'surge-edging', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
+    host.start({ gameId: 'host-fixture', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
     flushStream(time); // 合并窗口到点：发一次
     expect(events[events.length - 1].type).toBe('snapshot');
     // 全量帧的字段名必须是 state（SSE / MQTT / 前端都读它）
@@ -802,7 +1039,7 @@ describe('host runtime state stream', () => {
     const { host } = createHost(devices);
     const events = [];
     host.subscribeState((event) => events.push(event));
-    host.start({ gameId: 'surge-edging', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
+    host.start({ gameId: 'host-fixture', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
     host.stop({ reason: 'user_stop' });
     const last = events[events.length - 1];
     expect(last.type).toBe('snapshot');
@@ -813,7 +1050,7 @@ describe('host runtime state stream', () => {
   test('a subscriber arriving with a pending change gets a first frame that later patches extend', () => {
     const devices = baseDevices();
     const { host, time } = createHost(devices);
-    host.start({ gameId: 'surge-edging', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
+    host.start({ gameId: 'host-fixture', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
     flushStream(time); // rev=1 发布
     host.pause(); // 进窗口，未到点（pending）
     // SSE 进流首帧：getStateEvent 必须先 flush，否则首帧比 diff 基准新
@@ -832,7 +1069,7 @@ describe('host runtime state stream', () => {
     const devices = baseDevices();
     const { host } = createHost(devices);
     expect(host.getStateEvent()).toMatchObject({ rev: 0, state: { active: false, running: false } });
-    host.start({ gameId: 'surge-edging', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
+    host.start({ gameId: 'host-fixture', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
     host.flushState();
     const event = host.getStateEvent();
     expect(event.rev).toBeGreaterThan(0);
@@ -849,10 +1086,10 @@ describe('play carrier events', () => {
     const unsubscribe = playCarrierBus.onPlayCarrierChange((event) => seen.push(event));
     try {
       const { host } = createHost(devices());
-      host.start({ gameId: 'surge-edging', deviceMap: { estim: ['d1'] }, params: {}, source: 'remote' });
+      host.start({ gameId: 'host-fixture', deviceMap: { estim: ['d1'] }, params: {}, source: 'remote' });
       host.stop({ reason: 'explicit-exit' });
       expect(seen).toEqual([
-        { action: 'start', kind: 'host', gameId: 'surge-edging', gameName: null, source: 'remote' },
+        { action: 'start', kind: 'host', gameId: 'host-fixture', gameName: null, source: 'remote' },
         { action: 'exit', kind: 'host', reason: 'explicit-exit', source: 'remote' },
       ]);
     } finally {
@@ -865,13 +1102,60 @@ describe('play carrier events', () => {
     const unsubscribe = playCarrierBus.onPlayCarrierChange((event) => seen.push(event));
     try {
       const { host } = createHost(devices());
-      host.start({ gameId: 'surge-edging', deviceMap: { estim: ['d1'] }, params: {}, source: 'local' });
-      host.start({ gameId: 'pressure-edging-v2', deviceMap: { estim: ['d1'] }, params: {}, source: 'remote' });
+      host.start({ gameId: 'host-fixture', deviceMap: { estim: ['d1'] }, params: {}, source: 'local' });
+      host.start({ gameId: 'host-fixture', deviceMap: { estim: ['d1'] }, params: {}, source: 'remote' });
       expect(seen.map((event) => `${event.action}:${event.source}`)).toEqual([
         'start:local', 'exit:local', 'start:remote',
       ]);
     } finally {
       unsubscribe();
     }
+  });
+});
+
+// HX01 潮汐呼吸（breath-tide）依赖的宿主能力：breath 能力映射、events:v2 原始上报转发、
+// set-report-delay 与带自动停止的 shock 意图。用 fixtures/games/breath-fixture 验证，不含真实游戏。
+describe('host runtime HX01 breath support', () => {
+  const HX_CAPS = { HX01: ['breath', 'reporting', 'buttonInput'], DIANJI: ['shock'] };
+  function breathHost() {
+    const devices = fakeDevices([
+      { id: 'hx-1', type: 'HX01', connected: true, data: { breath_state: 0 } },
+      { id: 'shock-1', type: 'DIANJI', connected: true, data: { shock: 0 } },
+    ]);
+    const time = clock();
+    let now = 0;
+    const host = new GameHostService({
+      devices, registry: registryFor(HX_CAPS), virtualDevices: fakeVirtual(), now: () => now,
+      setTimer: time.setTimer.bind(time), clearTimer: time.clearTimer.bind(time),
+      setRepeating: time.setRepeating.bind(time), clearRepeating: time.clearRepeating.bind(time),
+    });
+    return { host, devices, time, setNow: (value) => { now = value; } };
+  }
+
+  test('the breath role resolves from the package manifest and HX01 reporting is configured', () => {
+    coreResolver.clearCache();
+    expect(coreResolver.listHostGames().find((row) => row.id === 'breath-fixture'))
+      .toMatchObject({ runtimeMode: 'host', devices: expect.arrayContaining([expect.objectContaining({ capabilities: ['breath'] })]) });
+    const { host, devices } = breathHost();
+    host.start({ gameId: 'breath-fixture', deviceMap: { sensor: ['hx-1'], shock: ['shock-1'] }, params: {} });
+    expect(devices.calls).toContainEqual({ id: 'hx-1', capability: 'reporting', action: 'setReportDelay', input: { ms: 200 } });
+    expect(host.getStatus().snapshot.seen).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'device-property', role: 'sensor', name: 'breath_state', value: 0, seed: true }),
+    ]));
+    expect(host.getStatus().snapshot.breaths).toBe(0);
+  });
+
+  test('raw HX01 updates reach the core and its shock stops on the host timer', () => {
+    const { host, devices, time, setNow } = breathHost();
+    host.start({ gameId: 'breath-fixture', deviceMap: { sensor: ['hx-1'], shock: ['shock-1'] }, params: {} });
+    setNow(200);
+    devices.emitRaw({ deviceId: 'hx-1', payload: { method: 'update', key: 'breath_state', value: 1 } });
+    expect(host.getStatus().snapshot.breaths).toBe(1);
+    expect(devices.calls).toContainEqual({ id: 'shock-1', capability: 'shock', action: 'start', input: { voltage: 12 } });
+    const timer = time.timers.find((item) => item.delay === 800 && !item.cleared);
+    expect(timer).toBeTruthy();
+    timer.fn();
+    expect(devices.calls.filter((call) => call.capability === 'shock' && call.action === 'stop')).toHaveLength(1);
+    host.stop({ reason: 'user' });
   });
 });
