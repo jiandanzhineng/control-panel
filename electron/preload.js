@@ -659,6 +659,13 @@ window.gameHostNav = {
 };
 
 window.gameStudio = (method, payload) => ipcRenderer.invoke('game-studio', method, payload);
+window.gameStudioProgress = (cb) => {
+  const listener = (_event, data) => {
+    try { cb({ thinking: Number(data?.thinking) || 0, lines: Number(data?.lines) || 0 }); } catch (_) {}
+  };
+  ipcRenderer.on('game-studio:progress', listener);
+  return () => ipcRenderer.removeListener('game-studio:progress', listener);
+};
 
 // 客户端控制：前端把当前路由上报给主进程（/api/client/state 与 client.route 事件用）。
 window.clientApi = {

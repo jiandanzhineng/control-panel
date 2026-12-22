@@ -24,6 +24,8 @@ export interface Project extends Summary {
   author?: string
   publishes?: Publish[]
 }
+// thinking: reasoning characters so far; lines: reply lines so far (0 until the reply starts).
+export interface Progress { thinking: number; lines: number }
 export interface Config { baseUrl: string; model: string; hasKey: boolean; free: boolean }
 export interface Device { id: string; name: string; epoch: string; capabilities: string[] }
 export interface Snapshot {
@@ -37,6 +39,8 @@ export interface Snapshot {
 declare global {
   interface Window {
     gameStudio?: (method: string, payload: object) => Promise<{ value?: unknown; error?: string; code?: string }>
+    // Chat streaming progress; returns the unsubscribe function.
+    gameStudioProgress?: (cb: (progress: Progress) => void) => () => void
   }
 }
 export async function call<T = void>(method: string, payload: object = {}): Promise<T> {

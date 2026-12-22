@@ -54,7 +54,8 @@
           </template>
           <template v-if="generating">
             <p class="question">{{ pending }}</p>
-            <p class="reply"><el-icon class="is-loading"><Loading /></el-icon> {{ tr('正在生成…', 'Generating…') }}</p>
+            <p class="reply"><el-icon class="is-loading"><Loading /></el-icon> {{ progressText }}</p>
+            <p class="wait-hint">{{ tr('复杂的游戏可能要几分钟，可随时取消', 'Complex games may take a few minutes. You can cancel anytime.') }}</p>
           </template>
           <p v-if="error" role="alert">{{ error }}</p>
         </div>
@@ -148,7 +149,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Box, ChatLineRound, Check, Delete, Download, Loading, MoreFilled, Plus, Promotion, Setting, TopRight, Upload, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import { getToken } from '../api/auth'
 import { useAuth } from '../composables/useAuth'
-import { call, type Config, type Project, type Summary } from '../game-studio/api'
+import { call, type Config, type Progress, type Project, type Summary } from '../game-studio/api'
 import StudioPlayer from '../game-studio/StudioPlayer.vue'
 import StudioLog from '../game-studio/StudioLog.vue'
 import StudioQuestions from '../game-studio/StudioQuestions.vue'
@@ -183,6 +184,14 @@ const keyPlaceholder = computed(() => {
   return provider.value === 'custom' ? tr('本机 HTTP 服务可留空', 'Optional for localhost HTTP') : ''
 })
 const draft = ref(''), pending = ref(''), error = ref(''), formError = ref('')
+const progress = ref<Progress>({ thinking: 0, lines: 0 })
+const progressText = computed(() => {
+  const { thinking, lines } = progress.value
+  if (lines) return tr(`AI 正在写游戏… 已写 ${lines} 行`, `AI is writing the game… ${lines} lines so far`)
+  if (thinking) return tr(`AI 正在构思… 已思考 ${thinking} 字`, `AI is planning… ${thinking} characters of thinking`)
+  return tr('AI 正在构思…', 'AI is planning…')
+})
+let stopProgress: (() => void) | undefined
 // The local devices the main process appends to the AI prompt. Undefined when it cannot list them.
 const myDevices = ref<{ name: string; capabilities: string[] }[]>()
 const deviceNote = computed(() => {
@@ -342,6 +351,7 @@ function send(prompt = draft.value.trim(), clearsDraft = true) {
     const token = config.value.free ? getToken()?.trim() : undefined
     if (config.value.free && !token) return login()
     generating.value = true
+    progress.value = { thinking: 0, lines: 0 }
     pending.value = prompt
     void loadDevices()
     void scroll()
@@ -363,6 +373,7 @@ function answer(prompt: string) {
 async function cancel() {
   try { await call('cancel') } catch (e) { error.value = message(e) }
 }
+onMounted(() => { stopProgress = window.gameStudioProgress?.(value => { if (generating.value) progress.value = value }) })
 onMounted(() => run(async () => {
   void loadDevices()
   config.value = await call<Config>('config')
@@ -376,7 +387,7 @@ onMounted(() => run(async () => {
 onBeforeRouteLeave(async () => {
   if (player.value?.isLive()) return player.value.stop()
 })
-onBeforeUnmount(() => { if (generating.value) void cancel() })
+onBeforeUnmount(() => { stopProgress?.(); if (generating.value) void cancel() })
 </script>
 
 <style scoped>
@@ -404,6 +415,7 @@ button { cursor:pointer; border:0; background:none; font:inherit; text-align:lef
 .asked { margin:0 0 10px; padding-left:20px; font-size:13px; color:var(--text-secondary) }
 .version:disabled { color:var(--text-muted); cursor:default }
 .free-note { margin:0 16px; font-size:12px; line-height:1.6; color:var(--text-muted); text-wrap:balance }
+.history .wait-hint { margin:-4px 0 10px; font-size:12px; color:var(--text-muted) }
 .providers { display:flex; flex-wrap:nowrap; margin-bottom:18px }
 .providers :deep(.el-radio-button) { flex:1 }
 .providers :deep(.el-radio-button__inner) { width:100%; padding-inline:4px }
