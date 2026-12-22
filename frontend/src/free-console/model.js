@@ -62,6 +62,10 @@ const ConsoleModel = (() => {
     return { keys, reads: [...reads] }
   }
   const patterns = ['constant', 'wave', 'pulse', 'rise']
+  const directChannels = new Set(['power', 'vibration', 'suction', 'stroke', 'vibe', 'a', 'b', 'c'])
+  function directLevel(key, mobile) {
+    return !mobile && directChannels.has(key)
+  }
   const periods = [8000, 4000, 8000 / 3]
   function sample(mode, speed, elapsed, peak) {
     const t = Math.max(0, elapsed) / periods[speed]
@@ -89,6 +93,6 @@ const ConsoleModel = (() => {
       preset: [10, 15, 20].includes(saved.preset) ? saved.preset : 20, scope,
     }
   }
-  return { levels, sensors, fields, patterns, sample, periods, order, profile }
+  return { levels, sensors, fields, patterns, sample, periods, order, profile, directLevel }
 })()
 if (typeof module !== 'undefined') module.exports = ConsoleModel

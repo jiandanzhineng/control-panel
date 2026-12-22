@@ -1,7 +1,7 @@
 {
   "name": "undersilicon",
   "private": true,
-  "version": "1.0.45-beta.6",
+  "version": "1.0.45",
   "main": "electron/main.js",
   "scripts": {
     "lab": "electron scripts/game-lab.cjs",

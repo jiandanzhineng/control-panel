@@ -267,8 +267,8 @@ function createFreeConsole({ devices, connections, bridge, getLock, isPortBusy =
       }
       return { ok: true };
     }
-    validateLevels(target, body.levels, body.seconds);
-    const commands = buildSet(target, body.levels, body.seconds);
+    validateLevels(target, body.levels, body.seconds, body.powerScale);
+    const commands = buildSet(target, body.levels, body.seconds, body.powerScale);
     if (active.blockedEpochs.has(key) || (oldRun && oldRun.session !== active)) throw locked('reopen-required');
     const nonzero = commands.some(cmd => cmd.keys.some(k => body.levels[k] > 0));
     const end = now() + body.seconds * 1000;
