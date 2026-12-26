@@ -1171,6 +1171,14 @@ function getActiveSessions() {
   return Array.from(sessions.values()).filter((s) => s.active);
 }
 
+function isDeviceInUse(deviceId) {
+  if (!deviceId) return false;
+  return getActiveSessions().some((session) => Object.values(session?.deviceMap || {}).some((ids) => {
+    const list = Array.isArray(ids) ? ids : (ids ? [ids] : []);
+    return list.includes(deviceId);
+  }));
+}
+
 function exitCurrent() {
   resetActiveSession('explicit-exit');
   return { ok: true };
@@ -1179,6 +1187,7 @@ function exitCurrent() {
 module.exports = {
   init,
   getActiveSessions,
+  isDeviceInUse,
   closeSession,
   exitCurrent,
   resetActiveSession,

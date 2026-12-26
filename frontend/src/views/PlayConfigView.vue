@@ -229,15 +229,36 @@
                 :placeholder="p.placeholder || ''"
               />
               <span v-if="p.unit" class="param-unit">{{ p.unit }}</span>
+              <ParamTestControl
+                :param="p"
+                :value="parameters[p.key]"
+                :values="parameters"
+                :param-defs="paramDefs"
+                :mapping="deviceMapping"
+                :devices="devices"
+                :running="playRunning"
+                :remote-mode="remoteSession.isOperatorRemote.value"
+                :unsafe-confirmed="unsafeConfirmed"
+                @unsafe-confirmed="unsafeConfirmed = true"
+              />
             </div>
 
-            <div v-if="p.description || p.recommended || p.default !== undefined" class="param-hint">
+            <div v-if="p.description || p.recommended || p.default !== undefined || hasLiveTest(p)" class="param-hint">
               <div v-if="p.description" class="param-desc">{{ p.description }}</div>
               <div class="param-meta-line">
                 <span v-if="p.recommended">{{ t('playConfig.recommended', { value: p.recommended }) }}</span>
                 <span v-if="p.default !== undefined && !p.multiline">{{ t('playConfig.default', { value: formatDefault(p.default, p) }) }}</span>
                 <span v-if="p.min !== undefined || p.max !== undefined">{{ t('playConfig.range', { value: formatRange(p) }) }}</span>
               </div>
+              <ParamTestLive
+                :param="p"
+                :value="parameters[p.key]"
+                :mapping="deviceMapping"
+                :devices="devices"
+                :running="playRunning"
+                :remote-mode="remoteSession.isOperatorRemote.value"
+                @fill="applyTestFill(p, $event)"
+              />
             </div>
 
             <div v-if="p.required && (parameters[p.key] === undefined || parameters[p.key] === null || parameters[p.key] === '')" class="param-warning">
@@ -316,15 +337,36 @@
                     :placeholder="p.placeholder || ''"
                   />
                   <span v-if="p.unit" class="param-unit">{{ p.unit }}</span>
+                  <ParamTestControl
+                    :param="p"
+                    :value="parameters[p.key]"
+                    :values="parameters"
+                    :param-defs="paramDefs"
+                    :mapping="deviceMapping"
+                    :devices="devices"
+                    :running="playRunning"
+                    :remote-mode="remoteSession.isOperatorRemote.value"
+                    :unsafe-confirmed="unsafeConfirmed"
+                    @unsafe-confirmed="unsafeConfirmed = true"
+                  />
                 </div>
 
-                <div v-if="p.description || p.recommended || p.default !== undefined" class="param-hint">
+                <div v-if="p.description || p.recommended || p.default !== undefined || hasLiveTest(p)" class="param-hint">
                   <div v-if="p.description" class="param-desc">{{ p.description }}</div>
                   <div class="param-meta-line">
                     <span v-if="p.recommended">{{ t('playConfig.recommended', { value: p.recommended }) }}</span>
                     <span v-if="p.default !== undefined && !p.multiline">{{ t('playConfig.default', { value: formatDefault(p.default, p) }) }}</span>
                     <span v-if="p.min !== undefined || p.max !== undefined">{{ t('playConfig.range', { value: formatRange(p) }) }}</span>
                   </div>
+                  <ParamTestLive
+                    :param="p"
+                    :value="parameters[p.key]"
+                    :mapping="deviceMapping"
+                    :devices="devices"
+                    :running="playRunning"
+                    :remote-mode="remoteSession.isOperatorRemote.value"
+                    @fill="applyTestFill(p, $event)"
+                  />
                 </div>
               </el-form-item>
             </div>
@@ -586,7 +628,7 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import { trackPlayStart } from '../playAnalytics';
 import { mappedDeviceCount, mappedDeviceMacs, mappedDeviceTypes, mappedRoles } from '../playSession';
-import { setActivePlay } from '../composables/useActivePlay';
+import { setActivePlay, useActivePlay } from '../composables/useActivePlay';
 import { gameLaunchWarning, isHostRuntime, requestGameStart } from '../play/launchGame';
 import { gameMetadataUrl, needsGamePreparation, releaseError, type GameMetadata, type GameRelease } from '../play/gameRelease';
 import { assertLocalRelease, getGameSelection, isSkippedRelease, OFFICIAL_REGISTRY, parseRelease, pinnedGameUrl, releaseKey, skipRelease, type CatalogGame, type GameSelection, type ReleaseIdentity } from '../play/gameCatalog';
@@ -615,6 +657,10 @@ import { currentLocale } from '../i18n';
 import { localeTag } from '../i18n/locale';
 import { localizePlay, type PlayLike } from '../i18n/play';
 import { isParamVisible, withHiddenDefaults } from '../utils/paramVisibility';
+import { parseParamTest } from '../play/paramTest';
+import { resumeLiveStreams, suspendLiveStreams } from '../play/paramTestRuntime';
+import ParamTestControl from '../components/ParamTestControl.vue';
+import ParamTestLive from '../components/ParamTestLive.vue';
 
 import {
   Setting,
@@ -655,6 +701,7 @@ interface PlayParam {
   placeholder?: string;
   multiline?: boolean;
   rows?: number;
+  test?: unknown;
 }
 
 interface PlayDetail extends GameMetadata, CatalogGame {
@@ -680,11 +727,14 @@ interface PlayDetail extends GameMetadata, CatalogGame {
   lastParams?: Record<string, any>;
 }
 
-interface DeviceItem { id: string; name?: string; nickname?: string; type?: string; connected: boolean; lastReport?: string | null; data?: Record<string, any> }
+interface DeviceItem { id: string; name?: string; nickname?: string; type?: string; connected: boolean; lastReport?: string | null; data?: Record<string, any>; connections?: Array<{ type?: string; connected?: boolean }>; controlConnection?: string | null; connectionType?: string | null }
 
 const route = useRoute();
 const router = useRouter();
 const { t, locale } = useI18n();
+const { activePlay } = useActivePlay();
+const playRunning = computed(() => !!activePlay.value);
+const unsafeConfirmed = ref(false);
 const { catalog } = useGameCatalog();
 
 // carrierType 来自路由参数：game | plugin
@@ -815,6 +865,7 @@ const schemaEntries = computed(() => {
   return mapped as any[];
 });
 
+const paramDefs = computed<Array<Record<string, any>>>(() => (Array.isArray(play.value?.params) ? play.value!.params : []));
 const basicSchemaEntries = computed(() => schemaEntries.value.filter(p => p.required !== false && p.group !== 'advanced'));
 const advancedSchemaEntries = computed(() => schemaEntries.value.filter(p => p.required === false || p.group === 'advanced'));
 const advancedCollapseActive = ref<string[]>([]);
@@ -907,6 +958,14 @@ function formatRange(p: any): string {
   if (p.min !== undefined) return `≥ ${p.min}`;
   if (p.max !== undefined) return `≤ ${p.max}`;
   return '';
+}
+
+function hasLiveTest(p: any): boolean {
+  return parseParamTest(p?.test)?.kind === 'live';
+}
+
+function applyTestFill(p: any, value: number) {
+  parameters[p.key] = value;
 }
 
 function rdCapabilities(rd: any): string[] {
@@ -1771,6 +1830,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
       };
       if (remoteHost.decision === 'remote') {
         if (!meta.release || !remoteHost.remoteRow) throw new Error(t('gameCatalog.remoteLocalMissing'));
+        await suspendLiveStreams();
         await startOnControlledSide(id, launchParameters, playTitle, mapping, meta.release, remoteHost.remoteRow);
         recordStart(release);
         return;
@@ -1779,6 +1839,8 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
       if (remoteHost.remoteSessionId) await sendRemoteGameCommand('game.stop', { gameSessionId: remoteHost.remoteSessionId }).catch(() => {});
       if (play.value !== meta) return;
       checkConfig();
+      // 先关掉配置页的 live 订阅并等后端清理完，避免清理把游戏刚设的 report_delay 写回 5000ms。
+      await suspendLiveStreams();
       const started = await requestGameStart(
         id,
         mapping,
@@ -1850,6 +1912,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
       });
       router.push({ name: 'game_current', query: resumeQuery });
     } else {
+      await suspendLiveStreams();
       const res = await fetch(`/api/plugins/${encodeURIComponent(playId.value)}/activate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1887,6 +1950,7 @@ async function start(force: boolean, mode: 'immediate' | 'button' | 'voice' = 'i
       router.push({ name: 'plugin_run', params: { id: playId.value } });
     }
   } catch (e: any) {
+    resumeLiveStreams();
     startError.value = friendlyMessage(e, (key) => t(key), t('playConfig.startFailed'));
     // 插件启动失败：释放刚登记的占用，避免挂在被控端（页面式/HostRuntime 由后端启动接口负责）
     if (remoteSession.isOperatorRemote.value && needsFrontendOccupy(carrierType.value)) {
@@ -1950,6 +2014,7 @@ onMounted(() => {
 });
 watch(() => route.fullPath, () => {
   pinnedConfig = null;
+  unsafeConfirmed.value = false;
   if (route.name === 'play_config') void reloadConfig();
 });
 watch(locale, () => {
@@ -1957,6 +2022,7 @@ watch(locale, () => {
 });
 onUnmounted(() => {
   loadSequence++;
+  resumeLiveStreams();
   play.value = null;
   resolveCarrierConfirm(false);
   window.removeEventListener('resize', onResize);

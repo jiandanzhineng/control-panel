@@ -3,6 +3,7 @@ const request = require('supertest');
 
 jest.mock('../services/deviceService', () => ({
   invokeDeviceCapabilityAndWait: jest.fn(),
+  getControlConnection: jest.fn(),
 }));
 
 jest.mock('../services/firmwareOtaService', () => ({
@@ -37,6 +38,7 @@ function createApp() {
 describe('device capability routes', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    deviceService.getControlConnection.mockReturnValue(null);
   });
 
   it('invokes a capability action with input body', async () => {
@@ -104,6 +106,32 @@ describe('device capability routes', () => {
       code: 'DEVICE_NOT_FOUND',
       message: '设备不存在',
     });
+  });
+
+  it('rejects localOnly capability action when actual control connection is remote', async () => {
+    deviceService.getControlConnection.mockReturnValue({ type: 'remote', connectionSeq: 1 });
+
+    const res = await request(createApp())
+      .post('/api/devices/dev01/capabilities/shock/actions/start')
+      .send({ input: { voltage: 24 }, localOnly: true });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('REMOTE_CONNECTION_NOT_ALLOWED');
+    expect(deviceService.invokeDeviceCapabilityAndWait).not.toHaveBeenCalled();
+  });
+
+  it('allows localOnly capability action on a local control connection and unwraps input', async () => {
+    deviceService.getControlConnection.mockReturnValue({ type: 'serial', connectionSeq: 1 });
+    deviceService.invokeDeviceCapabilityAndWait.mockResolvedValue({ ok: true });
+
+    const res = await request(createApp())
+      .post('/api/devices/dev01/capabilities/shock/actions/start')
+      .send({ input: { voltage: 24 }, localOnly: true });
+
+    expect(res.status).toBe(200);
+    expect(deviceService.invokeDeviceCapabilityAndWait).toHaveBeenCalledWith(
+      'dev01', 'shock', 'start', { voltage: 24 },
+    );
   });
 
   it('maps unsupported capability action to 400', async () => {
