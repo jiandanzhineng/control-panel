@@ -117,10 +117,12 @@ export function invokeCapability(
   capability: string,
   action: string,
   params: Record<string, unknown> = {},
+  options?: { localOnly?: boolean },
 ): Promise<unknown> {
+  const body = options?.localOnly ? { input: params, localOnly: true } : params;
   return request(
     `/api/devices/${encodeURIComponent(id)}/capabilities/${encodeURIComponent(capability)}/actions/${encodeURIComponent(action)}`,
-    { method: 'POST', body: JSON.stringify(params) },
+    { method: 'POST', body: JSON.stringify(body) },
   );
 }
 

@@ -1158,4 +1158,15 @@ describe('host runtime HX01 breath support', () => {
     expect(devices.calls.filter((call) => call.capability === 'shock' && call.action === 'stop')).toHaveLength(1);
     host.stop({ reason: 'user' });
   });
+
+  test('isDeviceInUse reports devices mapped to the active session only', () => {
+    const { host } = createHost(baseDevices());
+    expect(host.isDeviceInUse('s1')).toBe(false);
+    host.start({ gameId: 'host-fixture', deviceMap: { sensor: ['s1'], motor: ['m1'] }, params: { duration: 10 } });
+    expect(host.isDeviceInUse('s1')).toBe(true);
+    expect(host.isDeviceInUse('m1')).toBe(true);
+    expect(host.isDeviceInUse('p1')).toBe(false);
+    host.stop({ reason: 'user' });
+    expect(host.isDeviceInUse('s1')).toBe(false);
+  });
 });

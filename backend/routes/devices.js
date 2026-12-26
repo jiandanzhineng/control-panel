@@ -428,10 +428,14 @@ function getCapabilityRouteStatus(code) {
 // 请求体：{ input: { ...动作参数 } }（也兼容裸对象或 { params } 写法）。
 router.post('/:id/capabilities/:capability/actions/:action', async (req, res) => {
   const { id, capability, action } = req.params;
-  const input = (req.body && req.body.input !== undefined)
-    ? req.body.input
-    : (req.body && req.body.params !== undefined) ? req.body.params : (req.body || {});
+  const raw = req.body || {};
+  const localOnly = raw.localOnly === true;
+  const input = raw.input !== undefined ? raw.input : raw.params !== undefined ? raw.params : raw;
   try {
+    // 参数「试一下」只允许走本机连接：控制连接是远程投影时拒绝，避免把本机操作发给远端。
+    if (localOnly && deviceService.getControlConnection?.(id)?.type === 'remote') {
+      return sendError(res, 'REMOTE_CONNECTION_NOT_ALLOWED', '该设备当前由远程连接控制，不能在本机直接下发', 409);
+    }
     const result = await deviceService.invokeDeviceCapabilityAndWait(id, capability, action, input);
     res.json({ success: true, ...(result || {}) });
   } catch (e) {
@@ -455,6 +459,18 @@ router.get('/:id/monitor-data', (req, res) => {
     sendError(res, 'DEVICE_MONITOR_DATA_FAILED', e.message || String(e), 500);
   }
 });
+
+// 运行中的 HostRuntime / bridge 玩法是否占用了该设备：占用时 monitor-stream 断开不恢复 5000ms，
+// 否则会覆盖游戏刚设好的高频率上报（如 100ms）。
+function isDeviceInUseByRunningGame(deviceId) {
+  try {
+    if (require('../game-runtime/gameHostService').isDeviceInUse?.(deviceId)) return true;
+  } catch (_) {}
+  try {
+    if (require('../services/bridgeService').isDeviceInUse?.(deviceId)) return true;
+  } catch (_) {}
+  return false;
+}
 
 // 获取设备监控数据（SSE模式）
 router.get('/:id/monitor-stream', (req, res) => {  const deviceId = req.params.id;
@@ -486,11 +502,16 @@ router.get('/:id/monitor-stream', (req, res) => {  const deviceId = req.params.i
 
     deviceService.onDeviceDataChange(dataChangeHandler);
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       const handlers = deviceService.state.dataChangeHandlers;
       const index = handlers.indexOf(dataChangeHandler);
       if (index > -1) handlers.splice(index, 1);
-      deviceService.notifyDeviceUpdate(deviceId, { report_delay_ms: 5000 });
+      if (!isDeviceInUseByRunningGame(deviceId)) {
+        deviceService.notifyDeviceUpdate(deviceId, { report_delay_ms: 5000 });
+      }
     };
     req.on('close', cleanup);
     req.on('error', cleanup);

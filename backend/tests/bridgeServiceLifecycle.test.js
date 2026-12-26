@@ -122,6 +122,23 @@ describe('bridgeService lifecycle', () => {
     expect(bridge.getActiveSessions().map(session => session.kind)).toEqual([kind]);
   });
 
+  it('isDeviceInUse follows the active bridge session device map', () => {
+    const bridge = require('../services/bridgeService');
+    bridge.init({});
+    const ws = new FakeWs();
+    MockWebSocketServer.instance.emit('connection', ws, {});
+    ws.emit('message', Buffer.from(JSON.stringify({
+      id: 'dev-use-1',
+      action: 'init',
+      deviceMap: { motor: ['m1'], sensor: ['s1', 's2'] },
+    })));
+    expect(bridge.isDeviceInUse('m1')).toBe(true);
+    expect(bridge.isDeviceInUse('s2')).toBe(true);
+    expect(bridge.isDeviceInUse('other')).toBe(false);
+    bridge.exitCurrent();
+    expect(bridge.isDeviceInUse('m1')).toBe(false);
+  });
+
   it('does not emit local play carrier events for host-renderer sessions', () => {
     const playCarrierBus = require('../services/playCarrierBus');
     const events = [];

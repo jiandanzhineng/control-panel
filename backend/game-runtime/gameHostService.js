@@ -243,6 +243,15 @@ class GameHostService {
     };
   }
 
+  /** 当前运行中的 HostRuntime 会话是否映射了该物理设备。 */
+  isDeviceInUse(deviceId) {
+    const session = this.session;
+    if (!session || !deviceId) return false;
+    return Object.values(session.deviceMap || {}).some((ids) => (
+      (Array.isArray(ids) ? ids : [ids]).includes(deviceId)
+    ));
+  }
+
   start({ gameId, deviceMap, params, source = 'local', agentClientId = null, version, gamePath, packageSha256, release } = {}) {
     let game;
     try {
