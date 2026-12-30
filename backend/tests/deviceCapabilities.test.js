@@ -77,6 +77,22 @@ describe('device capability registry', () => {
       { method: 'update', sensitivity: 75 },
       { method: 'update', breath_action_en: 1 },
     ]);
+
+    const breathCap = getCapabilityDefinition('breath');
+    expect(breathCap.events.breathStart.watch).toEqual([
+      { type: 'msg', match: { method: 'action', action: 'breath_start' } },
+      { type: 'msg', match: { method: 'action', action: 'exhale_start' } },
+      { type: 'msg', match: { method: 'action', action: 'inhale_start' } },
+    ]);
+    expect(breathCap.events.exhaleStart.watch).toEqual([
+      { type: 'msg', match: { method: 'action', action: 'exhale_start' } },
+    ]);
+    expect(breathCap.events.inhaleStart.watch).toEqual([
+      { type: 'msg', match: { method: 'action', action: 'inhale_start' } },
+    ]);
+    expect(breathCap.events.breathStop.watch).toEqual([
+      { type: 'msg', match: { method: 'action', action: 'breath_stop' } },
+    ]);
   });
 
   it('resolves tiptoe pressure through each device value contract', () => {

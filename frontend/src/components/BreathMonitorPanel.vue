@@ -39,18 +39,20 @@
         </div>
         <dl class="stats-grid">
           <div>
-            <dt>{{ t('monitor.breathRate') }}</dt>
-            <dd data-testid="hx01-breath-bpm">
-              {{ stats.bpm !== null ? `${stats.bpm} ${t('monitor.bpmUnit')}` : '--' }}
+            <dt>{{ t('monitor.breathDetectedCount') }}</dt>
+            <dd data-testid="hx01-breath-count">{{ stats.detectedCount }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('monitor.breathRecentCount') }}</dt>
+            <dd data-testid="hx01-breath-recent">
+              {{ t('monitor.countWithUnit', { count: stats.recentCount }) }}
             </dd>
           </div>
           <div>
-            <dt>{{ t('monitor.breathCount') }}</dt>
-            <dd data-testid="hx01-breath-count">{{ stats.breathCount }}</dd>
-          </div>
-          <div>
-            <dt>{{ t('monitor.exhaleInhaleCount') }}</dt>
-            <dd>{{ stats.exhaleCount }} / {{ stats.inhaleCount }}</dd>
+            <dt>{{ t('monitor.breathAvgInterval') }}</dt>
+            <dd data-testid="hx01-breath-interval">
+              {{ stats.avgIntervalSec !== null ? `${stats.avgIntervalSec} s` : '--' }}
+            </dd>
           </div>
           <div>
             <dt>{{ t('monitor.battery') }}</dt>
@@ -158,21 +160,16 @@ watch(
 )
 
 const phaseLabel = computed(() => {
-  if (props.telemetry.phase === 'exhale') return t('monitor.breathExhale')
-  if (props.telemetry.phase === 'inhale') return t('monitor.breathInhale')
-  return t('monitor.breathNone')
+  return props.telemetry.isBreathing ? t('monitor.breathActive') : t('monitor.breathNone')
 })
 
 const phaseTagType = computed(() => {
-  if (props.telemetry.phase === 'exhale') return 'warning'
-  if (props.telemetry.phase === 'inhale') return 'success'
-  return 'info'
+  return props.telemetry.isBreathing ? 'success' : 'info'
 })
 
 const orbScale = computed(() => {
   const ratio = props.telemetry.intensity / 100
-  if (props.telemetry.phase === 'inhale') return 1 + ratio * 0.24
-  if (props.telemetry.phase === 'exhale') return 0.96 + ratio * 0.16
+  if (props.telemetry.isBreathing) return 0.98 + ratio * 0.24
   return 0.92
 })
 
@@ -263,14 +260,9 @@ async function triggerCalibrateNoise() {
   transition: border-color 0.25s ease, box-shadow 0.25s ease;
 }
 
-.breath-hero.phase-exhale {
-  border-color: #e6a23c;
-  box-shadow: inset 0 0 28px rgba(230, 162, 60, 0.08);
-}
-
-.breath-hero.phase-inhale {
-  border-color: #67c23a;
-  box-shadow: inset 0 0 28px rgba(103, 194, 58, 0.08);
+.breath-hero.phase-breathing {
+  border-color: #34b37e;
+  box-shadow: inset 0 0 28px rgba(52, 179, 126, 0.1);
 }
 
 .section-heading {
@@ -326,20 +318,12 @@ async function triggerCalibrateNoise() {
   transition: transform 0.22s ease, background 0.25s ease;
 }
 
-.phase-exhale .breath-ring {
-  background: rgba(230, 162, 60, 0.32);
+.phase-breathing .breath-ring {
+  background: rgba(52, 179, 126, 0.32);
 }
 
-.phase-exhale .breath-orb {
-  background: linear-gradient(135deg, #f0b95b, #e6a23c);
-}
-
-.phase-inhale .breath-ring {
-  background: rgba(103, 194, 58, 0.32);
-}
-
-.phase-inhale .breath-orb {
-  background: linear-gradient(135deg, #85ce61, #529b2e);
+.phase-breathing .breath-orb {
+  background: linear-gradient(135deg, #4fd19b, #1d9a6c);
 }
 
 .breath-phase-label {
@@ -382,12 +366,8 @@ async function triggerCalibrateNoise() {
   transition: width 0.15s ease, background-color 0.25s ease;
 }
 
-.phase-exhale .meter-fill {
-  background: linear-gradient(90deg, #f3d19e, #e6a23c);
-}
-
-.phase-inhale .meter-fill {
-  background: linear-gradient(90deg, #b3e19d, #67c23a);
+.phase-breathing .meter-fill {
+  background: linear-gradient(90deg, #8be5be, #1d9a6c);
 }
 
 .breath-side {

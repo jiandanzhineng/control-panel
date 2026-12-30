@@ -131,7 +131,7 @@ import { ElMessage } from 'element-plus'
 import SimpleChart from './SimpleChart.vue'
 import BreathMonitorPanel from './BreathMonitorPanel.vue'
 import { decodeDan01Telemetry } from '../utils/dan01Attitude'
-import { BREATH_BPM_WINDOW_MS, computeBreathStats, decodeHx01Telemetry } from '../utils/hx01Breath'
+import { BREATH_WINDOW_MS, computeBreathStats, decodeHx01Telemetry } from '../utils/hx01Breath'
 
 const { t } = useI18n()
 const AttitudeViewer = defineAsyncComponent(() => import('./AttitudeViewer.vue'))
@@ -152,8 +152,8 @@ const currentData = ref({})
 const lastUpdateTime = ref('')
 const chartData = ref({})
 const breathEvents = ref([])
-const breathTotals = ref({ exhaleCount: 0, inhaleCount: 0 })
-const lastBreathPhase = ref(null)
+const breathTotals = ref({ detectedCount: 0 })
+const lastBreathRawState = ref(null)
 const breathNow = ref(Date.now())
 let breathClockTimer = null
 
@@ -174,7 +174,7 @@ const breathTelemetry = computed(() => decodeHx01Telemetry(currentData.value))
 const breathStats = computed(() => computeBreathStats(
   breathEvents.value,
   breathNow.value,
-  BREATH_BPM_WINDOW_MS,
+  BREATH_WINDOW_MS,
   breathTotals.value
 ))
 
@@ -195,8 +195,8 @@ function stopBreathClock() {
 
 function resetBreathStats() {
   breathEvents.value = []
-  breathTotals.value = { exhaleCount: 0, inhaleCount: 0 }
-  lastBreathPhase.value = null
+  breathTotals.value = { detectedCount: 0 }
+  lastBreathRawState.value = null
   breathNow.value = Date.now()
 }
 
@@ -337,23 +337,17 @@ function handleRealtimeData(data) {
   const chartTime = new Date(timestampMs).toLocaleTimeString()
 
   if (breathEnabled.value && 'breath_state' in updates) {
-    const { phase } = decodeHx01Telemetry(currentData.value)
-    if (lastBreathPhase.value !== phase) {
-      if (phase === 'exhale') {
+    const { phase, rawStateCode } = decodeHx01Telemetry(currentData.value)
+    if (lastBreathRawState.value !== rawStateCode) {
+      if (phase === 'breathing') {
         breathTotals.value = {
-          ...breathTotals.value,
-          exhaleCount: breathTotals.value.exhaleCount + 1
-        }
-      } else if (phase === 'inhale') {
-        breathTotals.value = {
-          ...breathTotals.value,
-          inhaleCount: breathTotals.value.inhaleCount + 1
+          detectedCount: breathTotals.value.detectedCount + 1
         }
       }
-      lastBreathPhase.value = phase
-      const cutoff = timestampMs - BREATH_BPM_WINDOW_MS
+      lastBreathRawState.value = rawStateCode
+      const cutoff = timestampMs - BREATH_WINDOW_MS
       const nextEvents = breathEvents.value.filter(item => item.timestamp >= cutoff)
-      nextEvents.push({ timestamp: timestampMs, phase })
+      nextEvents.push({ timestamp: timestampMs, phase, rawStateCode })
       breathEvents.value = nextEvents.length > 300 ? nextEvents.slice(-300) : nextEvents
     }
     breathNow.value = timestampMs
