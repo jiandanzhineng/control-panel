@@ -2217,8 +2217,7 @@ function formatMonitorValue(key: string, value: any) {
   if (value === undefined || value === null) return '-';
   if (key === 'breath_state') {
     const code = Number(value);
-    if (code === 1) return t('monitor.breathExhale');
-    if (code === 2) return t('monitor.breathInhale');
+    if (code === 1 || code === 2) return t('monitor.breathActive');
     return t('monitor.breathNone');
   }
   if (key === 'breath_action_en') {

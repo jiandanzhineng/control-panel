@@ -280,6 +280,14 @@ const breath = {
       watch: [{ type: 'prop', key: 'breath_state' }],
       trigger: () => true,
     },
+    breathStart: {
+      watch: [
+        { type: 'msg', match: { method: 'action', action: 'breath_start' } },
+        { type: 'msg', match: { method: 'action', action: 'exhale_start' } },
+        { type: 'msg', match: { method: 'action', action: 'inhale_start' } },
+      ],
+      trigger: () => true,
+    },
     exhaleStart: {
       watch: [{ type: 'msg', match: { method: 'action', action: 'exhale_start' } }],
       trigger: () => true,

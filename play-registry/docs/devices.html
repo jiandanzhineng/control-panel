@@ -102,7 +102,7 @@
   <tr><td><code>weight</code></td><td>重量</td><td>—</td><td><code>weightChange</code>（重量变化）</td><td>DZC01</td></tr>
   <tr><td><code>reporting</code></td><td>上报频率</td><td><code>setReportDelay(ms)</code>（设置上报间隔）</td><td>—</td><td>QIYA, QTZ, DZC01, CUNZHI01, DAN01, HX01</td></tr>
   <tr><td><code>heartRate</code></td><td>心率</td><td>—</td><td><code>heartRateChange</code>（心率变化）、<code>statusChange</code>（读数状态变化）</td><td>HRM</td></tr>
-  <tr><td><code>breath</code></td><td>呼吸监测</td><td><code>calibrateNoise()</code>（校准底噪）、<code>setSensitivity(value)</code>（灵敏度 0–100）、<code>setActionEnabled(enabled)</code>（开关事件上报）</td><td><code>stateChange</code>（状态变化）、<code>inhaleStart</code>（开始吸气）、<code>exhaleStart</code>（开始呼气）、<code>breathStop</code>（呼吸结束）</td><td>HX01</td></tr>
+  <tr><td><code>breath</code></td><td>呼吸监测</td><td><code>calibrateNoise()</code>（校准底噪）、<code>setSensitivity(value)</code>（灵敏度 0–100）、<code>setActionEnabled(enabled)</code>（开关事件上报）</td><td><code>stateChange</code>（状态变化）、<code>breathStart</code>（检测到呼吸开始，兼容旧固件事件）、<code>breathStop</code>（呼吸结束）；保留 <code>inhaleStart</code> / <code>exhaleStart</code> 兼容</td><td>HX01</td></tr>
   <tr><td><code>attitude</code></td><td>姿态感知</td><td><code>startMagCalibration()</code>（开始磁场校准）、<code>endMagCalibration()</code>（结束磁场校准）</td><td><code>attitudeChange</code>（四元数变化）</td><td>DAN01</td></tr>
   <tr><td><code>vibration</code></td><td>震动控制</td><td><code>set</code>（设置震动）、<code>stop</code>（停止）</td><td>—</td><td>SOSEXY_PID0004</td></tr>
   <tr><td><code>suction</code></td><td>吸吮控制</td><td><code>set</code>（设置吸吮）、<code>stop</code>（停止）</td><td>—</td><td>SOSEXY_PID0004</td></tr>

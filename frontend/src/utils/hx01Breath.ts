@@ -1,8 +1,10 @@
-export type Hx01BreathStateCode = 0 | 1 | 2
-export type Hx01BreathPhase = 'none' | 'exhale' | 'inhale'
+export type Hx01BreathStateCode = 0 | 1
+export type Hx01RawBreathStateCode = 0 | 1 | 2
+export type Hx01BreathPhase = 'none' | 'breathing'
 
 export interface Hx01Telemetry {
   stateCode: Hx01BreathStateCode
+  rawStateCode: Hx01RawBreathStateCode
   phase: Hx01BreathPhase
   isBreathing: boolean
   intensity: number
@@ -16,22 +18,21 @@ export interface Hx01Telemetry {
 export interface BreathEventPoint {
   timestamp: number
   phase: Hx01BreathPhase
+  rawStateCode?: Hx01RawBreathStateCode
 }
 
 export interface BreathTotals {
-  exhaleCount: number
-  inhaleCount: number
+  detectedCount: number
 }
 
 export interface BreathStats {
-  breathCount: number
-  bpm: number | null
-  exhaleCount: number
-  inhaleCount: number
+  detectedCount: number
+  recentCount: number
+  avgIntervalSec: number | null
 }
 
-export const BREATH_BPM_WINDOW_MS = 60_000
-export const BREATH_BPM_STALE_MS = 15_000
+export const BREATH_WINDOW_MS = 60_000
+export const BREATH_INTERVAL_STALE_MS = 15_000
 
 function toFiniteNumber(value: unknown): number | null {
   if (value === undefined || value === null || value === '') return null
@@ -43,15 +44,26 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
-export function decodeBreathState(value: unknown): { stateCode: Hx01BreathStateCode; phase: Hx01BreathPhase } {
+export function decodeRawBreathState(value: unknown): Hx01RawBreathStateCode {
   const num = toFiniteNumber(value)
-  if (num === 1) return { stateCode: 1, phase: 'exhale' }
-  if (num === 2) return { stateCode: 2, phase: 'inhale' }
+  if (num === 1) return 1
+  if (num === 2) return 2
+  return 0
+}
+
+/**
+ * 将固件上报的 breath_state 统一解码为二态：
+ * 0 -> none（静默）；1 及老固件可能发来的 2 -> breathing（呼吸中）。
+ */
+export function decodeBreathState(value: unknown): { stateCode: Hx01BreathStateCode; phase: Hx01BreathPhase } {
+  const raw = decodeRawBreathState(value)
+  if (raw === 1 || raw === 2) return { stateCode: 1, phase: 'breathing' }
   return { stateCode: 0, phase: 'none' }
 }
 
 export function decodeHx01Telemetry(data: Record<string, unknown> = {}): Hx01Telemetry {
-  const { stateCode, phase } = decodeBreathState(data.breath_state)
+  const rawStateCode = decodeRawBreathState(data.breath_state)
+  const { stateCode, phase } = decodeBreathState(rawStateCode)
   const rawIntensity = toFiniteNumber(data.breath_intensity)
   const rawSensitivity = toFiniteNumber(data.sensitivity)
   const rawActionEn = toFiniteNumber(data.breath_action_en)
@@ -61,8 +73,9 @@ export function decodeHx01Telemetry(data: Record<string, unknown> = {}): Hx01Tel
 
   return {
     stateCode,
+    rawStateCode,
     phase,
-    isBreathing: stateCode === 1 || stateCode === 2,
+    isBreathing: phase === 'breathing',
     intensity: rawIntensity === null ? 0 : Math.round(clamp(rawIntensity, 0, 100)),
     sensitivity: rawSensitivity === null ? null : Math.round(clamp(rawSensitivity, 0, 100)),
     actionEnabled: rawActionEn === null ? null : rawActionEn !== 0,
@@ -73,59 +86,48 @@ export function decodeHx01Telemetry(data: Record<string, unknown> = {}): Hx01Tel
 }
 
 /**
- * 根据状态跳变序列计算呼吸次数与呼吸频率（次/分）。
- * 支持传入独立的累计计数（totals），避免窗口裁剪后丢失历史累计次数；
- * 若超过 staleMs 未检测到新的呼吸事件，则 bpm 归空。
+ * 根据二态跳变序列统计呼吸检测次数与触发间隔。
+ * 二态模式下不区分吸气/呼气，单次完整呼吸可能触发 1~2 次进入呼吸态，
+ * 因此仅统计客观的检测次数（累计 / 近窗口）与平均触发间隔，避免 BPM 翻倍误报。
  */
 export function computeBreathStats(
   events: BreathEventPoint[],
   nowMs = Date.now(),
-  windowMs = BREATH_BPM_WINDOW_MS,
+  windowMs = BREATH_WINDOW_MS,
   totals?: BreathTotals,
-  staleMs = BREATH_BPM_STALE_MS,
+  staleMs = BREATH_INTERVAL_STALE_MS,
 ): BreathStats {
-  let windowExhaleCount = 0
-  let windowInhaleCount = 0
-  const exhaleTimes: number[] = []
-  const inhaleTimes: number[] = []
+  const triggerTimes: number[] = []
 
-  let prevPhase: Hx01BreathPhase | null = null
+  let prevKey: Hx01RawBreathStateCode | null = null
   for (const evt of events) {
-    if (evt.phase === prevPhase) continue
-    if (evt.phase === 'exhale') {
-      windowExhaleCount += 1
-      exhaleTimes.push(evt.timestamp)
-    } else if (evt.phase === 'inhale') {
-      windowInhaleCount += 1
-      inhaleTimes.push(evt.timestamp)
+    const key: Hx01RawBreathStateCode = evt.rawStateCode ?? (evt.phase === 'breathing' ? 1 : 0)
+    if (key === prevKey) continue
+    if (evt.phase === 'breathing') {
+      triggerTimes.push(evt.timestamp)
     }
-    prevPhase = evt.phase
+    prevKey = key
   }
 
-  const exhaleCount = totals ? totals.exhaleCount : windowExhaleCount
-  const inhaleCount = totals ? totals.inhaleCount : windowInhaleCount
-  const breathCount = Math.max(exhaleCount, inhaleCount)
-
   const cutoff = nowMs - windowMs
-  const recentExhales = exhaleTimes.filter((t) => t >= cutoff)
-  const recentInhales = inhaleTimes.filter((t) => t >= cutoff)
-  const series = recentExhales.length >= 2 ? recentExhales : recentInhales
+  const recentTriggers = triggerTimes.filter((t) => t >= cutoff && t <= nowMs)
+  const detectedCount = totals ? totals.detectedCount : triggerTimes.length
+  const recentCount = recentTriggers.length
 
-  let bpm: number | null = null
-  const first = series[0]
-  const last = series[series.length - 1]
-  if (series.length >= 2 && first !== undefined && last !== undefined) {
+  let avgIntervalSec: number | null = null
+  const first = recentTriggers[0]
+  const last = recentTriggers[recentTriggers.length - 1]
+  if (recentTriggers.length >= 2 && first !== undefined && last !== undefined) {
     const spanMs = last - first
-    if (spanMs >= 1000 && nowMs - last <= staleMs) {
-      const avgCycleMs = spanMs / (series.length - 1)
-      bpm = Math.round((60_000 / avgCycleMs) * 10) / 10
+    if (spanMs > 0 && nowMs - last <= staleMs) {
+      const avgMs = spanMs / (recentTriggers.length - 1)
+      avgIntervalSec = Math.round((avgMs / 1000) * 10) / 10
     }
   }
 
   return {
-    breathCount,
-    bpm,
-    exhaleCount,
-    inhaleCount,
+    detectedCount,
+    recentCount,
+    avgIntervalSec,
   }
 }
